@@ -24,6 +24,7 @@ import {
 import { useLockFn } from 'ahooks'
 import { Suspense, lazy, useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useNavigate } from 'react-router'
 
 import { BasePage } from '@/components/base'
 import { ClashModeCard } from '@/components/home/clash-mode-card'
@@ -31,12 +32,22 @@ import { CurrentProxyCard } from '@/components/home/current-proxy-card'
 import { EnhancedCard } from '@/components/home/enhanced-card'
 import { EnhancedTrafficStats } from '@/components/home/enhanced-traffic-stats'
 import { HomeProfileCard } from '@/components/home/home-profile-card'
+import { LineDashboard } from '@/components/home/line-dashboard'
 import { ProxyTunCard } from '@/components/home/proxy-tun-card'
+import { useLocalStorage } from '@/hooks/use-local-storage'
 import { useProfiles } from '@/hooks/use-profiles'
+import { useSystemProxyState } from '@/hooks/use-system-proxy-state'
+import { useSystemState } from '@/hooks/use-system-state'
 import { useVerge } from '@/hooks/use-verge'
+import { lines as english } from '@/locales/en/home.json'
+import {
+  useClashConfigData,
+  useProxiesData,
+} from '@/providers/app-data-context'
 import { entry_lightweight_mode } from '@/services/cmds'
 import { mutate } from '@/services/mutate'
 import { showNotice } from '@/services/notice-service'
+import { isChainActive } from '@/types/proxy-view'
 import { openExternalUrl } from '@/utils/open-external-url'
 
 const preloadTestCard = () =>
@@ -230,7 +241,73 @@ const HomeSettingsDialog = ({
   )
 }
 
-const HomePage = () => {
+function LinePage({ text }: { text: typeof english }) {
+  const { current } = useProfiles()
+  const { proxyView } = useProxiesData()
+  const { clashConfig } = useClashConfigData()
+  const { runningMode, isLoading } = useSystemState()
+  const { indicator } = useSystemProxyState()
+  const navigate = useNavigate()
+  const mode = clashConfig?.mode?.toLowerCase()
+  const running = isLoading ? undefined : runningMode !== 'NotRunning'
+  const chains = Object.entries(current?.proxy_chains ?? {}).map(
+    ([group, chain]) => {
+      const live =
+        proxyView?.global?.name === group
+          ? proxyView.global
+          : proxyView?.groups.find((item) => item.name === group)
+      const inUse =
+        mode === 'global'
+          ? live === proxyView?.global
+          : mode === 'rule' && live !== proxyView?.global
+      return {
+        group,
+        nodes: chain.nodes,
+        enabled: Boolean(running && inUse && isChainActive(live, chain)),
+      }
+    },
+  )
+  return (
+    <LineDashboard
+      text={text}
+      runtime={{
+        running,
+        proxy: indicator,
+        tun: clashConfig?.tun?.enable,
+        chains,
+        mode:
+          mode === 'rule'
+            ? text.modeRule
+            : mode === 'global'
+              ? text.modeGlobal
+              : mode === 'direct'
+                ? text.modeDirect
+                : '—',
+        onManage: () => void navigate('/proxies'),
+      }}
+    />
+  )
+}
+
+function HomePage() {
+  const { t, i18n } = useTranslation()
+  const [classic, setClassic] = useLocalStorage('line-home-classic', false)
+  const text: typeof english =
+    i18n.getResource(i18n.language, 'translation', 'home.lines') ?? english
+  const toggle = (
+    <Button size="small" onClick={() => setClassic(!classic)}>
+      {classic ? text.title : text.classic}
+    </Button>
+  )
+  if (classic) return <ClassicHomePage toggle={toggle} />
+  return (
+    <BasePage title={t('home.page.title')} header={toggle}>
+      <LinePage text={text} />
+    </BasePage>
+  )
+}
+
+const ClassicHomePage = ({ toggle }: { toggle: React.ReactNode }) => {
   const { t } = useTranslation()
   const { verge } = useVerge()
   const { current, mutateProfiles } = useProfiles()
@@ -326,6 +403,7 @@ const HomePage = () => {
       contentStyle={{ padding: 2 }}
       header={
         <Box sx={{ display: 'flex', alignItems: 'center' }}>
+          {toggle}
           <Tooltip title={t('home.page.tooltips.lightweightMode')} arrow>
             <IconButton
               onClick={async () =>

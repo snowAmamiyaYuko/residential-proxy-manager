@@ -1,0 +1,292 @@
+import { lineLocation } from '@/utils/line-location'
+
+type TextFiles = Map<string, () => Promise<string>>
+type ReadArchive = () => Promise<TextFiles>
+
+export interface LineRecord {
+  key: string
+  label: string
+  location: string
+  ip: string
+  protocol: string
+  risk: number | null
+  speed: number | null
+  delay: number | null
+  measured: string
+  favorite: boolean
+}
+export interface Check {
+  key: string
+  state: 'ok' | 'recovered' | 'failed' | 'pending' | 'noIp' | 'unknown'
+  at: number
+  ip?: string
+  ms?: number
+}
+
+export interface Archive {
+  lines: LineRecord[]
+  checks: Check[]
+  unreadable: number
+  unmatched: number
+  checking: boolean
+  checkedAt?: number
+}
+
+const report =
+  /^reports\/\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_[a-f0-9]{6}\/results\.csv$/
+const favorite = /^favorites\/([a-f0-9]{64})\.json$/
+const allowed = new Set([
+  'stable-labels.json',
+  'patrol-status.json',
+  'patrol-history.json',
+])
+
+// The filename of a favorite is the SHA-256 of its stable label. Never load its contents.
+function collect(files: TextFiles, path: string, read: () => Promise<File>) {
+  if (favorite.test(path)) files.set(path, async () => '')
+  else if (allowed.has(path) || report.test(path)) {
+    files.set(path, async () => {
+      const file = await read()
+      if (file.size > 12 * 1024 * 1024)
+        throw new Error('Archive file too large')
+      return (await file.text()).replace(/^\uFEFF/, '')
+    })
+  }
+}
+
+export function selectedFiles(input: FileList): ReadArchive {
+  const files: TextFiles = new Map()
+  for (const file of input) {
+    const path = file.webkitRelativePath.split('/').slice(1).join('/')
+    collect(files, path, async () => file)
+  }
+  return async () => files
+}
+
+type PickerWindow = Window & {
+  showDirectoryPicker?: (options: {
+    mode: 'read'
+  }) => Promise<FileSystemDirectoryHandle>
+}
+
+export function selectDirectory() {
+  const picker = window as PickerWindow
+  return picker.showDirectoryPicker?.({ mode: 'read' })
+}
+
+export function sourceForDirectory(
+  root: FileSystemDirectoryHandle,
+): ReadArchive {
+  return async () => {
+    const files: TextFiles = new Map()
+    async function visit(folder: FileSystemDirectoryHandle, prefix: string) {
+      for await (const [name, entry] of folder.entries()) {
+        const path = prefix + name
+        if (entry.kind === 'file') {
+          collect(files, path, () => (entry as FileSystemFileHandle).getFile())
+        } else if (
+          path === 'favorites' ||
+          path === 'reports' ||
+          report.test(path + '/results.csv')
+        ) {
+          await visit(entry as FileSystemDirectoryHandle, path + '/')
+        }
+      }
+    }
+    await visit(root, '')
+    return files
+  }
+}
+
+export async function patrolStamp(folder: FileSystemDirectoryHandle) {
+  const stamps = await Promise.all(
+    ['patrol-status.json', 'patrol-history.json', 'stable-labels.json'].map(
+      async (name) => {
+        try {
+          const handle = await folder.getFileHandle(name)
+          const file = await handle.getFile()
+          return [file.lastModified, file.size]
+        } catch (error) {
+          if (error instanceof DOMException && error.name === 'NotFoundError')
+            return null
+          throw error
+        }
+      },
+    ),
+  )
+  return JSON.stringify(stamps)
+}
+
+async function labelKey(label: string) {
+  const hash = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(label),
+  )
+  return Array.from(new Uint8Array(hash), (b) =>
+    b.toString(16).padStart(2, '0'),
+  ).join('')
+}
+
+// The service quotes every CSV field, including failure details that span lines.
+function* csvRows(csv: string) {
+  let row: string[] = []
+  let offset = 0
+  const field = /"((?:""|[^"])*)"(,|\r?\n|$)/y
+  while (offset < csv.length) {
+    field.lastIndex = offset
+    const match = field.exec(csv)
+    if (!match) throw new Error('Invalid report')
+    row.push(match[1].replaceAll('""', '"'))
+    offset = field.lastIndex
+    if (match[2] !== ',') {
+      yield row
+      row = []
+    }
+  }
+  if (row.length) throw new Error('Truncated row')
+}
+
+const metric = (value?: string) =>
+  value?.trim() && Number.isFinite(Number(value)) ? Number(value) : null
+
+function passes(csv: string) {
+  const rows = csvRows(csv)
+  const fields: string[] = rows.next().value ?? []
+  if (
+    !['Status', 'Profile', 'ExitIP', 'CheckedAt'].every((field) =>
+      fields.includes(field),
+    )
+  )
+    throw new Error('Missing fields')
+  const passed = new Map<string, Record<string, string>>()
+  for (const row of rows) {
+    if (row.length !== fields.length) throw new Error('Incomplete report')
+    if (row[fields.indexOf('Status')] !== 'Passed') continue
+    const entry = Object.fromEntries(fields.map((field, i) => [field, row[i]]))
+    if (entry.Profile && entry.ExitIP)
+      passed.set(entry.Profile.toUpperCase(), entry)
+  }
+  return passed
+}
+
+function parseHistory(text: string) {
+  const checks: Check[] = []
+  const { history } = JSON.parse(text)
+  if (!Array.isArray(history)) throw new Error('Invalid patrol history')
+  for (const round of history.slice(0, 48)) {
+    if (!Number.isFinite(round?.at) || !Array.isArray(round.rows)) continue
+    for (const row of round.rows) {
+      if (
+        typeof row?.key !== 'string' ||
+        !['ok', 'recovered', 'failed', 'pending', 'noIp', 'unknown'].includes(
+          row.state,
+        )
+      )
+        continue
+      checks.push({
+        key: row.key,
+        state: row.state,
+        at: round.at,
+        ip: typeof row.ip === 'string' ? row.ip : undefined,
+        ms: Number.isFinite(row.ms) ? row.ms : undefined,
+      })
+    }
+  }
+  return {
+    checks,
+    checkedAt: Number.isFinite(history[0]?.at)
+      ? (history[0].at as number)
+      : undefined,
+  }
+}
+
+export async function loadArchive(read: ReadArchive): Promise<Archive> {
+  const files = await read()
+  const labels = files.get('stable-labels.json')
+  if (!labels) throw new Error('Select the state folder')
+  const names = JSON.parse(await labels())
+  if (!names || Array.isArray(names) || typeof names !== 'object')
+    throw new Error('Invalid labels')
+  const favorites = new Set<string>()
+  for (const path of files.keys()) {
+    const match = favorite.exec(path)
+    if (match) favorites.add(match[1])
+  }
+  const latest = new Map<string, Record<string, string>>()
+  let unreadable = 0
+  for (const path of [...files.keys()]
+    .filter((name) => report.test(name))
+    .sort()
+    .reverse()
+    .slice(0, 100)) {
+    try {
+      const text = await files.get(path)!()
+      for (const [id, pass] of passes(text))
+        if (!latest.has(id)) latest.set(id, pass)
+    } catch {
+      unreadable++
+    }
+  }
+  const lines: LineRecord[] = []
+  const matched = new Set<string>()
+  const labelsById = new Map<string, string>()
+  for (const [profile, label] of Object.entries(names)) {
+    if (typeof label === 'string' && label.startsWith('OVPN '))
+      labelsById.set(profile.toUpperCase(), label)
+  }
+  // Unpublished passes have no stable label, but still belong in test history.
+  for (const profile of new Set([...labelsById.keys(), ...latest.keys()])) {
+    const label = labelsById.get(profile) ?? profile
+    const key = await labelKey(label)
+    const pinned = favorites.has(key)
+    const row = latest.get(profile)
+    if (!row && !pinned) continue
+    if (pinned) matched.add(key)
+    const location = row
+      ? lineLocation(row.Country || '', row.Region || '', row.City || '')
+      : '—'
+    lines.push({
+      key,
+      label,
+      location,
+      ip: row?.ExitIP || '',
+      protocol: profile.split(' ')[1] || '',
+      speed: metric(row?.Mbps),
+      risk: metric(row?.FraudScore),
+      delay: metric(row?.DelayMs),
+      measured: row?.CheckedAt || '',
+      favorite: pinned,
+    })
+  }
+  const history = files.get('patrol-history.json')
+  let patrol: Pick<Archive, 'checks' | 'checkedAt'> = { checks: [] }
+  if (history) {
+    try {
+      patrol = parseHistory(await history())
+    } catch {
+      unreadable++
+    }
+  }
+  const progress = files.get('patrol-status.json')
+  let checking = false
+  if (progress) {
+    try {
+      checking = ['starting', 'primary', 'secondary'].includes(
+        JSON.parse(await progress()).stage,
+      )
+    } catch {
+      unreadable++
+    }
+  }
+  lines.sort(
+    (a, b) =>
+      (a.risk ?? 101) - (b.risk ?? 101) || (b.speed ?? 0) - (a.speed ?? 0),
+  )
+  return {
+    lines,
+    ...patrol,
+    checking,
+    unreadable,
+    unmatched: favorites.size - matched.size,
+  }
+}
