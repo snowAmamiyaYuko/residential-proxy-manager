@@ -17,3 +17,15 @@ target
 .vfox
 .claude
 .zed
+
+# Local subscription state, private profiles and credentials
+/state/
+**/subscription-service/state/
+.env
+.env.*
+*.ovpn
+*.key
+*.pem
+*.p12
+*.pfx
+creds*.json

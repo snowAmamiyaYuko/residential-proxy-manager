@@ -1,5 +1,21 @@
 # Agent Guidelines
 
+## Local residential client
+
+Read the first section of [PROJECT.md](PROJECT.md) before a task in this
+private checkout. Follow only the sections for the work at hand. The user
+tracks local work here. Public issues, PRs and pushes need separate approval.
+
+For each completed change, verify it and make a local commit under your own
+AI name. Use [scripts/commit-ai.ps1](scripts/commit-ai.ps1) as documented in
+PROJECT.md. Set both author and committer to the acting AI on each commit and
+include its `AI-Agent` trailer. Never set a shared or global AI identity.
+Review the staged diff and pass only your own explicit file paths. Leave other
+work intact. If a file has overlapping edits, coordinate before committing.
+Report the commit ID, verification and remaining gaps. Do not create empty
+commits for read-only tasks. Update PROJECT.md when decisions or milestones
+change. Keep status brief and let Git hold the change history.
+
 Instructions for AI coding agents working in this repository. The repository's
 PR AI-slop workflow runs its policy from the default branch; other review tools
 may load instructions differently.
