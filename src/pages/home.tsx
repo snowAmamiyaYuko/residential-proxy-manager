@@ -24,7 +24,7 @@ import {
 import { useLockFn } from 'ahooks'
 import { Suspense, lazy, useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useNavigate } from 'react-router'
+import { useLocation, useNavigate } from 'react-router'
 
 import { BasePage } from '@/components/base'
 import { ClashModeCard } from '@/components/home/clash-mode-card'
@@ -34,7 +34,8 @@ import { EnhancedTrafficStats } from '@/components/home/enhanced-traffic-stats'
 import { HomeProfileCard } from '@/components/home/home-profile-card'
 import { LineDashboard } from '@/components/home/line-dashboard'
 import { ProxyTunCard } from '@/components/home/proxy-tun-card'
-import { useLocalStorage } from '@/hooks/use-local-storage'
+import { TrafficDetails } from '@/components/layout/layout-traffic'
+import { UpdateButton } from '@/components/layout/update-button'
 import { useProfiles } from '@/hooks/use-profiles'
 import { useSystemProxyState } from '@/hooks/use-system-proxy-state'
 import { useSystemState } from '@/hooks/use-system-state'
@@ -241,7 +242,11 @@ const HomeSettingsDialog = ({
   )
 }
 
-function LinePage({ text }: { text: typeof english }) {
+function HomePage() {
+  const { i18n } = useTranslation()
+  const text: typeof english =
+    i18n.getResource(i18n.language, 'translation', 'home.lines') ?? english
+  const location = useLocation()
   const { current } = useProfiles()
   const { proxyView } = useProxiesData()
   const { clashConfig } = useClashConfigData()
@@ -269,8 +274,10 @@ function LinePage({ text }: { text: typeof english }) {
   )
   return (
     <LineDashboard
+      key={location.key}
       text={text}
       runtime={{
+        showChain: location.search === '?view=chain',
         running,
         proxy: indicator,
         tun: clashConfig?.tun?.enable,
@@ -283,31 +290,14 @@ function LinePage({ text }: { text: typeof english }) {
               : mode === 'direct'
                 ? text.modeDirect
                 : '—',
-        onManage: () => void navigate('/proxies'),
+        onManage: () =>
+          void navigate('/proxies', { state: { chainEditor: true } }),
       }}
     />
   )
 }
 
-function HomePage() {
-  const { t, i18n } = useTranslation()
-  const [classic, setClassic] = useLocalStorage('line-home-classic', false)
-  const text: typeof english =
-    i18n.getResource(i18n.language, 'translation', 'home.lines') ?? english
-  const toggle = (
-    <Button size="small" onClick={() => setClassic(!classic)}>
-      {classic ? text.title : text.classic}
-    </Button>
-  )
-  if (classic) return <ClassicHomePage toggle={toggle} />
-  return (
-    <BasePage title={t('home.page.title')} header={toggle}>
-      <LinePage text={text} />
-    </BasePage>
-  )
-}
-
-const ClassicHomePage = ({ toggle }: { toggle: React.ReactNode }) => {
+export const NetworkTools = () => {
   const { t } = useTranslation()
   const { verge } = useVerge()
   const { current, mutateProfiles } = useProfiles()
@@ -399,11 +389,11 @@ const ClassicHomePage = ({ toggle }: { toggle: React.ReactNode }) => {
   )
   return (
     <BasePage
-      title={t('home.page.title')}
+      title={t('home.lines.networkTools')}
       contentStyle={{ padding: 2 }}
       header={
         <Box sx={{ display: 'flex', alignItems: 'center' }}>
-          {toggle}
+          <UpdateButton />
           <Tooltip title={t('home.page.tooltips.lightweightMode')} arrow>
             <IconButton
               onClick={async () =>
@@ -431,6 +421,7 @@ const ClassicHomePage = ({ toggle }: { toggle: React.ReactNode }) => {
         </Box>
       }
     >
+      <TrafficDetails />
       <Grid container spacing={1.5} columns={{ xs: 6, sm: 6, md: 12 }}>
         {criticalCards}
 

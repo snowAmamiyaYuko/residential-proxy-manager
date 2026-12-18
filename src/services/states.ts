@@ -12,7 +12,7 @@ import noop from '@/utils/noop'
 
 type ThemeMode = 'light' | 'dark'
 
-const ThemeModeContext = createContext<ThemeMode>('light')
+export const ThemeModeContext = createContext<ThemeMode>('light')
 const SetThemeModeContext =
   createContext<Dispatch<SetStateAction<ThemeMode>>>(noop)
 

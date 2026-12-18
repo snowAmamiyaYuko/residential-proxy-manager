@@ -39,9 +39,7 @@ await writeFile(
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <title>家宽首页 · 本地只读</title>
 <style>
-body{margin:0;display:grid;place-content:center;min-height:100vh;background:#ebf2fb}
-body:has([data-skin=moon]){background:#09162a}
-#root{width:min(1100px,96vw);margin:2vh auto}
+body{margin:0}
 ${style.source}
 </style>
 </head>

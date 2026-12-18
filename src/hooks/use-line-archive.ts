@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { createContext, useEffect, useState } from 'react'
 
 import {
   loadArchive,
@@ -113,3 +113,7 @@ export function useLineArchive() {
     },
   }
 }
+
+export const LineArchiveContext = createContext<ReturnType<
+  typeof useLineArchive
+> | null>(null)

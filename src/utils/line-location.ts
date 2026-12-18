@@ -153,3 +153,9 @@ export function lineLocation(
     '—'
   )
 }
+
+export const timeOf = (stamp: string | number | undefined) => {
+  if (!stamp) return '—'
+  const date = new Date(stamp)
+  return Number.isFinite(date.valueOf()) ? date.toLocaleString() : '—'
+}

@@ -368,7 +368,11 @@ const createSocketSupervisor = <Frame extends object>(options: {
 }
 
 const handleSummary = (payload: ConnectionSummaryPayload) => {
-  if (connectionSummary.activeConnectionCount === (payload.count ?? 0)) return
+  if (
+    connectionSummary !== initConnSummaryData &&
+    connectionSummary.activeConnectionCount === (payload.count ?? 0)
+  )
+    return
 
   connectionSummary = mergeConnectionSummary(payload)
   notifySummaryListeners()
@@ -456,7 +460,5 @@ export const useConnectionSummaryData = (options?: { enabled?: boolean }) => {
   )
   const response = useMemo(() => ({ data }), [data])
 
-  return {
-    response,
-  }
+  return { response, received: data !== initConnSummaryData }
 }

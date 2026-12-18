@@ -1,16 +1,9 @@
-import {
-  ArrowDownwardRounded,
-  ArrowUpwardRounded,
-  ErrorOutlineRounded,
-  MemoryRounded,
-} from '@mui/icons-material'
-import type { BoxProps, SvgIconProps, TypographyProps } from '@mui/material'
-import { Box, Typography } from '@mui/material'
 import { useEffect, useRef } from 'react'
-import { ErrorBoundary } from 'react-error-boundary'
 import { useTranslation } from 'react-i18next'
 
+import { useConnectionSummaryData } from '@/hooks/use-connection-data'
 import { useMemoryData } from '@/hooks/use-memory-data'
+import { useSystemState } from '@/hooks/use-system-state'
 import { useTrafficData } from '@/hooks/use-traffic-data'
 import { useVerge } from '@/hooks/use-verge'
 import { useVisibility } from '@/hooks/use-visibility'
@@ -18,154 +11,79 @@ import parseTraffic from '@/utils/parse-traffic'
 
 import { TrafficGraph, type TrafficRef } from './traffic-graph'
 
-const unavailableSx = {
-  p: 1,
-  minHeight: 60,
-  display: 'flex',
-  alignItems: 'center',
-  justifyContent: 'center',
-  bgcolor: 'error.light',
-  borderRadius: 1,
-  color: 'error.contrastText',
-}
-
-const TrafficUnavailableFallback = () => {
+export function ClientFoot() {
   const { t } = useTranslation()
-
+  const { runningMode, isLoading } = useSystemState()
+  const visible = useVisibility()
+  const enabled = visible && !isLoading && runningMode !== 'NotRunning'
+  const {
+    received: trafficReady,
+    response: { data: traffic },
+  } = useTrafficData({ enabled })
+  const {
+    received: countReady,
+    response: {
+      data: { activeConnectionCount },
+    },
+  } = useConnectionSummaryData({ enabled })
+  const rate = (value?: number) =>
+    enabled && trafficReady && value != null
+      ? parseTraffic(value).join(' ') + '/s'
+      : '—'
   return (
-    <Box sx={unavailableSx}>
-      <ErrorOutlineRounded sx={{ mr: 1, fontSize: 20 }} />
-      <Typography variant="caption">
-        {t('shared.feedback.errors.trafficUnavailable')}
-      </Typography>
-    </Box>
+    <>
+      <span title={t('home.components.traffic.metrics.downloadSpeed')}>
+        <b>↓</b> {rate(traffic?.down)}
+      </span>
+      <span title={t('home.components.traffic.metrics.uploadSpeed')}>
+        <b>↑</b> {rate(traffic?.up)}
+      </span>
+      <span>
+        {enabled && countReady ? activeConnectionCount : '—'}{' '}
+        {t('connections.page.title')}
+      </span>
+    </>
   )
 }
 
-// Stable identities keep the emotion sx cache effective across the ~1Hz
-// traffic-driven re-renders of LayoutTraffic.
-const boxStyle = {
-  sx: {
-    display: 'flex',
-    alignItems: 'center',
-    whiteSpace: 'nowrap',
-  },
-} satisfies Pick<BoxProps, 'sx'>
-const memoryBoxStyle: Pick<BoxProps, 'sx'> = {
-  sx: {
-    ...boxStyle.sx,
-    cursor: 'auto',
-  },
-}
-const iconStyle: Pick<SvgIconProps, 'sx'> = {
-  sx: { mr: '8px', fontSize: 16 },
-}
-const valStyle: Pick<TypographyProps, 'component' | 'sx'> = {
-  component: 'span',
-  sx: { flex: '1 1 56px', userSelect: 'none', textAlign: 'center' },
-}
-const unitStyle: Pick<TypographyProps, 'component' | 'color' | 'sx'> = {
-  component: 'span',
-  color: 'grey.500',
-  sx: {
-    flex: '0 1 27px',
-    userSelect: 'none',
-    fontSize: '12px',
-    textAlign: 'right',
-  },
-}
-
-export const LayoutTraffic = () => {
+export function TrafficDetails() {
   const { t } = useTranslation()
   const { verge } = useVerge()
-
-  const trafficGraph = verge?.traffic_graph ?? true
-  const displayMemory = verge?.enable_memory_usage ?? true
-
-  const trafficRef = useRef<TrafficRef>(null)
-  const pageVisible = useVisibility()
-
-  const {
-    response: { data: traffic },
-  } = useTrafficData({ enabled: pageVisible })
+  const enabled = useVisibility()
+  const graphRef = useRef<TrafficRef>(null)
+  const showGraph = verge?.traffic_graph !== false
   const {
     response: { data: memory },
-  } = useMemoryData({ enabled: displayMemory && pageVisible })
-
+  } = useMemoryData({ enabled: enabled && !!verge?.enable_memory_usage })
+  const {
+    response: { data: traffic },
+  } = useTrafficData({ enabled: enabled && showGraph })
   useEffect(() => {
-    if (trafficRef.current) {
-      trafficRef.current.appendData({
-        up: traffic?.up || 0,
-        down: traffic?.down || 0,
-        upTotal: traffic?.upTotal || 0,
-        downTotal: traffic?.downTotal || 0,
+    if (traffic)
+      graphRef.current?.appendData({
+        ...traffic,
+        upTotal: traffic.upTotal ?? 0,
+        downTotal: traffic.downTotal ?? 0,
       })
-    }
   }, [traffic])
-
-  const [up, upUnit] = parseTraffic(traffic?.up || 0)
-  const [down, downUnit] = parseTraffic(traffic?.down || 0)
-  const [inuse, inuseUnit] = parseTraffic(memory?.inuse || 0)
-
+  if (!showGraph && !verge?.enable_memory_usage) return null
   return (
-    <ErrorBoundary
-      FallbackComponent={TrafficUnavailableFallback}
-      onError={(error, errorInfo) =>
-        console.error('[LayoutTraffic]', error, errorInfo)
-      }
-    >
-      <Box sx={{ position: 'relative' }}>
-        {trafficGraph && pageVisible && (
-          <div
-            style={{ width: '100%', height: 60, marginBottom: 6 }}
-            onClick={trafficRef.current?.toggleStyle}
-          >
-            <TrafficGraph ref={trafficRef} />
-          </div>
-        )}
-
-        <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75 }}>
-          <Box
-            title={`${t('home.components.traffic.metrics.uploadSpeed')}`}
-            {...boxStyle}
-          >
-            <ArrowUpwardRounded
-              {...iconStyle}
-              color={(traffic?.up || 0) > 0 ? 'secondary' : 'disabled'}
-            />
-            <Typography {...valStyle} color="secondary">
-              {up}
-            </Typography>
-            <Typography {...unitStyle}>{upUnit}/s</Typography>
-          </Box>
-
-          <Box
-            title={`${t('home.components.traffic.metrics.downloadSpeed')}`}
-            {...boxStyle}
-          >
-            <ArrowDownwardRounded
-              {...iconStyle}
-              color={(traffic?.down || 0) > 0 ? 'primary' : 'disabled'}
-            />
-            <Typography {...valStyle} color="primary">
-              {down}
-            </Typography>
-            <Typography {...unitStyle}>{downUnit}/s</Typography>
-          </Box>
-
-          {displayMemory && (
-            <Box
-              title={`${t('home.components.traffic.metrics.memoryUsage')} `}
-              {...memoryBoxStyle}
-              color={'disabled'}
-            >
-              <MemoryRounded {...iconStyle} />
-              <Typography {...valStyle}>{inuse}</Typography>
-              <Typography {...unitStyle}>{inuseUnit}</Typography>
-            </Box>
-          )}
-        </Box>
-      </Box>
-    </ErrorBoundary>
+    <div className="tools-traffic">
+      {showGraph && (
+        <button
+          type="button"
+          aria-label={t('home.page.cards.trafficStats')}
+          onClick={() => graphRef.current?.toggleStyle()}
+        >
+          <TrafficGraph ref={graphRef} />
+        </button>
+      )}
+      {verge?.enable_memory_usage && (
+        <span>
+          {t('home.components.traffic.metrics.memoryUsage')}{' '}
+          {enabled && memory ? parseTraffic(memory.inuse).join(' ') : '—'}
+        </span>
+      )}
+    </div>
   )
 }

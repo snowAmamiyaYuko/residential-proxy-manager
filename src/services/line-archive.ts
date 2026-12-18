@@ -29,6 +29,7 @@ export interface Archive {
   unreadable: number
   unmatched: number
   checking: boolean
+  progress?: { done: number; total: number }
   checkedAt?: number
 }
 
@@ -267,13 +268,23 @@ export async function loadArchive(read: ReadArchive): Promise<Archive> {
       unreadable++
     }
   }
-  const progress = files.get('patrol-status.json')
+  const readStatus = files.get('patrol-status.json')
   let checking = false
-  if (progress) {
+  let progress: Archive['progress']
+  if (readStatus) {
     try {
-      checking = ['starting', 'primary', 'secondary'].includes(
-        JSON.parse(await progress()).stage,
-      )
+      const status = JSON.parse(await readStatus())
+      checking = ['starting', 'primary', 'secondary'].includes(status.stage)
+      if (
+        checking &&
+        Number.isInteger(status.completed) &&
+        Number.isInteger(status.total) &&
+        status.total > 0 &&
+        status.completed >= 0 &&
+        status.completed <= status.total
+      ) {
+        progress = { done: status.completed, total: status.total }
+      }
     } catch {
       unreadable++
     }
@@ -286,6 +297,7 @@ export async function loadArchive(read: ReadArchive): Promise<Archive> {
     lines,
     ...patrol,
     checking,
+    progress,
     unreadable,
     unmatched: favorites.size - matched.size,
   }

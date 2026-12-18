@@ -221,8 +221,8 @@ export interface TranslationResources {
         checking: string
         checkingNote: string
         choose: string
-        classic: string
         close: string
+        completed: string
         coreRunning: string
         coreStopped: string
         currentCheck: string
@@ -234,24 +234,30 @@ export interface TranslationResources {
         failed: string
         failedRead: string
         favorites: string
+        followTheme: string
         foundFace: string
         history: string
         idle: string
         ip: string
         line: string
+        linesCount: string
         loading: string
         locate: string
         lostFace: string
         measured: string
+        menu: string
         modeDirect: string
         modeGlobal: string
         modeRule: string
         moon: string
+        networkTools: string
         noChain: string
         noIp: string
         noLines: string
         noPatrol: string
         off: string
+        offline: string
+        offlineCount: string
         ok: string
         on: string
         onlineFace: string
@@ -283,6 +289,7 @@ export interface TranslationResources {
         tested: string
         time: string
         title: string
+        tools: string
         unknown: string
         untested: string
         warning: string

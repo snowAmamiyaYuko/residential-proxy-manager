@@ -1,7 +1,9 @@
 {
   "lines": {
-    "title": "Residential lines",
-    "classic": "Classic home",
+    "title": "Proxy yönetimi",
+    "tools": "Araçlar",
+    "menu": "Menü",
+    "offline": "Çevrimdışı",
     "choose": "Choose folder",
     "change": "Change folder",
     "refresh": "Refresh",
@@ -21,7 +23,7 @@
     "favorites": "Favorites",
     "tested": "Past passes",
     "patrol": "Checks",
-    "chains": "Chains",
+    "chains": "Geçerli yol",
     "detail": "Line details",
     "close": "Close",
     "noLines": "No records in this list",
@@ -39,11 +41,11 @@
     "history": "Previous results",
     "elapsed": "Probe time",
     "time": "Checked",
-    "enabled": "Selected",
+    "enabled": "Etkin",
     "saved": "Saved",
     "changed": "IP changed",
     "unknown": "Inconclusive",
-    "ok": "Reachable",
+    "ok": "Kullanılabilir",
     "recovered": "Rechecked",
     "noIp": "No IP",
     "failed": "Both failed",
@@ -81,7 +83,12 @@
     "cachedIp": "IP at last pass",
     "checkedIp": "IP at last check",
     "line": "Line",
-    "locate": "Find location or IP"
+    "locate": "Find location or IP",
+    "networkTools": "Ağ araçları",
+    "linesCount": "hat",
+    "offlineCount": "çevrimdışı",
+    "completed": "Kontrol edildi",
+    "followTheme": "Uygulama temasını kullan"
   },
   "page": {
     "tooltips": {

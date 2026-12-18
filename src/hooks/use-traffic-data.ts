@@ -45,5 +45,9 @@ export const useTrafficData = (options?: { enabled?: boolean }) => {
     }),
   })
 
-  return { response, refreshGetClashTraffic: refresh }
+  return {
+    response,
+    refreshGetClashTraffic: refresh,
+    received: response.data !== undefined && response.data !== FALLBACK_TRAFFIC,
+  }
 }

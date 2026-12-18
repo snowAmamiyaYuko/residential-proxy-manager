@@ -2,6 +2,7 @@ import { WarningRounded } from '@mui/icons-material'
 import { Box, Button, ButtonGroup } from '@mui/material'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useLocation } from 'react-router'
 
 import {
   BaseEmpty,
@@ -23,8 +24,9 @@ const readGroup = (value: string): string =>
 const ProxyPage = () => {
   const { t } = useTranslation()
 
-  // 从 localStorage 恢复链式代理按钮状态
+  const location = useLocation()
   const [isChainMode, setIsChainMode] = useState(() => {
+    if (location.state?.chainEditor) return true
     try {
       const saved = localStorage.getItem('proxy-chain-mode-enabled')
       return saved === 'true'

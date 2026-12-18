@@ -6,6 +6,7 @@ import {
 import { Theme as TauriOsTheme } from '@tauri-apps/api/window'
 import { useEffect, useMemo } from 'react'
 
+import { useLocalStorage } from '@/hooks/use-local-storage'
 import { useVerge } from '@/hooks/use-verge'
 import { defaultDarkTheme, defaultTheme } from '@/pages/_theme'
 import { useSetThemeMode, useThemeMode } from '@/services/states'
@@ -148,7 +149,10 @@ export const useCustomTheme = () => {
     }
   }, [mode, appWindow, theme_mode])
 
+  const [skin] = useLocalStorage<string>('line-home-skin', 'auto')
+  const paletteMode = skin === 'moon' ? 'dark' : skin === 'sun' ? 'light' : mode
   const theme = useMemo(() => {
+    const mode = paletteMode
     const setting = theme_setting || {}
     const dt = mode === 'light' ? defaultTheme : defaultDarkTheme
     let muiTheme: MuiTheme
@@ -318,7 +322,7 @@ export const useCustomTheme = () => {
     }
 
     return muiTheme
-  }, [mode, theme_setting, userBackgroundImage, hasUserBackground])
+  }, [paletteMode, theme_setting, userBackgroundImage, hasUserBackground])
 
   useEffect(() => {
     const id = setTimeout(() => {

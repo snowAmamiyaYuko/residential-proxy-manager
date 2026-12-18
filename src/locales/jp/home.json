@@ -1,7 +1,9 @@
 {
   "lines": {
-    "title": "回線ホーム",
-    "classic": "従来のホーム",
+    "title": "プロキシ管理",
+    "tools": "ツール",
+    "menu": "メニュー",
+    "offline": "一時オフライン",
     "choose": "フォルダーを選択",
     "change": "変更",
     "refresh": "更新",
@@ -21,7 +23,7 @@
     "favorites": "お気に入り",
     "tested": "合格履歴",
     "patrol": "監視履歴",
-    "chains": "プロキシチェーン",
+    "chains": "現在の経路",
     "detail": "回線の詳細",
     "close": "閉じる",
     "noLines": "記録がありません",
@@ -39,11 +41,11 @@
     "history": "測定履歴",
     "elapsed": "所要時間",
     "time": "確認時刻",
-    "enabled": "選択中",
+    "enabled": "使用中",
     "saved": "保存済み",
     "changed": "出口変更",
     "unknown": "測定異常",
-    "ok": "接続可",
+    "ok": "利用可",
     "recovered": "再確認済み",
     "noIp": "IP 不明",
     "failed": "両経路失敗",
@@ -81,7 +83,12 @@
     "cachedIp": "合格時の IP",
     "checkedIp": "確認時の IP",
     "line": "回線",
-    "locate": "地域または IP を検索"
+    "locate": "地域または IP を検索",
+    "networkTools": "ネットワーク診断",
+    "linesCount": "回線",
+    "offlineCount": "件オフライン",
+    "completed": "確認済み",
+    "followTheme": "アプリのテーマに合わせる"
   },
   "page": {
     "tooltips": {

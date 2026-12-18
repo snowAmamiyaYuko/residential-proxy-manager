@@ -1,7 +1,9 @@
 {
   "lines": {
-    "title": "家用線路首頁",
-    "classic": "原版首頁",
+    "title": "代理管理",
+    "tools": "工具箱",
+    "menu": "全部功能",
+    "offline": "暫時離線",
     "choose": "選擇資料夾",
     "change": "更換資料夾",
     "refresh": "重新整理",
@@ -21,7 +23,7 @@
     "favorites": "我的收藏",
     "tested": "歷史通過",
     "patrol": "巡檢紀錄",
-    "chains": "代理鏈",
+    "chains": "目前鏈路",
     "detail": "線路詳情",
     "close": "關閉",
     "noLines": "目前沒有紀錄",
@@ -39,11 +41,11 @@
     "history": "歷史實測",
     "elapsed": "探測耗時",
     "time": "巡檢時間",
-    "enabled": "已選用",
+    "enabled": "使用中",
     "saved": "已儲存",
     "changed": "出口變更",
     "unknown": "測量異常",
-    "ok": "可連線",
+    "ok": "可用",
     "recovered": "複查通過",
     "noIp": "可連線 · 無 IP",
     "failed": "雙路失敗",
@@ -81,7 +83,12 @@
     "cachedIp": "上次通過的 IP",
     "checkedIp": "巡檢出口 IP",
     "line": "線路",
-    "locate": "搜尋地名或 IP"
+    "locate": "搜尋地名或 IP",
+    "networkTools": "網路與檢測",
+    "linesCount": "條線路",
+    "offlineCount": "條離線",
+    "completed": "已檢查",
+    "followTheme": "跟隨應用程式主題"
   },
   "page": {
     "tooltips": {
