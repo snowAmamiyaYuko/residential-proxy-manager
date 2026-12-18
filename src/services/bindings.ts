@@ -77,6 +77,8 @@ export const commands = {
   getRuntimeConfig: () =>
     __TAURI_INVOKE<YamlMapping | null>('get_runtime_config'),
   getProxyView: () => __TAURI_INVOKE<ProxyViewV1_Serialize>('get_proxy_view'),
+  measureLineExits: (profileUid: string, nodes: string[]) =>
+    __TAURI_INVOKE<string[]>('measure_line_exits', { profileUid, nodes }),
   getRuntimeYaml: () => __TAURI_INVOKE<string>('get_runtime_yaml'),
   getRuntimeLogs: () => __TAURI_INVOKE<RuntimeLogs>('get_runtime_logs'),
   invokeUwpTool: () => __TAURI_INVOKE<null>('invoke_uwp_tool'),

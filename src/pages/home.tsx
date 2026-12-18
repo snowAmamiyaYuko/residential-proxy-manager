@@ -37,6 +37,7 @@ import { ProxyTunCard } from '@/components/home/proxy-tun-card'
 import { TrafficDetails } from '@/components/layout/layout-traffic'
 import { UpdateButton } from '@/components/layout/update-button'
 import { useProfiles } from '@/hooks/use-profiles'
+import { useHomeChain } from '@/hooks/use-home-chain'
 import { useSystemProxyState } from '@/hooks/use-system-proxy-state'
 import { useSystemState } from '@/hooks/use-system-state'
 import { useVerge } from '@/hooks/use-verge'
@@ -48,7 +49,6 @@ import {
 import { entry_lightweight_mode } from '@/services/cmds'
 import { mutate } from '@/services/mutate'
 import { showNotice } from '@/services/notice-service'
-import { isChainActive } from '@/types/proxy-view'
 import { openExternalUrl } from '@/utils/open-external-url'
 
 const preloadTestCard = () =>
@@ -255,33 +255,16 @@ function HomePage() {
   const navigate = useNavigate()
   const mode = clashConfig?.mode?.toLowerCase()
   const running = isLoading ? undefined : runningMode !== 'NotRunning'
-  const chains = Object.entries(current?.proxy_chains ?? {}).map(
-    ([group, chain]) => {
-      const live =
-        proxyView?.global?.name === group
-          ? proxyView.global
-          : proxyView?.groups.find((item) => item.name === group)
-      const inUse =
-        mode === 'global'
-          ? live === proxyView?.global
-          : mode === 'rule' && live !== proxyView?.global
-      return {
-        group,
-        nodes: chain.nodes,
-        enabled: Boolean(running && inUse && isChainActive(live, chain)),
-      }
-    },
-  )
+  const chain=useHomeChain(current,proxyView,mode,running)
   return (
     <LineDashboard
-      key={location.key}
+      key={location.key+(current?.uid??'')}
       text={text}
       runtime={{
-        showChain: location.search === '?view=chain',
+        chain,
         running,
         proxy: indicator,
         tun: clashConfig?.tun?.enable,
-        chains,
         mode:
           mode === 'rule'
             ? text.modeRule

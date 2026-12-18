@@ -29,7 +29,7 @@ export interface Archive {
   unreadable: number
   unmatched: number
   checking: boolean
-  progress?: { done: number; total: number }
+  progress?: { done: number; total: number; active:string[] }
   checkedAt?: number
 }
 
@@ -283,7 +283,8 @@ export async function loadArchive(read: ReadArchive): Promise<Archive> {
         status.completed >= 0 &&
         status.completed <= status.total
       ) {
-        progress = { done: status.completed, total: status.total }
+        const active = Array.isArray(status.active) ? status.active.filter((key:unknown)=>typeof key==='string' && /^[a-f0-9]{64}$/.test(key)).slice(0,2):[]
+        progress = { done: status.completed, total: status.total, active }
       }
     } catch {
       unreadable++

@@ -43,6 +43,7 @@ pub fn builder() -> tauri_specta::Builder<tauri::Wry> {
             cmd::change_clash_core,
             cmd::get_runtime_config,
             cmd::get_proxy_view,
+            cmd::measure_line_exits,
             cmd::get_runtime_yaml,
             cmd::get_runtime_logs,
             cmd::invoke_uwp_tool,

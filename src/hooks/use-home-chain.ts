@@ -1,0 +1,94 @@
+import { use, useEffect, useMemo, useState } from 'react'
+
+import {useRuntimeConfig} from '@/hooks/use-clash'
+import {LineArchiveContext} from '@/hooks/use-line-archive'
+import {measureLineExits} from '@/services/cmds'
+import {changeRoute,readRoute} from '@/services/home-chain'
+import {isChainActive,selectChainMembers,type ProxyViewV1} from '@/types/proxy-view'
+
+const nonHops = new Set(['direct','reject','reject-drop','rejectdrop','dns','pass','compatible','chain'])
+type ChangeResult=Awaited<ReturnType<typeof changeRoute>>|'noFront'|'unavailable'|'advanced'|'direct'
+type Measurement = {key:string;ips:string[]}
+
+export function useHomeChain(profile:IProfileItem|undefined, view:ProxyViewV1|undefined, mode:string|undefined,running:boolean|undefined){
+ const {archive}=use(LineArchiveContext)!
+ const {data:config}=useRuntimeConfig()
+ const [pending,setPending]=useState(false)
+ const [result,setResult]=useState<ChangeResult>()
+ const [measurement,setMeasurement]=useState<Measurement>()
+ const [revision,setRevision]=useState(0)
+ const groups=mode==='global'?view?.global?[view.global]:[]:mode==='rule'?view?.groups.filter(g=>g.type==='Selector'||g.type==='URLTest')??[]:[]
+ const saved=profile?.proxy_chains
+ const group=groups.find(g=>saved?.[g.name]&&isChainActive(g,saved[g.name]))??
+ groups.find(g=>g.name==='Proxies')??groups.find(g=>saved?.[g.name])??groups[0]
+ const current=profile&&group?readRoute(profile,group):undefined
+ const groupName=group?.name
+ const choices=useMemo(()=>{
+   if(!view||!groupName||!profile)return []
+   const proxies=(config as (IConfigData&{proxies?:unknown})|undefined)?.proxies
+   const tls=new Set<string>()
+   if(Array.isArray(proxies)){
+     for(const p of proxies)if(p?.tls===true&&p?.type==='http')tls.add(p.name)
+   }
+   const known=new Map(archive?.lines.map(line=>[line.label,line]))
+   const last=new Map(archive?.checks.slice().reverse().map(row=>[row.key,row]))
+   const seen=new Set<string>()
+   return selectChainMembers(view,groupName,proxies).flatMap(({member})=>{
+     if(member.kind!=='node')return []
+     const node=member.node
+     const kind=node.type.toLowerCase()
+     if(node.dialerProxy||nonHops.has(kind)||seen.has(node.name))return []
+     seen.add(node.name)
+     const line=known.get(node.name)
+     const check=line?last.get(line.key):undefined
+     const exit=kind==='openvpn'||!!line||tls.has(node.name)&&(/^(?:HTTPS|URnetwork)\b/i.test(node.name)||profile.proxy_chains?.[groupName]?.nodes.at(-1)===node.name)
+     const latency=node.history.at(-1)?.delay
+     return [{
+       name:node.name,exit,line,ip:check?.ip??line?.ip,
+       delay:latency&&latency>0&&latency<16000?latency:line?.delay??undefined,
+       offline:check?.state==='failed',type:tls.has(node.name)?'HTTPS':node.type,
+     }]
+   })
+ },[archive,config,groupName,profile,view])
+ const path=current?.nodes??[]
+ const advanced=path.length>2
+ const front=path.length>1?path[0]:choices.find(node=>!node.exit&&node.name===path[0])?.name
+ const exit=path.length>1?path.at(-1):undefined
+ const uid=current?.uid
+ const key=JSON.stringify([uid,groupName,front,exit,revision])
+ useEffect(()=>{
+   if(!uid||!front||!running||advanced||pending)return
+   let stale=false
+   const poll=async()=>{
+     const ips=await measureLineExits(uid,exit?[front,exit]:[front]).catch(()=>[])
+     if(!stale)setMeasurement({key,ips})
+   }
+   const timer=setTimeout(()=>void poll(),250)
+   const periodic=setInterval(()=>{if(!document.hidden)void poll()},300000)
+   return ()=>{stale=true;clearTimeout(timer);clearInterval(periodic)}
+ },[uid,front,exit,advanced,running,pending,key])
+
+ const blocked=mode==='direct'?'direct':advanced?'advanced':!running||!current?.uid?'unavailable':undefined
+ const choose=async(side:'front'|'exit',name?:string)=>{
+   if(pending)return
+   if(blocked||!current){setResult(blocked??'unavailable');return}
+   const nextFront=side==='front'?name:front
+   const nextExit=side==='exit'?name:exit
+   if(!nextFront){setResult('noFront');return}
+   if(!choices.some(c=>c.name===nextFront&&!c.exit)||nextExit&&!choices.some(c=>c.name===nextExit&&c.exit)){
+     setResult('unavailable');return
+   }
+   setResult(undefined)
+   setPending(true)
+   try{
+     const update=await changeRoute(current,nextExit?[nextFront,nextExit]:[nextFront])
+     setResult(update)
+     setRevision(value=>value+1)
+   }finally{setPending(false)}
+ }
+ const latency=current?.now?Object.values(view?.records??{}).find(node=>node.name===current.now)?.history.at(-1)?.delay:undefined
+ return {front,exit,choices,blocked,pending,choose,result,advanced,
+   clearResult:()=>setResult(undefined),
+   ips:running&&!pending&&measurement?.key===key?measurement.ips:[],
+   latency:latency&&latency>0&&latency<16000?latency:undefined}
+}

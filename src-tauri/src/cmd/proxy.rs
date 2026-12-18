@@ -12,6 +12,12 @@ fn selection_error(error: anyhow::Error) -> CommandFailure {
 
 #[tauri::command]
 #[specta::specta]
+pub async fn measure_line_exits(profile_uid: String, nodes: Vec<String>) -> CmdResult<Vec<String>> {
+    crate::feat::line_probe::measure(&profile_uid, &nodes).await.stringify_err()
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn set_proxy_chain(
     profile_uid: String,
     group_names: Vec<tristr::alias::String>,
