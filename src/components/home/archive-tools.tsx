@@ -17,7 +17,11 @@ const SCREEN_STAGES: Record<string, string> = {
   publishing: '合成并热重载订阅',
 }
 
-function EnginePanel() {
+function EnginePanel({
+  onOpenRecent,
+}: {
+  onOpenRecent: (keys: string[]) => void
+}) {
   const bridge = getLineEngineBridge()
   const [status, setStatus] = useState<LineEngineStatus | null>(null)
   const [showSettings, setShowSettings] = useState(false)
@@ -125,6 +129,17 @@ function EnginePanel() {
             {' · 上次筛选通过 '}
             {status.screen.passed}（发布 {status.screen.published}，清理劣质{' '}
             {status.screen.pruned}）
+            {status.screen.passed > 0 && (
+              <>
+                {' '}
+                <button
+                  type="button"
+                  onClick={() => onOpenRecent(status.screen.passedKeys ?? [])}
+                >
+                  查看本轮通过
+                </button>
+              </>
+            )}
           </>
         )}
       </p>
@@ -303,15 +318,30 @@ export function ArchiveTools({
   const fileRef = useRef<HTMLInputElement>(null)
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState('')
+  const [sortByLatest, setSortByLatest] = useState(true)
+  const [onlyUnfavorited, setOnlyUnfavorited] = useState(false)
+  const [roundKeys, setRoundKeys] = useState<string[] | null>(null)
   const search = query.trim().toLowerCase()
   const lines = archive?.lines ?? []
   const current = lines.find((line) => line.key === selected)
   if (library) {
-    const results = lines.filter((line) =>
-      [line.location, line.ip, line.protocol].some((value) =>
-        value.toLowerCase().includes(search),
-      ),
-    )
+    const roundSet = roundKeys?.length ? new Set(roundKeys) : null
+    const results = lines
+      .filter(
+        (line) =>
+          (!roundSet || roundSet.has(line.key)) &&
+          (!onlyUnfavorited || !line.favorite) &&
+          [line.location, line.ip, line.protocol].some((value) =>
+            value.toLowerCase().includes(search),
+          ),
+      )
+      .sort((a, b) =>
+        sortByLatest
+          ? (b.measured || '').localeCompare(a.measured || '') ||
+            (b.speed ?? -1) - (a.speed ?? -1)
+          : (a.risk ?? 101) - (b.risk ?? 101) ||
+            (b.speed ?? -1) - (a.speed ?? -1),
+      )
     return (
       <div className="line-home tool-history">
         {current ? (
@@ -331,6 +361,21 @@ export function ArchiveTools({
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
               />
+              <button type="button" onClick={() => setSortByLatest((v) => !v)}>
+                {sortByLatest ? '最新通过优先' : '风险与速度'}
+              </button>
+              <button
+                type="button"
+                aria-pressed={onlyUnfavorited}
+                onClick={() => setOnlyUnfavorited((v) => !v)}
+              >
+                {onlyUnfavorited ? '✓ 仅看未收藏' : '仅看未收藏'}
+              </button>
+              {roundSet && (
+                <button type="button" onClick={() => setRoundKeys(null)}>
+                  显示全部
+                </button>
+              )}
               <span>
                 {results.length} / {lines.length}
               </span>
@@ -355,6 +400,7 @@ export function ArchiveTools({
                             type="button"
                             onClick={() => setSelected(line.key)}
                           >
+                            {line.favorite ? '★ ' : ''}
                             {line.location}
                           </button>
                         </td>
@@ -429,6 +475,7 @@ export function ArchiveTools({
               onClick={() => {
                 setSelected('')
                 setQuery('')
+                setRoundKeys(null)
                 openLibrary()
               }}
             >
@@ -440,7 +487,15 @@ export function ArchiveTools({
           </>
         )}
       </div>
-      <EnginePanel />
+      <EnginePanel
+        onOpenRecent={(keys) => {
+          setSelected('')
+          setQuery('')
+          setSortByLatest(true)
+          setRoundKeys(keys.length ? keys : null)
+          openLibrary()
+        }}
+      />
       {reading && <p role="status">{t.loading}</p>}
       {failed && <p role="alert">{t.failedRead}</p>}
       {archive && (archive.unmatched > 0 || archive.unreadable > 0) && (

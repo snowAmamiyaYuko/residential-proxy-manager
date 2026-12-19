@@ -28,6 +28,7 @@ export interface LineEngineStatus {
     passed: number
     pruned: number
     published: number
+    passedKeys?: string[]
     lastAt: number | null
     lastError: string
   }

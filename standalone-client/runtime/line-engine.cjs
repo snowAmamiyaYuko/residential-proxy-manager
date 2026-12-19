@@ -366,6 +366,7 @@ function createLineEngine({
   const statusFile = path.join(engineDir, 'patrol-status.json')
   const historyFile = path.join(engineDir, 'patrol-history.json')
   const labelsFile = path.join(engineDir, 'stable-labels.json')
+  const lastScreenFile = path.join(engineDir, 'last-screen.json')
 
   function loadConditions() {
     const defaults = defaultEngineConditions(qualityLib)
@@ -384,15 +385,19 @@ function createLineEngine({
     lastAt: null,
     lastIssue: '',
   }
+  const savedLastScreen = readJsonSafe(lastScreenFile, null)
   let screenState = {
     running: false,
     stage: 'idle',
     done: 0,
     total: 0,
-    passed: 0,
-    pruned: 0,
-    published: 0,
-    lastAt: null,
+    passed: Number(savedLastScreen?.passed || 0),
+    pruned: Number(savedLastScreen?.pruned || 0),
+    published: Number(savedLastScreen?.published || 0),
+    passedKeys: Array.isArray(savedLastScreen?.passedKeys)
+      ? savedLastScreen.passedKeys
+      : [],
+    lastAt: savedLastScreen?.lastAt || null,
     lastError: '',
   }
 
@@ -935,6 +940,7 @@ function createLineEngine({
       passed: 0,
       pruned: 0,
       published: 0,
+      passedKeys: screenState.passedKeys || [],
       lastAt: screenState.lastAt,
       lastError: '',
     }
@@ -1061,7 +1067,9 @@ function createLineEngine({
         }
         screenState.pruned = pruned
 
-        // Build publishable exit nodes according to publishMode & publishLimit
+        // Build publishable exit nodes:
+        // - Always keep ALL favorites intact (never drop a favorite due to publishLimit)
+        // - Add up to publishLimit newly passed non-favorite nodes in tested/combined modes
         const limit = Math.max(
           1,
           Math.min(100, Number(cond.publishLimit || 12)),
@@ -1069,10 +1077,10 @@ function createLineEngine({
         const publishExits = []
         const seenNames = new Set()
         const pushExit = (node) => {
-          if (!node || seenNames.has(node.name) || publishExits.length >= limit)
-            return
+          if (!node || seenNames.has(node.name)) return false
           seenNames.add(node.name)
           publishExits.push(node)
+          return true
         }
 
         if (
@@ -1081,17 +1089,25 @@ function createLineEngine({
         ) {
           for (const fav of favorites) pushExit(fav)
         }
+        let addedTested = 0
         if (cond.publishMode === 'tested' || cond.publishMode === 'combined') {
           for (const row of passedRows) {
+            if (addedTested >= limit) break
             const id = row.Profile.toUpperCase()
             const item = byProfileId.get(id)
             if (!item) continue
-            pushExit({
-              ...item.node,
-              name: labels[id] || formatDisplayLabel(row),
-            })
+            const name = labels[id] || formatDisplayLabel(row)
+            if (pushExit({ ...item.node, name })) {
+              addedTested++
+            }
           }
         }
+
+        const passedKeys = passedRows.map((row) => {
+          const id = row.Profile.toUpperCase()
+          return sha256(labels[id] || formatDisplayLabel(row))
+        })
+        screenState.passedKeys = passedKeys
 
         if (publishExits.length > 0 && typeof onPublishExits === 'function') {
           await onPublishExits(publishExits)
@@ -1099,6 +1115,16 @@ function createLineEngine({
         }
 
         screenState.lastAt = Date.now()
+        atomicWrite(
+          lastScreenFile,
+          JSON.stringify({
+            lastAt: screenState.lastAt,
+            passed: passedRows.length,
+            pruned,
+            published: screenState.published,
+            passedKeys,
+          }),
+        )
         writeLog(
           'INFO',
           `Built-in screen finished: tested=${rows.length}, passed=${passedRows.length}, pruned=${pruned}, published=${screenState.published}`,
