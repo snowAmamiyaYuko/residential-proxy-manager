@@ -202,6 +202,9 @@ pub fn get_encryption_key() -> Result<Vec<u8>> {
 }
 
 pub fn ipc_path() -> Result<PathBuf> {
+    if crate::core::service::ISOLATED_SIDECAR_ONLY {
+        return sidecar_ipc_path();
+    }
     Ok(PathBuf::from(clash_verge_service_ipc::mihomo_ipc_path(
         &crate::core::owner_identity::current_owner_identity()?,
     )))

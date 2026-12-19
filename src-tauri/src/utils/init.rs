@@ -551,24 +551,30 @@ pub fn init_scheme() -> Result<()> {
     use tauri::utils::platform::current_exe;
     use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
+    #[cfg(debug_assertions)]
+    const SCHEME: &str = "proxy-manager-dev";
+    #[cfg(not(debug_assertions))]
+    const SCHEME: &str = "proxy-manager";
+
     let app_exe = current_exe()?;
     let app_exe = dunce::canonicalize(app_exe)?;
     let app_exe = app_exe.to_string_lossy().into_owned();
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let (clash, _) = hkcu.create_subkey("Software\\Classes\\Clash")?;
-    clash.set_value("", &"Clash Verge")?;
-    clash.set_value("URL Protocol", &"Clash Verge URL Scheme Protocol")?;
-    let (default_icon, _) = hkcu.create_subkey("Software\\Classes\\Clash\\DefaultIcon")?;
+    let base_key = format!("Software\\Classes\\{SCHEME}");
+    let (scheme_key, _) = hkcu.create_subkey(&base_key)?;
+    scheme_key.set_value("", &"ProxyManager")?;
+    scheme_key.set_value("URL Protocol", &"ProxyManager URL Scheme Protocol")?;
+    let (default_icon, _) = hkcu.create_subkey(format!("{base_key}\\DefaultIcon"))?;
     default_icon.set_value("", &app_exe)?;
-    let (command, _) = hkcu.create_subkey("Software\\Classes\\Clash\\Shell\\Open\\Command")?;
+    let (command, _) = hkcu.create_subkey(format!("{base_key}\\Shell\\Open\\Command"))?;
     command.set_value("", &format!("{app_exe} \"%1\""))?;
 
     Ok(())
 }
 #[cfg(target_os = "linux")]
 pub fn init_scheme() -> Result<()> {
-    const DESKTOP_FILE: &str = "clash-verge.desktop";
+    const DESKTOP_FILE: &str = "proxy-manager.desktop";
 
     for scheme in DEEP_LINK_SCHEMES {
         let handler = format!("x-scheme-handler/{scheme}");
@@ -594,7 +600,7 @@ pub const fn init_scheme() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-const DEEP_LINK_SCHEMES: &[&str] = &["clash", "clash-verge"];
+const DEEP_LINK_SCHEMES: &[&str] = &["proxy-manager"];
 
 pub async fn startup_script() -> Result<()> {
     let app_handle = handle::Handle::app_handle();

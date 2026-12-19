@@ -391,7 +391,7 @@ impl CoreManager {
                 anyhow::bail!("Sidecar continuation is not allowed from {mode:?} / {status:?}");
             }
             #[cfg(target_os = "windows")]
-            if matches!(*mode, RunningMode::NotRunning) {
+            if !crate::core::service::ISOLATED_SIDECAR_ONLY && matches!(*mode, RunningMode::NotRunning) {
                 clash_verge_service_ipc::execution::check_sidecar_available()
                     .await
                     .map_err(super::state::explain_core_occupancy)?;
@@ -832,6 +832,9 @@ impl CoreManager {
     }
 
     async fn prepare_startup(&self) -> StartupDecision {
+        if crate::core::service::ISOLATED_SIDECAR_ONLY {
+            return StartupDecision::Sidecar;
+        }
         #[cfg(target_os = "windows")]
         self.wait_for_service_if_needed().await;
 

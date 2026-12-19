@@ -785,8 +785,9 @@ async function startDesktopClient(options = {}) {
     } catch {}
   }
 
-  const initialSysProxySnapshot = opts.noSysProxy ? null : getSystemProxy()
+  let initialSysProxySnapshot = opts.noSysProxy ? null : getSystemProxy()
   let weTouchedSysProxy = false
+  const ownedSysProxyServer = `127.0.0.1:${mixedPort}`
 
   const mixedPort = await freePort([
     savedVerge.mixed_port || preferredMixedPort,
@@ -1141,9 +1142,36 @@ async function startDesktopClient(options = {}) {
       state.vergeConfig.enable_system_proxy = Boolean(enable)
       return
     }
-    setSystemProxy(Boolean(enable), `127.0.0.1:${mixedPort}`)
-    weTouchedSysProxy = true
-    state.vergeConfig.enable_system_proxy = Boolean(enable)
+    const want = Boolean(enable)
+    if (want && !weTouchedSysProxy) {
+      // Refresh pre-takeover snapshot right before our first takeover
+      initialSysProxySnapshot = getSystemProxy()
+      setSystemProxy(true, ownedSysProxyServer)
+      weTouchedSysProxy = true
+    } else if (want) {
+      setSystemProxy(true, ownedSysProxyServer)
+    } else if (weTouchedSysProxy) {
+      // Restore only if we still own ProxyServer; never overwrite another app's proxy
+      const res = restoreSystemProxy(initialSysProxySnapshot, {
+        expectedServer: ownedSysProxyServer,
+        logger: writeLauncherLog,
+      })
+      if (res.ok && res.restored) {
+        weTouchedSysProxy = false
+        if (initialSysProxySnapshot?.enable) {
+          // User explicitly asked to turn system proxy off while we were active;
+          // keep restored upstream server/bypass intact and only disable if still ours.
+        }
+      } else if (!res.ok) {
+        throw new Error(res.error || 'Failed to restore system proxy')
+      } else {
+        weTouchedSysProxy = false
+      }
+    } else {
+      // We never took over system proxy: only disable if user explicitly toggles off
+      setSystemProxy(false, ownedSysProxyServer)
+    }
+    state.vergeConfig.enable_system_proxy = want
   }
 
   if (opts.autoEnableSysProxy && !opts.noSysProxy) {
@@ -1556,7 +1584,10 @@ async function startDesktopClient(options = {}) {
     lineEngine.dispose()
     if (closeTimer) clearTimeout(closeTimer)
     if (weTouchedSysProxy && !opts.noSysProxy) {
-      restoreSystemProxy(initialSysProxySnapshot)
+      restoreSystemProxy(initialSysProxySnapshot, {
+        expectedServer: ownedSysProxyServer,
+        logger: writeLauncherLog,
+      })
       weTouchedSysProxy = false
     }
     try {
@@ -1836,17 +1867,30 @@ if (require.main === module) {
       )
     } catch {}
   }
-  process.on('uncaughtException', (err) => {
-    recordFatal('UNCAUGHT', err)
+  let activeApp = null
+  let fatalExiting = false
+  const handleFatal = async (tag, err) => {
+    recordFatal(tag, err)
+    if (fatalExiting) return
+    fatalExiting = true
+    if (activeApp?.shutdown) {
+      await Promise.race([
+        activeApp.shutdown().catch(() => {}),
+        new Promise((r) => setTimeout(r, 3000)),
+      ])
+    }
     process.exit(1)
+  }
+  process.on('uncaughtException', (err) => {
+    void handleFatal('UNCAUGHT', err)
   })
   process.on('unhandledRejection', (err) => {
-    recordFatal('UNHANDLED', err)
-    process.exit(1)
+    void handleFatal('UNHANDLED', err)
   })
 
   startDesktopClient(opts)
     .then((app) => {
+      activeApp = app
       console.log('==========================================================')
       console.log(' 代理管理 · 独立客户端已启动')
       console.log(` Mihomo 内核 : ${app.mihomoVersion}`)

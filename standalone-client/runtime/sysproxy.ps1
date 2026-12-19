@@ -2,8 +2,11 @@ param(
   [Parameter(Mandatory = $true)]
   [ValidateSet('get', 'enable', 'disable', 'restore')]
   [string]$Action,
+  [string]$Enable = '',
   [string]$Server = '',
-  [string]$Bypass = ''
+  [string]$Bypass = '',
+  [switch]$ClearServer,
+  [switch]$ClearBypass
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,10 +27,14 @@ public static class WinINetHelper {
 
 if ($Action -eq 'get') {
   $item = Get-ItemProperty -Path $regPath -ErrorAction SilentlyContinue
+  $hasServer = $null -ne $item -and ($item.PSObject.Properties.Name -contains 'ProxyServer')
+  $hasBypass = $null -ne $item -and ($item.PSObject.Properties.Name -contains 'ProxyOverride')
   $out = @{
-    enable = [bool]($item.ProxyEnable -eq 1)
-    server = [string]($item.ProxyServer)
-    bypass = [string]($item.ProxyOverride)
+    enable = [bool]($null -ne $item -and $item.ProxyEnable -eq 1)
+    server = if ($hasServer) { [string]($item.ProxyServer) } else { '' }
+    bypass = if ($hasBypass) { [string]($item.ProxyOverride) } else { '' }
+    hasServer = [bool]$hasServer
+    hasBypass = [bool]$hasBypass
   }
   $out | ConvertTo-Json -Compress
 } elseif ($Action -eq 'enable') {
@@ -43,12 +50,16 @@ if ($Action -eq 'get') {
   [WinINetHelper]::Refresh()
   'ok'
 } elseif ($Action -eq 'restore') {
-  $enableVal = if ($Server -eq '__DISABLED__') { 0 } else { 1 }
+  $enableVal = if ($Enable -eq '1') { 1 } else { 0 }
   Set-ItemProperty -Path $regPath -Name ProxyEnable -Type DWord -Value $enableVal
-  if ($Server -and $Server -ne '__DISABLED__' -and $Server -ne '__KEEP__') {
+  if ($ClearServer) {
+    Remove-ItemProperty -Path $regPath -Name ProxyServer -ErrorAction SilentlyContinue
+  } elseif ($Server -ne '__KEEP__') {
     Set-ItemProperty -Path $regPath -Name ProxyServer -Type String -Value $Server
   }
-  if ($Bypass -and $Bypass -ne '__KEEP__') {
+  if ($ClearBypass) {
+    Remove-ItemProperty -Path $regPath -Name ProxyOverride -ErrorAction SilentlyContinue
+  } elseif ($Bypass -ne '__KEEP__') {
     Set-ItemProperty -Path $regPath -Name ProxyOverride -Type String -Value $Bypass
   }
   [WinINetHelper]::Refresh()

@@ -27,6 +27,9 @@ pub struct RealEnv;
 
 impl RunStateEnv for RealEnv {
     async fn probe_service_version(&self) -> Result<ServiceVersionReply> {
+        if crate::core::service::ISOLATED_SIDECAR_ONLY {
+            anyhow::bail!("isolated Phase-1 Sidecar mode: upstream service IPC is disabled");
+        }
         // The IPC client would otherwise back off for about two minutes before failing.
         #[cfg(windows)]
         if let Some(reason) = tokio::task::spawn_blocking(crate::core::service::service_stop_reason)
@@ -67,6 +70,9 @@ impl RunStateEnv for RealEnv {
     }
 
     async fn trusted_install_evidence(&self) -> Result<bool> {
+        if crate::core::service::ISOLATED_SIDECAR_ONLY {
+            return Ok(false);
+        }
         let registered = tokio::task::spawn_blocking(crate::core::service::trusted_service_evidence)
             .await
             .context("service registration probe did not finish")??;

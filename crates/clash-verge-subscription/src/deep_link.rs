@@ -8,7 +8,7 @@ pub struct SubscriptionLink<'a> {
 }
 
 pub fn decode_subscription_link(link: &Url) -> Option<SubscriptionLink<'_>> {
-    if !matches!(link.scheme(), "clash" | "clash-verge") {
+    if !matches!(link.scheme(), "proxy-manager" | "proxy-manager-dev") {
         return None;
     }
 
@@ -56,29 +56,34 @@ mod tests {
 
     #[test]
     fn preserves_nested_query_separators_and_decodes_wrapped_links() -> Result<(), url::ParseError> {
-        let plain = Url::parse("clash://install-config?name=Work%20VPN&url=https://example.invalid/sub?a=1&b=2")?;
+        let plain = Url::parse("proxy-manager://install-config?name=Work%20VPN&url=https://example.invalid/sub?a=1&b=2")?;
         let link = decode_subscription_link(&plain).expect("plain subscription link");
         assert_eq!(link.name.as_deref(), Some("Work VPN"));
         assert!(matches!(link.url, Cow::Borrowed("https://example.invalid/sub?a=1&b=2")));
 
-        let partial = Url::parse("clash://install-config?url=https%3A%2F%2Fexample.invalid/a&b/file?token=abc")?;
+        let partial = Url::parse("proxy-manager://install-config?url=https%3A%2F%2Fexample.invalid/a&b/file?token=abc")?;
         assert_eq!(
             decode_subscription_link(&partial).expect("partially encoded link").url,
             "https://example.invalid/a&b/file?token=abc"
         );
 
-        let missing = Url::parse("clash://install-config?name=myurl=notes")?;
+        let missing = Url::parse("proxy-manager://install-config?name=myurl=notes")?;
         assert!(decode_subscription_link(&missing).is_none());
-        let named = Url::parse("clash://install-config?name=myurl=notes&url=https://example.invalid/work")?;
+        let named = Url::parse("proxy-manager://install-config?name=myurl=notes&url=https://example.invalid/work")?;
         assert_eq!(
             decode_subscription_link(&named).expect("named link").url,
             "https://example.invalid/work"
         );
 
-        let encoded =
-            Url::parse("clash-verge://install-config?url=https%253A%252F%252Fexample.invalid%252Fsub&name=Work")?;
+        let encoded = Url::parse(
+            "proxy-manager-dev://install-config?url=https%253A%252F%252Fexample.invalid%252Fsub&name=Work",
+        )?;
         let link = decode_subscription_link(&encoded).expect("double-encoded subscription link");
         assert_eq!(link.url, "https://example.invalid/sub");
+
+        // Upstream Clash Verge schemes remain owned by the original installation.
+        let upstream = Url::parse("clash://install-config?url=https://example.invalid/sub")?;
+        assert!(decode_subscription_link(&upstream).is_none());
         Ok(())
     }
 }

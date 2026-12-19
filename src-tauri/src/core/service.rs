@@ -57,6 +57,11 @@ pub enum ServiceFallbackNotice {
     NotAutoStarted,
 }
 
+/// Phase-1 native isolation guard: never connect to, install, stop, or remove
+/// the upstream Clash Verge privileged service. Sidecar mode only until an
+/// independently named service is designed and verified.
+pub(crate) const ISOLATED_SIDECAR_ONLY: bool = true;
+
 /// The release installer registers AutoStart.
 const SERVICE_NOT_AUTO_STARTED: &str = "the Windows service is stopped and no longer starts with Windows";
 
@@ -308,6 +313,9 @@ fn open_registered_service() -> Result<Option<windows_service::service::Service>
 
 #[cfg(windows)]
 pub(crate) fn trusted_service_evidence() -> Result<bool> {
+    if ISOLATED_SIDECAR_ONLY {
+        return Ok(false);
+    }
     Ok(open_registered_service()?.is_some())
 }
 
@@ -315,6 +323,9 @@ pub(crate) fn trusted_service_evidence() -> Result<bool> {
 /// or an AutoStart one the SCM has yet to start this boot, is left to the IPC retries.
 #[cfg(windows)]
 pub(crate) fn service_stop_reason() -> Result<Option<&'static str>> {
+    if ISOLATED_SIDECAR_ONLY {
+        return Ok(Some("isolated Phase-1 Sidecar mode: upstream service is disabled"));
+    }
     use windows_service::service::{ServiceExitCode, ServiceStartType, ServiceState};
 
     const ERROR_SERVICE_NEVER_STARTED: u32 = 1077;
@@ -341,6 +352,9 @@ pub(crate) fn service_stop_reason() -> Result<Option<&'static str>> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn trusted_service_evidence() -> Result<bool> {
+    if ISOLATED_SIDECAR_ONLY {
+        return Ok(false);
+    }
     // Without systemd, the installer registers an OpenRC script instead of a unit.
     if !Path::new("/run/systemd/system").exists() && Path::new("/run/openrc").exists() {
         return Ok(Path::new("/etc/init.d")
@@ -363,6 +377,9 @@ pub(crate) fn trusted_service_evidence() -> Result<bool> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn trusted_service_evidence() -> Result<bool> {
+    if ISOLATED_SIDECAR_ONLY {
+        return Ok(false);
+    }
     macos_service_install_marker_exists().context("failed to inspect launchd service registration")
 }
 
@@ -607,6 +624,9 @@ pub async fn ensure_approved_core(core_path: &Path) -> Result<()> {
 
 /// Dispatches a privileged platform operation on a blocking thread.
 pub(crate) fn run_privileged_service_action(action: PendingAction) -> Result<()> {
+    if ISOLATED_SIDECAR_ONLY {
+        bail!("isolated Phase-1 Sidecar mode: upstream service operations ({action:?}) are disabled");
+    }
     let (operation, label): (fn() -> Result<()>, &'static str) = match action {
         PendingAction::Install => (install_service, "install service"),
         PendingAction::Uninstall => (uninstall_service, "uninstall service"),

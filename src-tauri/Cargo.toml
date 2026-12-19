@@ -24,7 +24,7 @@ clippy = ["tauri/test"]
 perf-harness = ["dep:tauri-plugin-wdio-webdriver"]
 
 [package.metadata.bundle]
-identifier = "io.github.clash-verge-rev.clash-verge-rev"
+identifier = "io.local.residential-proxy-manager"
 
 [build-dependencies]
 tauri-build = { version = "2.8.1", features = [] }

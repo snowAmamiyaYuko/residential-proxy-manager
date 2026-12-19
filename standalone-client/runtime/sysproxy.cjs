@@ -26,7 +26,20 @@ function runPs(args) {
 
 function getSystemProxy() {
   const raw = runPs(['-Action', 'get'])
-  return JSON.parse(raw)
+  const parsed = JSON.parse(raw)
+  return {
+    enable: Boolean(parsed.enable),
+    server: typeof parsed.server === 'string' ? parsed.server : '',
+    bypass: typeof parsed.bypass === 'string' ? parsed.bypass : '',
+    hasServer:
+      typeof parsed.hasServer === 'boolean'
+        ? parsed.hasServer
+        : Boolean(parsed.server),
+    hasBypass:
+      typeof parsed.hasBypass === 'boolean'
+        ? parsed.hasBypass
+        : Boolean(parsed.bypass),
+  }
 }
 
 function setSystemProxy(enable, hostPort, bypass = DEFAULT_BYPASS) {
@@ -37,22 +50,48 @@ function setSystemProxy(enable, hostPort, bypass = DEFAULT_BYPASS) {
   }
 }
 
-function restoreSystemProxy(snapshot) {
-  if (!snapshot) return
+/**
+ * Restores a previously captured Windows system proxy snapshot.
+ * If `expectedServer` is provided, verifies that the current ProxyServer still
+ * belongs to this client before touching the registry so another application's
+ * takeover during the session is never overwritten.
+ */
+function restoreSystemProxy(snapshot, options = {}) {
+  if (!snapshot) {
+    return { ok: true, restored: false, skippedReason: 'no_snapshot' }
+  }
+  const { expectedServer, logger } = options
   try {
-    if (!snapshot.enable) {
-      runPs(['-Action', 'disable'])
-    } else {
-      runPs([
-        '-Action',
-        'restore',
-        '-Server',
-        snapshot.server || '__KEEP__',
-        '-Bypass',
-        snapshot.bypass || '__KEEP__',
-      ])
+    if (expectedServer) {
+      const current = getSystemProxy()
+      if (current.server !== expectedServer) {
+        const msg = `Skipped system proxy restore because ProxyServer changed externally (expected ${expectedServer}, actual ${current.server || '<empty>'})`
+        logger?.('WARN', msg)
+        return {
+          ok: true,
+          restored: false,
+          skippedReason: 'external_takeover',
+        }
+      }
     }
-  } catch {}
+    const args = ['-Action', 'restore', '-Enable', snapshot.enable ? '1' : '0']
+    if (snapshot.hasServer === false) {
+      args.push('-ClearServer')
+    } else {
+      args.push('-Server', snapshot.server ?? '')
+    }
+    if (snapshot.hasBypass === false) {
+      args.push('-ClearBypass')
+    } else {
+      args.push('-Bypass', snapshot.bypass ?? '')
+    }
+    runPs(args)
+    return { ok: true, restored: true }
+  } catch (err) {
+    const error = err?.message || String(err)
+    logger?.('ERROR', `Failed to restore system proxy: ${error}`)
+    return { ok: false, restored: false, error }
+  }
 }
 
 module.exports = {
