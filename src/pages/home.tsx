@@ -36,6 +36,7 @@ import { LineDashboard } from '@/components/home/line-dashboard'
 import { ProxyTunCard } from '@/components/home/proxy-tun-card'
 import { TrafficDetails } from '@/components/layout/layout-traffic'
 import { UpdateButton } from '@/components/layout/update-button'
+import { useClashModeController } from '@/hooks/use-clash-mode-controller'
 import { useHomeChain } from '@/hooks/use-home-chain'
 import { useProfiles } from '@/hooks/use-profiles'
 import { useSystemProxyState } from '@/hooks/use-system-proxy-state'
@@ -49,6 +50,7 @@ import {
 import { entry_lightweight_mode } from '@/services/cmds'
 import { mutate } from '@/services/mutate'
 import { showNotice } from '@/services/notice-service'
+import { requestService } from '@/services/service-request'
 import { openExternalUrl } from '@/utils/open-external-url'
 
 const preloadTestCard = () =>
@@ -250,12 +252,41 @@ function HomePage() {
   const { current } = useProfiles()
   const { proxyView } = useProxiesData()
   const { clashConfig } = useClashConfigData()
-  const { runningMode, isLoading } = useSystemState()
-  const { indicator } = useSystemProxyState()
+  const { runningMode, isTunModeAvailable, isLoading } = useSystemState()
+  const { indicator, toggleSystemProxy } = useSystemProxyState()
+  const { verge, mutateVerge, patchVerge } = useVerge()
+  const { currentMode, onChangeMode } = useClashModeController()
   const navigate = useNavigate()
-  const mode = clashConfig?.mode?.toLowerCase()
+  const mode = currentMode ?? clashConfig?.mode?.toLowerCase()
   const running = isLoading ? undefined : runningMode !== 'NotRunning'
   const chain = useHomeChain(current, proxyView, mode, running)
+  const tun = clashConfig?.tun?.enable
+  const onToggleProxy = async () => {
+    const next = !indicator
+    if (next && !isLoading && runningMode === 'NotRunning') {
+      showNotice.error('settings.feedback.errors.sysproxy.coreNotReady')
+      return
+    }
+    await toggleSystemProxy(next).catch(showNotice.error)
+  }
+  const onToggleTun = async () => {
+    const next = !(tun ?? verge?.enable_tun_mode ?? false)
+    if (next && !isTunModeAvailable) {
+      requestService({
+        reason: 'tunNeedsService',
+        restore: { enable_tun_mode: true },
+      })
+      return
+    }
+    mutateVerge((prev) => (prev ? { ...prev, enable_tun_mode: next } : prev))
+    await patchVerge({ enable_tun_mode: next }).catch(showNotice.error)
+  }
+  const onCycleMode = async () => {
+    const order = ['rule', 'global', 'direct'] as const
+    const index = order.indexOf(mode as (typeof order)[number])
+    const next = order[(index + 1) % order.length]
+    await onChangeMode(next)
+  }
   return (
     <LineDashboard
       key={location.key + (current?.uid ?? '')}
@@ -264,7 +295,7 @@ function HomePage() {
         chain,
         running,
         proxy: indicator,
-        tun: clashConfig?.tun?.enable,
+        tun,
         mode:
           mode === 'rule'
             ? text.modeRule
@@ -273,6 +304,9 @@ function HomePage() {
               : mode === 'direct'
                 ? text.modeDirect
                 : '—',
+        onToggleProxy,
+        onToggleTun,
+        onCycleMode,
         onManage: () =>
           void navigate('/proxies', { state: { chainEditor: true } }),
       }}

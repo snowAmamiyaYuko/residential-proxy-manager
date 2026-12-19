@@ -28,6 +28,9 @@ interface Props {
     mode: string
     proxy: boolean
     tun: boolean | undefined
+    onToggleProxy?: () => Promise<void> | void
+    onToggleTun?: () => Promise<void> | void
+    onCycleMode?: () => Promise<void> | void
     onManage: () => void
   }
 }
@@ -57,6 +60,16 @@ export function LineDashboard({ text: t, runtime }: Props) {
   useEffect(() => () => clearTimeout(detailTimerRef.current), [])
   const [focusKey, setFocusKey] = useState('')
   const [preview, setPreview] = useState<number | null>(null)
+  const [barBusy, setBarBusy] = useState(false)
+  const runBarAction = async (action?: () => Promise<void> | void) => {
+    if (!action || barBusy) return
+    setBarBusy(true)
+    try {
+      await action()
+    } finally {
+      setBarBusy(false)
+    }
+  }
   const { archive, discovered, clearDiscovered, reading, failed } =
     use(LineArchiveContext)!
   useEffect(() => {
@@ -251,16 +264,64 @@ export function LineDashboard({ text: t, runtime }: Props) {
           <span>{state}</span>
           {runtime ? (
             <>
-              <span>
-                {t.system} <b>{runtime.proxy ? t.on : t.off}</b>
-              </span>
-              <span>
-                TUN{' '}
-                <b>
-                  {runtime.tun === undefined ? '—' : runtime.tun ? t.on : t.off}
-                </b>
-              </span>
-              <span>{runtime.mode}</span>
+              {runtime.onToggleProxy ? (
+                <button
+                  type="button"
+                  className="bar-action"
+                  aria-pressed={runtime.proxy}
+                  disabled={barBusy}
+                  onClick={() => void runBarAction(runtime.onToggleProxy)}
+                >
+                  {t.system}{' '}
+                  <b data-on={runtime.proxy}>{runtime.proxy ? t.on : t.off}</b>
+                </button>
+              ) : (
+                <span>
+                  {t.system}{' '}
+                  <b data-on={runtime.proxy}>{runtime.proxy ? t.on : t.off}</b>
+                </span>
+              )}
+              {runtime.onToggleTun ? (
+                <button
+                  type="button"
+                  className="bar-action"
+                  aria-pressed={Boolean(runtime.tun)}
+                  disabled={barBusy}
+                  onClick={() => void runBarAction(runtime.onToggleTun)}
+                >
+                  TUN{' '}
+                  <b data-on={runtime.tun}>
+                    {runtime.tun === undefined
+                      ? '—'
+                      : runtime.tun
+                        ? t.on
+                        : t.off}
+                  </b>
+                </button>
+              ) : (
+                <span>
+                  TUN{' '}
+                  <b data-on={runtime.tun}>
+                    {runtime.tun === undefined
+                      ? '—'
+                      : runtime.tun
+                        ? t.on
+                        : t.off}
+                  </b>
+                </span>
+              )}
+              {runtime.onCycleMode ? (
+                <button
+                  type="button"
+                  className="bar-action"
+                  disabled={barBusy}
+                  onClick={() => void runBarAction(runtime.onCycleMode)}
+                >
+                  {runtime.mode}
+                </button>
+              ) : (
+                <span>{runtime.mode}</span>
+              )}
             </>
           ) : (
             <span>OpenVPN Portable</span>

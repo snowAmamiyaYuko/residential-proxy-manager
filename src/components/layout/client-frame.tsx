@@ -1,20 +1,17 @@
 import { useRef, useState, type CSSProperties, type ReactNode } from 'react'
 
-import flowersFaces from '@/assets/image/line-home/flowers-faces.webp'
-import flowers from '@/assets/image/line-home/flowers.webp'
-import starsFaces from '@/assets/image/line-home/stars-faces.webp'
-import stars from '@/assets/image/line-home/stars.webp'
 import { ArchiveTools } from '@/components/home/archive-tools'
 import { LineArchiveContext, useLineArchive } from '@/hooks/use-line-archive'
 import { useLocalStorage } from '@/hooks/use-local-storage'
 import type { lines as LineStrings } from '@/locales/en/home.json'
+import {
+  CLIENT_SKINS,
+  SKIN_STORAGE_KEY,
+  resolveClientSkin,
+  type ClientSkin,
+} from '@/services/client-skins'
 
 import './client-frame.scss'
-
-const skins = [
-  { id: 'sun', art: flowers, faces: flowersFaces },
-  { id: 'moon', art: stars, faces: starsFaces },
-] as const
 
 type Labels = typeof LineStrings
 
@@ -26,6 +23,7 @@ interface FrameProps {
   controls?: ReactNode
   footer?: ReactNode
   onHome?: () => void
+  onSelectSkin?: (skin: ClientSkin) => void
 }
 
 function Blossom() {
@@ -55,16 +53,19 @@ export function ClientFrame({
   baseMode,
   footer,
   onHome,
+  onSelectSkin,
 }: FrameProps) {
-  const [skinId, setSkin] = useLocalStorage<string>('line-home-skin', 'auto')
+  const [skinId, setSkin] = useLocalStorage<string>(SKIN_STORAGE_KEY, 'auto')
   const [opacity, setOpacity] = useLocalStorage('line-home-opacity', 0)
   const session = useLineArchive()
   const dialogRef = useRef<HTMLDialogElement>(null)
   const [open, setOpen] = useState(false)
   const [library, setLibrary] = useState(false)
-  const skin =
-    skins.find((item) => item.id === skinId) ??
-    skins[baseMode === 'dark' ? 1 : 0]
+  const skin = resolveClientSkin(skinId, baseMode)
+  const selectSkin = (item: ClientSkin) => {
+    setSkin(item.id)
+    onSelectSkin?.(item)
+  }
   const shade = Number.isFinite(opacity)
     ? Math.min(100, Math.max(0, opacity))
     : 0
@@ -109,16 +110,16 @@ export function ClientFrame({
         </button>
         <div className="client-grip" data-tauri-drag-region="true" />
         <div className="client-skin" role="group" aria-label={text.skin}>
-          {skins.map((item) => (
+          {CLIENT_SKINS.map((item) => (
             <button
               type="button"
               key={item.id}
               aria-pressed={skin.id === item.id}
-              onClick={() => setSkin(item.id)}
+              onClick={() => selectSkin(item)}
               aria-label={text[item.id]}
             >
               <svg viewBox="0 0 24 24" aria-hidden="true">
-                {item.id === 'moon' ? (
+                {item.mode === 'dark' ? (
                   <path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14ZM17 3v5m-2.5-2.5h5" />
                 ) : (
                   <>

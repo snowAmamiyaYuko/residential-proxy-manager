@@ -4,11 +4,16 @@ import {
   WebviewWindow,
 } from '@tauri-apps/api/webviewWindow'
 import { Theme as TauriOsTheme } from '@tauri-apps/api/window'
-import { useEffect, useMemo } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 
 import { useLocalStorage } from '@/hooks/use-local-storage'
 import { useVerge } from '@/hooks/use-verge'
 import { defaultDarkTheme, defaultTheme } from '@/pages/_theme'
+import {
+  SKIN_STORAGE_KEY,
+  defaultSkinForMode,
+  resolveClientSkin,
+} from '@/services/client-skins'
 import { useSetThemeMode, useThemeMode } from '@/services/states'
 import getSystem from '@/utils/get-system'
 
@@ -124,37 +129,54 @@ export const useCustomTheme = () => {
     }
   }, [theme_mode, appWindow, setMode])
 
+  const [skin, setSkin] = useLocalStorage<string>(SKIN_STORAGE_KEY, 'auto')
+  const activeSkin = resolveClientSkin(skin, mode)
+  const paletteMode = activeSkin.mode
+  const prevThemeModeRef = useRef(theme_mode)
+
+  useEffect(() => {
+    const previous = prevThemeModeRef.current
+    prevThemeModeRef.current = theme_mode
+    if (previous === undefined || previous === theme_mode) return
+    if (theme_mode === 'system') {
+      setSkin('auto')
+    } else if (
+      (theme_mode === 'light' || theme_mode === 'dark') &&
+      activeSkin.mode !== theme_mode
+    ) {
+      setSkin(defaultSkinForMode(theme_mode).id)
+    }
+  }, [theme_mode, activeSkin.mode, setSkin])
+
   useEffect(() => {
     if (theme_mode === undefined) {
       return
     }
 
-    if (theme_mode === 'system') {
+    if (skin === 'auto' && theme_mode === 'system') {
       appWindow.setTheme(null).catch((err) => {
         console.error(
           'Failed to set window theme to follow system (setTheme(null)):',
           err,
         )
       })
-    } else if (mode) {
-      appWindow.setTheme(mode as TauriOsTheme).catch((err) => {
-        console.error(`Failed to set window theme to ${mode}:`, err)
+    } else {
+      appWindow.setTheme(paletteMode as TauriOsTheme).catch((err) => {
+        console.error(`Failed to set window theme to ${paletteMode}:`, err)
       })
     }
-    if (getSystem() === 'macos' && mode) {
-      const background = mode === 'light' ? defaultTheme : defaultDarkTheme
-      appWindow.setBackgroundColor(background.background_color).catch((err) => {
+    if (getSystem() === 'macos') {
+      appWindow.setBackgroundColor(activeSkin.palette.paper).catch((err) => {
         console.error('Failed to set window background:', err)
       })
     }
-  }, [mode, appWindow, theme_mode])
+  }, [paletteMode, activeSkin.palette.paper, appWindow, skin, theme_mode])
 
-  const [skin] = useLocalStorage<string>('line-home-skin', 'auto')
-  const paletteMode = skin === 'moon' ? 'dark' : skin === 'sun' ? 'light' : mode
   const theme = useMemo(() => {
-    const mode = paletteMode
+    const resolvedMode = paletteMode
     const setting = theme_setting || {}
-    const dt = mode === 'light' ? defaultTheme : defaultDarkTheme
+    const dt = resolvedMode === 'light' ? defaultTheme : defaultDarkTheme
+    const sp = activeSkin.palette
     let muiTheme: MuiTheme
 
     try {
@@ -163,20 +185,20 @@ export const useCustomTheme = () => {
           values: { xs: 0, sm: 650, md: 900, lg: 1200, xl: 1536 },
         },
         palette: {
-          mode,
-          primary: { main: setting.primary_color || dt.primary_color },
+          mode: resolvedMode,
+          primary: { main: setting.primary_color || sp.accent },
           secondary: { main: setting.secondary_color || dt.secondary_color },
-          info: { main: setting.info_color || dt.info_color },
-          error: { main: setting.error_color || dt.error_color },
-          warning: { main: setting.warning_color || dt.warning_color },
-          success: { main: setting.success_color || dt.success_color },
+          info: { main: setting.info_color || sp.accent },
+          error: { main: setting.error_color || sp.down },
+          warning: { main: setting.warning_color || sp.warn },
+          success: { main: setting.success_color || sp.up },
           text: {
-            primary: setting.primary_text || dt.primary_text,
-            secondary: setting.secondary_text || dt.secondary_text,
+            primary: setting.primary_text || sp.ink,
+            secondary: setting.secondary_text || sp.muted,
           },
           background: {
-            paper: dt.background_color,
-            default: dt.background_color,
+            paper: sp.surface,
+            default: sp.paper,
           },
         },
         shadows: Array(25).fill('none') as Shadows,
@@ -193,17 +215,17 @@ export const useCustomTheme = () => {
           values: { xs: 0, sm: 650, md: 900, lg: 1200, xl: 1536 },
         },
         palette: {
-          mode,
-          primary: { main: dt.primary_color },
+          mode: resolvedMode,
+          primary: { main: sp.accent },
           secondary: { main: dt.secondary_color },
-          info: { main: dt.info_color },
-          error: { main: dt.error_color },
-          warning: { main: dt.warning_color },
-          success: { main: dt.success_color },
-          text: { primary: dt.primary_text, secondary: dt.secondary_text },
+          info: { main: sp.accent },
+          error: { main: sp.down },
+          warning: { main: sp.warn },
+          success: { main: sp.up },
+          text: { primary: sp.ink, secondary: sp.muted },
           background: {
-            paper: dt.background_color,
-            default: dt.background_color,
+            paper: sp.surface,
+            default: sp.paper,
           },
         },
         typography: { fontFamily: dt.font_family },
@@ -212,11 +234,10 @@ export const useCustomTheme = () => {
 
     const rootEle = document.documentElement
     if (rootEle) {
-      const backgroundColor = mode === 'light' ? '#ECECEC' : dt.background_color
-      const selectColor = mode === 'light' ? '#f5f5f5' : '#3E3E3E'
-      const scrollColor = mode === 'light' ? '#90939980' : '#555555'
-      const dividerColor =
-        mode === 'light' ? 'rgba(0, 0, 0, 0.06)' : 'rgba(255, 255, 255, 0.06)'
+      const backgroundColor = sp.paper
+      const selectColor = sp.hover
+      const scrollColor = resolvedMode === 'light' ? '#90939980' : '#555555'
+      const dividerColor = sp.stroke
       rootEle.style.setProperty('--divider-color', dividerColor)
       rootEle.style.setProperty('--background-color', backgroundColor)
       rootEle.style.setProperty('--selection-color', selectColor)
@@ -226,17 +247,11 @@ export const useCustomTheme = () => {
         '--background-color-alpha',
         alpha(muiTheme.palette.primary.main, 0.1),
       )
-      rootEle.style.setProperty(
-        '--window-border-color',
-        mode === 'light' ? '#cccccc' : '#1E1E1E',
-      )
-      rootEle.style.setProperty(
-        '--scrollbar-bg',
-        mode === 'light' ? '#f1f1f1' : '#2E303D',
-      )
+      rootEle.style.setProperty('--window-border-color', sp.stroke)
+      rootEle.style.setProperty('--scrollbar-bg', sp.paper)
       rootEle.style.setProperty(
         '--scrollbar-thumb',
-        mode === 'light' ? '#c1c1c1' : '#555555',
+        resolvedMode === 'light' ? '#a5bcd6' : '#3a597c',
       )
       rootEle.style.setProperty(
         '--user-background-image',
@@ -280,7 +295,7 @@ export const useCustomTheme = () => {
           border-radius: 4px;
         }
         ::-webkit-scrollbar-thumb:hover {
-          background-color: ${mode === 'light' ? '#a1a1a1' : '#666666'};
+          background-color: ${resolvedMode === 'light' ? '#7ea0c4' : '#4f7399'};
         }
 
         /* 背景图处理 */
@@ -306,9 +321,9 @@ export const useCustomTheme = () => {
           border-color: var(--window-border-color) !important;
         }
 
-        /* 确保模态框和对话框也使用暗色主题 */
+        /* 确保模态框和对话框跟随当前皮肤色板 */
         .MuiDialog-paper {
-          background-color: ${mode === 'light' ? '#ffffff' : '#2E303D'} !important;
+          background-color: ${sp.surface} !important;
         }
 
         /* 移除可能的白色点或线条 */
@@ -322,7 +337,13 @@ export const useCustomTheme = () => {
     }
 
     return muiTheme
-  }, [paletteMode, theme_setting, userBackgroundImage, hasUserBackground])
+  }, [
+    activeSkin,
+    paletteMode,
+    theme_setting,
+    userBackgroundImage,
+    hasUserBackground,
+  ])
 
   useEffect(() => {
     const id = setTimeout(() => {

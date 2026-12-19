@@ -22,9 +22,17 @@
     margin:0 -3.3%;
     padding:8px 3.3%;
     background:linear-gradient(90deg,color-mix(in srgb,var(--surface) 65%,transparent),color-mix(in srgb,var(--surface) 40%,transparent));
-    font-size:clamp(12.5px,1.64cqw,25px);color:var(--muted);b{font-weight:500;color:var(--ink)}
+    font-size:clamp(12.5px,1.64cqw,25px);color:var(--muted);
+    b{font-weight:500;color:var(--ink)}
+    b[data-on=true]{color:var(--up);font-weight:650}
+    b[data-on=false]{color:color-mix(in srgb,var(--down) 58%,var(--muted));font-weight:550}
     border-bottom:1px solid var(--stroke);
-    span:last-child{margin-left:auto}
+    >span:last-child,>button.bar-action:last-child{margin-left:auto}
+    button.bar-action{
+      padding:2px 4px;margin:-2px -4px;border:0;border-radius:5px;background:transparent;
+      color:inherit;font:inherit;display:inline-flex;align-items:center;gap:.35em;
+      &:hover:not(:disabled){background:transparent;color:var(--accent)}
+    }
   }
   .line-state{
     display:inline-flex;align-items:center;gap:.5em;
@@ -149,9 +157,10 @@
 .line-home .hop-path{
   margin:.32em 0 .1em;
   display:grid;
-  grid-template-columns:minmax(0, max-content) auto minmax(0, max-content) max-content;
+  grid-template-columns:minmax(0, max-content) max-content minmax(0, max-content) max-content;
   align-items:start;
-  column-gap:clamp(5px,1cqw,14px);
+  column-gap:clamp(6px,1cqw,14px);
+  width:fit-content;
   max-width:100%;
   font-size:clamp(20px,2.9cqw,44px);
   .hop-select{

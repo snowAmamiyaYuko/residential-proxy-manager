@@ -86,7 +86,7 @@ const Layout = () => {
   const text: typeof english =
     i18n.getResource(i18n.language, 'translation', 'home.lines') ?? english
   const { theme } = useCustomTheme()
-  const { verge } = useVerge()
+  const { verge, patchVerge } = useVerge()
   const { language } = verge ?? {}
   const { switchLanguage } = useI18n()
   const navigate = useNavigate()
@@ -148,6 +148,11 @@ const Layout = () => {
           text={text}
           baseMode={mode}
           onHome={() => void navigate('/')}
+          onSelectSkin={(skin) => {
+            if (verge?.theme_mode !== skin.mode) {
+              void patchVerge({ theme_mode: skin.mode })
+            }
+          }}
           navigation={(close) => <ClientNavigation onClose={close} />}
           controls={
             <>
