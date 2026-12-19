@@ -7,8 +7,81 @@ const path = require('node:path')
 
 const { getSystemProxy } = require('./runtime/sysproxy.cjs')
 const { startDesktopClient } = require('./runtime/desktop-client.cjs')
+const {
+  parseOvpnToMihomoNode,
+  parseVpnGateCsv,
+} = require('./runtime/ovpn-feed.cjs')
+const { combinePatrolObservation } = require('./runtime/line-engine.cjs')
 
 ;(async () => {
+  // 0. Unit checks for pure Node VPN Gate CSV + .ovpn parser and dual-front patrol matrix
+  const fakeOvpn = [
+    'client',
+    'dev tun',
+    'proto tcp',
+    'remote 198.51.100.42 1194',
+    'cipher AES-128-CBC',
+    'remote-cert-tls server',
+    '<ca>',
+    'SYNTHETICCA',
+    '</ca>',
+    '<cert>',
+    'SYNTHETICCERT',
+    '</cert>',
+    '<key>',
+    'SYNTHETICKEY',
+    '</key>',
+  ].join('\n')
+  const csv = [
+    '*vpn_servers',
+    '#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,Uptime,TotalUsers,TotalTraffic,LogType,Operator,Message,OpenVPN_ConfigData_Base64',
+    `vpn-jp,198.51.100.42,1000,12,950000000,Japan,JP,10,9999,500,1000,2weeks,op,,${Buffer.from(fakeOvpn, 'utf8').toString('base64')}`,
+    `vpn-us,198.51.100.43,1000,12,950000000,United States,US,10,9999,500,1000,2weeks,op,,${Buffer.from(fakeOvpn, 'utf8').toString('base64')}`,
+    '*',
+  ].join('\r\n')
+  const parsedFeed = parseVpnGateCsv(csv, { countries: ['JP'] })
+  assert.equal(parsedFeed.eligible, 1)
+  assert.equal(parsedFeed.profiles.length, 1)
+  const mihomoOvpn = parseOvpnToMihomoNode(
+    parsedFeed.profiles[0].filename,
+    parsedFeed.profiles[0].text,
+  )
+  assert.equal(mihomoOvpn.type, 'openvpn')
+  assert.equal(mihomoOvpn.proto, 'tcp')
+  assert.equal(mihomoOvpn.server, '198.51.100.42')
+  assert.equal(mihomoOvpn['dialer-proxy'], undefined)
+
+  const dummyNode = { name: 'OVPN TCP | JP Tokyo | 203.0.113.20 | 00000000' }
+  assert.equal(
+    combinePatrolObservation(dummyNode, { ip: '203.0.113.20', ms: 80 }, null)
+      .state,
+    'ok',
+  )
+  assert.equal(
+    combinePatrolObservation(
+      dummyNode,
+      { missed: true },
+      { ip: '203.0.113.20', ms: 95 },
+    ).state,
+    'recovered',
+  )
+  assert.equal(
+    combinePatrolObservation(dummyNode, { missed: true }, { missed: true })
+      .state,
+    'failed',
+  )
+  assert.equal(
+    combinePatrolObservation(dummyNode, { missed: true }, null).state,
+    'pending',
+  )
+  assert.equal(
+    combinePatrolObservation(dummyNode, { reachable: true }, { missed: true })
+      .state,
+    'noIp',
+  )
+  console.log(
+    '[PASS] VPN Gate parser and dual-front patrol decision matrix verified.',
+  )
   // 1. Read-only sysproxy check (does NOT mutate Windows proxy)
   const sp = getSystemProxy()
   assert.equal(typeof sp.enable, 'boolean')
@@ -132,6 +205,25 @@ const { startDesktopClient } = require('./runtime/desktop-client.cjs')
       await fetch(app.url + '/__desktop_bridge.js')
     ).text()
     assert.ok(bridgeJs.includes('__VFC_ARCHIVE_MOUNT__'))
+    assert.ok(bridgeJs.includes('__VFC_LINE_ENGINE__'))
+    const engineStatus = await (
+      await fetch(app.url + '/__engine/status')
+    ).json()
+    assert.equal(engineStatus.patrol.running, false)
+    assert.equal(engineStatus.screen.running, false)
+    assert.equal(engineStatus.conditions.maxFraudScore, 7)
+    const updatedStatus = await (
+      await fetch(app.url + '/__engine/conditions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ maxFraudScore: 5, patrolIntervalMinutes: 30 }),
+      })
+    ).json()
+    assert.equal(updatedStatus.conditions.maxFraudScore, 5)
+    assert.equal(updatedStatus.conditions.patrolIntervalMinutes, 30)
+    console.log(
+      '[PASS] Built-in engine status & condition persistence endpoints verified.',
+    )
     const snap = await (await fetch(app.url + '/__archive_snapshot')).json()
     assert.ok(snap.files['stable-labels.json'])
     assert.equal(snap.files[`favorites/${favHash}.json`], '')

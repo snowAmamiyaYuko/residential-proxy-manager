@@ -19,6 +19,7 @@ const {
   DEFAULT_CLASH_VERGE_DIR,
   importClashVergeProfiles,
 } = require('./import-clash.cjs')
+const { createLineEngine } = require('./line-engine.cjs')
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..')
 const DEFAULT_MIHOMO =
@@ -38,6 +39,12 @@ const COMPOSER_PATH = path.join(
   'src',
   'services',
   'profile-composer.ts',
+)
+const QUALITY_LIB_PATH = path.join(
+  REPO_ROOT,
+  'src',
+  'services',
+  'quality-library.ts',
 )
 
 const MIME = {
@@ -537,6 +544,52 @@ function buildDesktopClientScript(hasArchiveMount) {
     }
     return data.result;
   }
+  window.__VFC_LINE_ENGINE__ = {
+    async status() {
+      const res = await fetch('/__engine/status');
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Engine status failed');
+      return data;
+    },
+    async startPatrol() {
+      const res = await fetch('/__engine/patrol/start', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Start patrol failed');
+      return data;
+    },
+    async stopPatrol() {
+      const res = await fetch('/__engine/patrol/stop', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Stop patrol failed');
+      return data;
+    },
+    async startScreen(opts = {}) {
+      const res = await fetch('/__engine/screen/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(opts),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Start screen failed');
+      return data;
+    },
+    async stopScreen() {
+      const res = await fetch('/__engine/screen/stop', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Stop screen failed');
+      return data;
+    },
+    async updateConditions(patch) {
+      const res = await fetch('/__engine/conditions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch || {}),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Update conditions failed');
+      return data;
+    },
+  };
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: view, currentWebview: view },
@@ -587,6 +640,9 @@ async function startDesktopClient(options = {}) {
   const yamlLib = await import('file:///' + JS_YAML_PATH.replace(/\\/g, '/'))
   const composerLib = await import(
     'file:///' + COMPOSER_PATH.replace(/\\/g, '/')
+  )
+  const qualityLib = await import(
+    'file:///' + QUALITY_LIB_PATH.replace(/\\/g, '/')
   )
 
   const stateDir = path.resolve(opts.stateDir)
@@ -1376,14 +1432,73 @@ async function startDesktopClient(options = {}) {
     }
   }
 
+  const engineDir = path.join(stateDir, 'line-engine')
+  const lineEngine = createLineEngine({
+    mihomoBin: opts.mihomo,
+    coreHome,
+    engineDir,
+    predecessorStateDir: opts.archiveDir,
+    composerLib,
+    qualityLib,
+    getActiveConfig: () => state.activeConfigObj,
+    onPublishExits: async (exits) => {
+      const uid = state.profiles.current || state.profiles.items[0]?.uid
+      const target = state.profiles.items.find((i) => i.uid === uid)
+      if (!target) return
+      const rawYaml = readProfileYamlByUid(uid)
+      const parsed = composerLib.parseProfileYaml(rawYaml)
+      // Remove previously auto-published standalone exits before re-composing fresh ones
+      const removedNames = new Set()
+      if (Array.isArray(parsed.proxies)) {
+        parsed.proxies = parsed.proxies.filter((p) => {
+          if (
+            composerLib.canUseAsExit(p) &&
+            p.type?.toLowerCase() === 'openvpn'
+          ) {
+            removedNames.add(p.name)
+            return false
+          }
+          return true
+        })
+      }
+      if (Array.isArray(parsed['proxy-groups'])) {
+        for (const g of parsed['proxy-groups']) {
+          if (Array.isArray(g.proxies)) {
+            g.proxies = g.proxies.filter((n) => !removedNames.has(n))
+          }
+        }
+      }
+      const composed = composerLib.composeChainProfile(parsed, exits)
+      validateYamlWithRealMihomo(composed.yaml)
+      fs.writeFileSync(
+        path.join(profilesDir, target.file),
+        composed.yaml,
+        'utf8',
+      )
+      target.updated = Math.floor(Date.now() / 1000)
+      persistRegistry()
+      await reloadCoreConfig()
+      writeLauncherLog(
+        'INFO',
+        `Published ${composed.published.length} exit(s) to profile ${target.name} (${composed.group}).`,
+      )
+    },
+    writeLog: writeLauncherLog,
+  })
+
+  const archiveSourceDir = fs.existsSync(
+    path.join(engineDir, 'stable-labels.json'),
+  )
+    ? engineDir
+    : opts.archiveDir
   const archiveDirAvailable = Boolean(
-    opts.archiveDir &&
+    archiveSourceDir &&
       fs.existsSync(
-        path.join(path.resolve(opts.archiveDir), 'stable-labels.json'),
+        path.join(path.resolve(archiveSourceDir), 'stable-labels.json'),
       ),
   )
   if (archiveDirAvailable) {
-    writeLauncherLog('INFO', 'Mounted read-only predecessor state archive.')
+    writeLauncherLog('INFO', 'Mounted read-only line archive state.')
   }
   const clientScript = buildDesktopClientScript(archiveDirAvailable)
   let activeWindows = 0
@@ -1394,6 +1509,7 @@ async function startDesktopClient(options = {}) {
   async function shutdown() {
     if (closed) return
     closed = true
+    lineEngine.dispose()
     if (closeTimer) clearTimeout(closeTimer)
     if (weTouchedSysProxy && !opts.noSysProxy) {
       restoreSystemProxy(initialSysProxySnapshot)
@@ -1473,6 +1589,59 @@ async function startDesktopClient(options = {}) {
         res.end(clientScript)
         return
       }
+      if (urlObj.pathname === '/__engine/status') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(lineEngine.getStatus()))
+        return
+      }
+      if (
+        urlObj.pathname === '/__engine/patrol/start' &&
+        req.method === 'POST'
+      ) {
+        const status = await lineEngine.startPatrol()
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(status))
+        return
+      }
+      if (
+        urlObj.pathname === '/__engine/patrol/stop' &&
+        req.method === 'POST'
+      ) {
+        const status = lineEngine.stopPatrol()
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(status))
+        return
+      }
+      if (
+        urlObj.pathname === '/__engine/screen/start' &&
+        req.method === 'POST'
+      ) {
+        let raw = ''
+        for await (const chunk of req) raw += chunk
+        const body = raw ? JSON.parse(raw) : {}
+        const status = await lineEngine.startScreen(body)
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(status))
+        return
+      }
+      if (
+        urlObj.pathname === '/__engine/screen/stop' &&
+        req.method === 'POST'
+      ) {
+        const status = lineEngine.stopScreen()
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(status))
+        return
+      }
+      if (urlObj.pathname === '/__engine/conditions' && req.method === 'POST') {
+        let raw = ''
+        for await (const chunk of req) raw += chunk
+        const body = raw ? JSON.parse(raw) : {}
+        const status = lineEngine.updateConditions(body)
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(status))
+        return
+      }
       if (urlObj.pathname === '/__archive_stamp') {
         if (!archiveDirAvailable) {
           res.writeHead(404, { 'Content-Type': 'application/json' })
@@ -1482,7 +1651,7 @@ async function startDesktopClient(options = {}) {
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
           JSON.stringify({
-            stamp: readArchiveStamp(opts.archiveDir),
+            stamp: readArchiveStamp(archiveSourceDir),
           }),
         )
         return
@@ -1496,7 +1665,7 @@ async function startDesktopClient(options = {}) {
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
           JSON.stringify({
-            files: readArchiveSnapshot(opts.archiveDir),
+            files: readArchiveSnapshot(archiveSourceDir),
           }),
         )
         return

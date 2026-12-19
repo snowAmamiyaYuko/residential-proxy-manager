@@ -181,6 +181,19 @@
     }
     .tools-commands,.tools-archive>div{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
     .tools-commands button,.tools-commands a,.tools-archive button{background:color-mix(in srgb,var(--hover) calc(var(--sub-alpha,62%) * .72),transparent);font-size:13px}
+    .tools-engine{margin-top:12px;display:block!important}
+    .tools-engine-actions{display:flex;gap:6px;flex-wrap:wrap}
+    .tools-engine-meta{font-size:12px;color:var(--muted);margin:8px 0 0}
+    .tools-engine-notice{font-size:12px;color:var(--accent);margin:4px 0 0}
+    .tools-engine-form{
+      margin-top:10px;padding:10px 12px;border-radius:10px;
+      background:color-mix(in srgb,var(--hover) calc(var(--sub-alpha,62%) * .42),transparent);
+      display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;font-size:12.5px;
+      label{display:flex;align-items:center;justify-content:space-between;gap:8px}
+      input[type=number],select{width:88px;padding:4px 6px;border-radius:6px;border:1px solid var(--stroke);background:color-mix(in srgb,var(--surface) max(55%,var(--sub-alpha,62%)),transparent);color:var(--ink);font:inherit}
+      .tools-engine-check{justify-content:flex-start;cursor:pointer}
+      .tools-engine-save{grid-column:1/-1;display:flex;justify-content:flex-end}
+    }
     .tools-archive,.tools-appearance{margin-top:18px;padding-top:4px}
     .tools-archive p{color:var(--muted);margin:4px 0}
     .tools-appearance label{display:grid;grid-template-columns:1fr auto;gap:8px}
