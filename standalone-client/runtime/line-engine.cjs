@@ -352,6 +352,8 @@ function createLineEngine({
   composerLib,
   qualityLib,
   getActiveConfig,
+  capturePublishBaseline,
+  getReferencedCandidateFiles,
   onPublishExits,
   onEnsureExitInProfile,
   writeLog = () => {},
@@ -980,6 +982,10 @@ function createLineEngine({
       throw new Error('当前配置中没有可用的前置 A 节点，无法拉取和筛选。')
     }
 
+    const publishBaseline =
+      typeof capturePublishBaseline === 'function'
+        ? capturePublishBaseline()
+        : null
     screenAbort = new AbortController()
     const signal = screenAbort.signal
     const cond = loadConditions()
@@ -992,6 +998,7 @@ function createLineEngine({
       passed: 0,
       pruned: 0,
       published: 0,
+      publishSkipped: null,
       passedKeys: screenState.passedKeys || [],
       lastAt: screenState.lastAt,
       lastError: '',
@@ -1091,10 +1098,18 @@ function createLineEngine({
           saveReportRound(engineDir, rows)
         }
 
-        // Update stable-labels.json, cooldowns, and prune ONLY confirmed bad measurements
+        // Update stable-labels.json and pass cooldowns (measurement facts).
+        // Re-read fresh favorites right before building publish list so user
+        // favorite changes made during screening are respected.
         const labels = readJsonSafe(labelsFile, {})
         const passedRows = sortScreenRows(rows).filter(
           (r) => r.Status === 'Passed',
+        )
+        const latestFavorites = readFavoriteNodes(engineDir)
+        const latestFavIds = new Set(
+          latestFavorites
+            .map((n) => qualityLib.extractNodeIdentity(n)?.identity?.toUpperCase())
+            .filter(Boolean),
         )
         const autoFavorite = cond.favoriteMode === 'auto'
         for (const row of passedRows) {
@@ -1106,7 +1121,7 @@ function createLineEngine({
           if (autoFavorite) {
             // Auto mode: immediately append passed line to favorites and clear any freeze cooldown
             const item = byProfileId.get(id)
-            if (item && !favIds.has(id)) {
+            if (item && !latestFavIds.has(id)) {
               const savedNode = structuredClone(item.node)
               delete savedNode['dialer-proxy']
               savedNode.name = finalLabel
@@ -1114,34 +1129,21 @@ function createLineEngine({
                 path.join(engineDir, 'favorites', `${sha256(finalLabel)}.json`),
                 JSON.stringify(savedNode, null, 2),
               )
-              favorites.push(savedNode)
-              favIds.add(id)
+              latestFavorites.push(savedNode)
+              latestFavIds.add(id)
             }
             fs.rmSync(
               path.join(engineDir, 'retest-cooldown', `${sha256(id)}.json`),
               { force: true },
             )
-          } else if (!favIds.has(id)) {
+          } else if (!latestFavIds.has(id)) {
             // Manual mode (default): freeze passed non-favorites for 30 days until manually favorited
             rememberPassCooldown(engineDir, id, finalLabel)
           }
         }
         atomicWrite(labelsFile, JSON.stringify(labels, null, 2))
 
-        // Confirmed bad quality pruning (never prunes timeouts/offline/incomplete!)
-        let pruned = 0
-        for (const row of rows) {
-          if (!row._pruneEligible) continue
-          const id = row.Profile.toUpperCase()
-          const item = byProfileId.get(id)
-          if (item && fs.existsSync(item.fullPath)) {
-            fs.rmSync(item.fullPath, { force: true })
-            pruned++
-          }
-        }
-        screenState.pruned = pruned
-
-        // Build publishable exit nodes:
+        // Build publishable exit nodes & lightweight non-secret refs:
         // - Always keep ALL favorites intact (never drop a favorite due to publishLimit)
         // - Add up to publishLimit newly passed non-favorite nodes in tested/combined modes
         const limit = Math.max(
@@ -1149,11 +1151,13 @@ function createLineEngine({
           Math.min(100, Number(cond.publishLimit || 12)),
         )
         const publishExits = []
+        const publishRefs = []
         const seenNames = new Set()
-        const pushExit = (node) => {
-          if (!node || seenNames.has(node.name)) return false
+        const pushExit = (node, ref) => {
+          if (!node || !node.name || seenNames.has(node.name)) return false
           seenNames.add(node.name)
           publishExits.push(node)
+          if (ref) publishRefs.push(ref)
           return true
         }
 
@@ -1161,7 +1165,13 @@ function createLineEngine({
           cond.publishMode === 'favorites' ||
           cond.publishMode === 'combined'
         ) {
-          for (const fav of favorites) pushExit(fav)
+          for (const fav of latestFavorites) {
+            pushExit(fav, {
+              name: fav.name,
+              sourceKind: 'favorite',
+              refKey: sha256(fav.name),
+            })
+          }
         }
         let addedTested = 0
         if (cond.publishMode === 'tested' || cond.publishMode === 'combined') {
@@ -1171,7 +1181,16 @@ function createLineEngine({
             const item = byProfileId.get(id)
             if (!item) continue
             const name = labels[id] || formatDisplayLabel(row)
-            if (pushExit({ ...item.node, name })) {
+            if (
+              pushExit(
+                { ...item.node, name },
+                {
+                  name,
+                  sourceKind: 'candidate',
+                  refFile: path.basename(item.fullPath),
+                },
+              )
+            ) {
               addedTested++
             }
           }
@@ -1183,10 +1202,43 @@ function createLineEngine({
         })
         screenState.passedKeys = passedKeys
 
+        // Stage & commit publish FIRST; only prune confirmed-bad cache files AFTER publish settles.
         if (publishExits.length > 0 && typeof onPublishExits === 'function') {
-          await onPublishExits(publishExits)
-          screenState.published = publishExits.length
+          const pubOutcome = await onPublishExits({
+            baseline: publishBaseline,
+            refs: publishRefs,
+            exits: publishExits,
+          })
+          if (pubOutcome && typeof pubOutcome === 'object') {
+            screenState.published = Number(pubOutcome.published || 0)
+            screenState.publishSkipped = pubOutcome.skipped || null
+          } else {
+            screenState.published = publishExits.length
+            screenState.publishSkipped = null
+          }
         }
+
+        // Confirmed bad quality pruning AFTER publish, protecting referenced/favorite candidates
+        const protectedFiles =
+          typeof getReferencedCandidateFiles === 'function'
+            ? getReferencedCandidateFiles()
+            : new Set()
+        let pruned = 0
+        for (const row of rows) {
+          if (!row._pruneEligible) continue
+          const id = row.Profile.toUpperCase()
+          if (latestFavIds.has(id)) continue
+          const item = byProfileId.get(id)
+          if (
+            item &&
+            !protectedFiles.has(path.basename(item.fullPath)) &&
+            fs.existsSync(item.fullPath)
+          ) {
+            fs.rmSync(item.fullPath, { force: true })
+            pruned++
+          }
+        }
+        screenState.pruned = pruned
 
         screenState.lastAt = Date.now()
         atomicWrite(
@@ -1364,17 +1416,36 @@ function createLineEngine({
       )
     }
 
+    let synced = true
+    let syncError = ''
     if (typeof onEnsureExitInProfile === 'function') {
-      await onEnsureExitInProfile(savedNode).catch((err) => {
+      try {
+        await onEnsureExitInProfile({
+          ref: {
+            name: cleanLabel,
+            sourceKind: 'favorite',
+            refKey: finalHash,
+          },
+          node: savedNode,
+        })
+      } catch (err) {
+        synced = false
+        syncError = err?.message || String(err)
         writeLog(
           'WARN',
-          `Failed to sync favorite to active profile: ${err.message}`,
+          `Favorite saved locally but failed to sync to runtime overlay: ${syncError}`,
         )
-      })
+      }
     }
 
-    writeLog('INFO', `Added favorite line (${finalHash.slice(0, 8)}).`)
-    return { ok: true, favorite: true, key: finalHash }
+    writeLog('INFO', `Added favorite line (${finalHash.slice(0, 8)}, synced=${synced}).`)
+    return {
+      ok: true,
+      favorite: true,
+      key: finalHash,
+      synced,
+      ...(syncError ? { syncError } : {}),
+    }
   }
 
   function getStatus() {

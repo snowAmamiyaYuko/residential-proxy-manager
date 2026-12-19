@@ -4,6 +4,7 @@ import { LineArchiveContext } from '@/hooks/use-line-archive'
 import type { lines as LineStrings } from '@/locales/en/home.json'
 import type { Check, LineRecord } from '@/services/line-archive'
 import { getLineEngineBridge } from '@/services/line-engine-bridge'
+import { revalidateQueries } from '@/services/query-client'
 import { timeOf } from '@/utils/line-location'
 
 type Labels = typeof LineStrings
@@ -28,12 +29,22 @@ export function LineDetails({
     setBusy(true)
     setErrorMsg('')
     try {
-      await bridge.toggleFavorite({
+      const res = await bridge.toggleFavorite({
         key: line.key,
         label: line.label,
         favorite: !line.favorite,
       })
       await archiveCtx?.refresh?.()
+      await revalidateQueries([
+        ['getProfiles'],
+        ['getProxyView'],
+        ['getRuntimeConfig'],
+      ])
+      if (res.synced === false) {
+        setErrorMsg(
+          `已保存到收藏，但同步到运行配置失败：${res.syncError || '请稍后重试'}`,
+        )
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err))
     } finally {

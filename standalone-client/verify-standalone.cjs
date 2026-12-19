@@ -16,6 +16,9 @@ const {
   applyProxyChainsToConfig,
   formatChainName,
 } = require('./runtime/proxy-chain.cjs')
+const { sha256Text } = require('./runtime/profile-publisher.cjs')
+const { importClashVergeProfiles } = require('./runtime/import-clash.cjs')
+const yaml = require('js-yaml')
 
 ;(async () => {
   // 0. Unit checks for pure Node VPN Gate CSV + .ovpn parser and dual-front patrol matrix
@@ -138,6 +141,10 @@ const {
     '  - <<: *b',
     '    name: JP-Exit',
     '    port: 18081',
+    '  - <<: *b',
+    '    name: User-Manual-Exit',
+    '    port: 18089',
+    '    tls: true',
     'proxy-groups:',
     '  - name: Proxies',
     '    type: select',
@@ -145,6 +152,7 @@ const {
     '      - HK-01',
     '      - Relay-01',
     '      - JP-Exit',
+    '      - User-Manual-Exit',
     '  - name: Backup',
     '    type: select',
     '    proxies:',
@@ -482,6 +490,162 @@ const {
       ).json()
     ).stamp
     assert.notEqual(stampAfter, stampBefore)
+
+    // P0-03: Layered runtime exit publishing must NEVER overwrite base YAML or delete manual OpenVPN exits
+    const baseProfilePath = path.join(fakeState, 'profiles', 'p1.yaml')
+    const baseShaBefore = sha256Text(fs.readFileSync(baseProfilePath, 'utf8'))
+    const baseline1 = app.profilePublisher.captureBaseline()
+    assert.equal(baseline1.uid, 'p1')
+    const engineNode1 = {
+      name: 'OVPN TCP | JP Tokyo | 203.0.113.99 | 11111111',
+      type: 'http',
+      server: '127.0.0.1',
+      port: 18091,
+      tls: true,
+      password: 'ENGINE_EPHEMERAL_SECRET',
+    }
+    const pub1 = await app.profilePublisher.publishOverlay({
+      baseline: baseline1,
+      refs: [
+        {
+          name: engineNode1.name,
+          sourceKind: 'candidate',
+          refFile: 'synthetic-1.ovpn',
+        },
+      ],
+      resolvedNodes: [engineNode1],
+    })
+    assert.equal(pub1.ok, true)
+    assert.equal(pub1.published, 1)
+    assert.equal(
+      sha256Text(fs.readFileSync(baseProfilePath, 'utf8')),
+      baseShaBefore,
+      'Base profile YAML must remain byte-for-byte untouched after auto-publish',
+    )
+    const manifestText = fs.readFileSync(
+      path.join(fakeState, 'line-engine', 'published-overlay.json'),
+      'utf8',
+    )
+    assert.ok(
+      !manifestText.includes('ENGINE_EPHEMERAL_SECRET'),
+      'published-overlay.json must store lightweight non-secret refs only',
+    )
+    const viewAfterPub1 = await ipc('get_proxy_view')
+    assert.ok(
+      viewAfterPub1.records['rec:User-Manual-Exit'],
+      'User manual exit must survive auto-publish',
+    )
+    assert.ok(
+      viewAfterPub1.records[`rec:${engineNode1.name}`],
+      'Engine-published exit must appear in live Mihomo view',
+    )
+    // Also verify in-memory layered overlay preserves manual type:openvpn nodes verbatim
+    const layeredWithManualOvpn = app.profilePublisher.applyOverlayToParsedBase(
+      {
+        proxies: [
+          { name: 'HK-01', type: 'http', server: '127.0.0.1', port: 18080 },
+          {
+            name: 'User-Manual-OVPN',
+            type: 'openvpn',
+            server: '198.51.100.77',
+            port: 1194,
+            proto: 'tcp',
+          },
+        ],
+        'proxy-groups': [
+          { name: 'Proxies', type: 'select', proxies: ['HK-01', 'User-Manual-OVPN'] },
+        ],
+        rules: ['MATCH,Proxies'],
+      },
+      'p1',
+      new Map([[engineNode1.name, engineNode1]]),
+    )
+    assert.ok(
+      layeredWithManualOvpn.proxies.some((p) => p.name === 'User-Manual-OVPN'),
+      'Layered overlay must NEVER strip user manual openvpn nodes from base profile',
+    )
+    assert.ok(
+      layeredWithManualOvpn.proxies.some((p) => p.name === engineNode1.name),
+      'Layered overlay must compose engine exits alongside manual openvpn nodes',
+    )
+
+    // 2nd publish replaces old engine exit while keeping User-Manual-Exit intact
+    const engineNode2 = {
+      name: 'OVPN TCP | JP Osaka | 203.0.113.88 | 22222222',
+      type: 'http',
+      server: '127.0.0.1',
+      port: 18092,
+      tls: true,
+    }
+    const pub2 = await app.profilePublisher.publishOverlay({
+      baseline: app.profilePublisher.captureBaseline(),
+      refs: [
+        {
+          name: engineNode2.name,
+          sourceKind: 'candidate',
+          refFile: 'synthetic-2.ovpn',
+        },
+      ],
+      resolvedNodes: [engineNode2],
+    })
+    assert.equal(pub2.ok, true)
+    const viewAfterPub2 = await ipc('get_proxy_view')
+    assert.ok(viewAfterPub2.records['rec:User-Manual-Exit'])
+    assert.ok(viewAfterPub2.records[`rec:${engineNode2.name}`])
+    assert.equal(viewAfterPub2.records[`rec:${engineNode1.name}`], undefined)
+
+    // P0-03: Mid-screen profile switch must abort publish without touching new profile
+    const staleBaseline = app.profilePublisher.captureBaseline()
+    await ipc('patch_profiles_config', {
+      profiles: { current: 'imported-clash-runtime' },
+    })
+    const switchedRes = await app.profilePublisher.publishOverlay({
+      baseline: staleBaseline,
+      refs: [{ name: engineNode1.name, sourceKind: 'candidate', refFile: 'x.ovpn' }],
+      resolvedNodes: [engineNode1],
+    })
+    assert.equal(switchedRes.ok, false)
+    assert.equal(switchedRes.skipped, 'profile_switched')
+    await ipc('patch_profiles_config', { profiles: { current: 'p1' } })
+
+    // P0-03: Mid-screen base YAML edit must abort stale publish
+    const preEditBaseline = app.profilePublisher.captureBaseline()
+    const editedBase =
+      fs.readFileSync(baseProfilePath, 'utf8') + '\n# user local comment\n'
+    fs.writeFileSync(baseProfilePath, editedBase, 'utf8')
+    const editedRes = await app.profilePublisher.publishOverlay({
+      baseline: preEditBaseline,
+      refs: [{ name: engineNode1.name, sourceKind: 'candidate', refFile: 'x.ovpn' }],
+      resolvedNodes: [engineNode1],
+    })
+    assert.equal(editedRes.ok, false)
+    assert.equal(editedRes.skipped, 'base_profile_modified')
+
+    // P1-02: Re-importing original Clash must preserve user-created standalone local profiles & modified copies
+    await ipc('create_profile', {
+      item: { name: 'My-Local-Profile', desc: 'custom standalone' },
+      fileData: sampleProfile,
+    })
+    const reimp = importClashVergeProfiles({
+      sourceDir: fakeClash,
+      stateDir: fakeState,
+      yamlLib: yaml,
+      validateYaml: () => {},
+    })
+    assert.ok(
+      reimp.registry.items.some((i) => i.name === 'My-Local-Profile'),
+      'Incremental Clash re-import must preserve standalone local profiles',
+    )
+    assert.ok(
+      reimp.preservedModifiedCount >= 1,
+      'Locally edited imported profile must not be silently overwritten',
+    )
+    assert.ok(
+      fs.readFileSync(baseProfilePath, 'utf8').includes('# user local comment'),
+    )
+    console.log(
+      '[PASS] P0-03 & P1-02 layered runtime exit publish, base YAML preservation, manual OpenVPN protection, profile-switch/edit guards, and incremental Clash re-import verified.',
+    )
     console.log(
       '[PASS] Built-in engine status, condition persistence, and favorite toggle verified.',
     )

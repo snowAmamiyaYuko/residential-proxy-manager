@@ -40,10 +40,30 @@ function copyDirRecursiveReadOnly(srcDir, dstDir) {
   }
 }
 
+function sha256Text(text) {
+  return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex')
+}
+
+function readExistingRegistry(stateDir) {
+  const registryFile = path.join(stateDir, 'profiles.json')
+  if (!fs.existsSync(registryFile)) return { current: '', items: [] }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(registryFile, 'utf8'))
+    return {
+      current: typeof parsed?.current === 'string' ? parsed.current : '',
+      items: Array.isArray(parsed?.items) ? parsed.items : [],
+    }
+  } catch {
+    return { current: '', items: [] }
+  }
+}
+
 /**
- * Performs a strictly READ-ONLY import of Clash Verge profiles and geo assets
- * into our own isolated state directory. Never modifies the source directory
- * and never prints or logs secret contents.
+ * Performs a strictly READ-ONLY incremental import of Clash Verge profiles and
+ * geo assets into our own isolated state directory.
+ * - Never modifies the source Clash Verge directory.
+ * - Preserves all user-created / locally composed standalone profiles.
+ * - Preserves locally modified copies of previously imported profiles.
  */
 function importClashVergeProfiles({
   sourceDir = DEFAULT_CLASH_VERGE_DIR,
@@ -55,6 +75,11 @@ function importClashVergeProfiles({
   const coreHome = path.join(stateDir, 'core-home')
   ensureDir(profilesDir)
   ensureDir(coreHome)
+
+  const existingRegistry = readExistingRegistry(stateDir)
+  const existingByUid = new Map(existingRegistry.items.map((item) => [item.uid, item]))
+  let preservedLocalCount = 0
+  let preservedModifiedCount = 0
 
   // 1. Copy Geo databases (from Clash Verge dir first, fallback to predecessor geo dir)
   for (const geo of ['ASN.mmdb', 'Country.mmdb', 'geoip.dat', 'geosite.dat']) {
@@ -106,9 +131,24 @@ function importClashVergeProfiles({
     }
   } catch {}
 
-  const items = []
+  const importedItems = []
+  const importedUids = new Set()
   let currentUid = ''
   let importedCount = 0
+
+  function shouldPreserveExistingFile(uid, dstPath) {
+    const prev = existingByUid.get(uid)
+    if (!prev || !fs.existsSync(dstPath)) return false
+    // If existing profile wasn't tagged as a Clash Verge import, never overwrite it
+    if (prev.source && prev.source !== 'clash-verge-import') return true
+    if (prev.importedSha256) {
+      const currentHash = sha256Text(fs.readFileSync(dstPath, 'utf8'))
+      if (currentHash !== prev.importedSha256) {
+        return true
+      }
+    }
+    return false
+  }
 
   // 3. Import clash-verge.yaml (the already-merged real runtime Clash config!) first as a reliable runnable profile
   const runtimeYamlPath = path.join(sourceDir, 'clash-verge.yaml')
@@ -118,20 +158,28 @@ function importClashVergeProfiles({
       const runtimeText = fs.readFileSync(runtimeYamlPath, 'utf8')
       validateYaml(runtimeText)
       runtimeUid = 'imported-clash-runtime'
-      fs.writeFileSync(
-        path.join(profilesDir, `${runtimeUid}.yaml`),
-        runtimeText,
-        'utf8',
-      )
-      items.push({
-        uid: runtimeUid,
-        type: 'local',
-        name: '当前 Clash 运行配置（已导入）',
-        desc: '只读导入自原 Clash Verge 最终生效配置（含规则与代理链）',
-        file: `${runtimeUid}.yaml`,
-        updated: Math.floor(Date.now() / 1000),
-        proxy_chains: {},
-      })
+      const dstFileName = `${runtimeUid}.yaml`
+      const dstPath = path.join(profilesDir, dstFileName)
+      const prev = existingByUid.get(runtimeUid)
+      if (shouldPreserveExistingFile(runtimeUid, dstPath)) {
+        preservedModifiedCount++
+        importedItems.push(prev)
+      } else {
+        fs.writeFileSync(dstPath, runtimeText, 'utf8')
+        importedItems.push({
+          uid: runtimeUid,
+          type: 'local',
+          source: 'clash-verge-import',
+          importedSha256: sha256Text(runtimeText),
+          name: '当前 Clash 运行配置（已导入）',
+          desc: '只读导入自原 Clash Verge 最终生效配置（含规则与代理链）',
+          file: dstFileName,
+          updated: Math.floor(Date.now() / 1000),
+          selected: prev?.selected,
+          proxy_chains: prev?.proxy_chains || {},
+        })
+      }
+      importedUids.add(runtimeUid)
       importedCount++
     } catch {
       // Fallback to individual profiles below
@@ -155,30 +203,57 @@ function importClashVergeProfiles({
         if (!fs.existsSync(srcFile)) continue
         const uid = raw.uid || `imp-${crypto.randomBytes(4).toString('hex')}`
         const dstFileName = `${uid}.yaml`
-        fs.copyFileSync(srcFile, path.join(profilesDir, dstFileName))
+        const dstPath = path.join(profilesDir, dstFileName)
+        const prev = existingByUid.get(uid)
         const chains =
           raw.proxy_chains && typeof raw.proxy_chains === 'object'
             ? structuredClone(raw.proxy_chains)
             : {}
         originalChainsByUid.set(uid, chains)
-        items.push({
-          uid,
-          type: 'local',
-          name: raw.name || uid,
-          desc: raw.desc || '导入自原 Clash Verge 订阅',
-          file: dstFileName,
-          updated: raw.updated || Math.floor(Date.now() / 1000),
-          selected: Array.isArray(raw.selected) ? raw.selected : undefined,
-          proxy_chains: chains,
-        })
+        if (shouldPreserveExistingFile(uid, dstPath)) {
+          preservedModifiedCount++
+          importedItems.push(prev)
+        } else {
+          const srcText = fs.readFileSync(srcFile, 'utf8')
+          fs.writeFileSync(dstPath, srcText, 'utf8')
+          importedItems.push({
+            uid,
+            type: 'local',
+            source: 'clash-verge-import',
+            importedSha256: sha256Text(srcText),
+            name: raw.name || uid,
+            desc: raw.desc || '导入自原 Clash Verge 订阅',
+            file: dstFileName,
+            updated: raw.updated || Math.floor(Date.now() / 1000),
+            selected: Array.isArray(raw.selected) ? raw.selected : prev?.selected,
+            proxy_chains:
+              Object.keys(chains).length > 0 ? chains : prev?.proxy_chains || {},
+          })
+        }
+        importedUids.add(uid)
         importedCount++
       }
     } catch {}
   }
 
-  // Prefer the original active profile if it validates cleanly with real Mihomo -t;
-  // otherwise select the imported runtime config so the user lands directly on a working configuration!
-  if (originalCurrent && items.some((i) => i.uid === originalCurrent)) {
+  // Merge: keep all locally created / composed standalone profiles and any previously
+  // imported profiles that were deleted upstream (never silently drop user copies)
+  const items = [...importedItems]
+  for (const prev of existingRegistry.items) {
+    if (!prev?.uid || importedUids.has(prev.uid)) continue
+    items.push(prev)
+    preservedLocalCount++
+  }
+
+  // Prefer existing standalone current profile if still present; otherwise prefer
+  // the original active profile if it validates cleanly with real Mihomo -t.
+  if (
+    existingRegistry.current &&
+    items.some((i) => i.uid === existingRegistry.current)
+  ) {
+    currentUid = existingRegistry.current
+  }
+  if (!currentUid && originalCurrent && items.some((i) => i.uid === originalCurrent)) {
     const activeItem = items.find((i) => i.uid === originalCurrent)
     try {
       const text = fs.readFileSync(
@@ -189,7 +264,6 @@ function importClashVergeProfiles({
       currentUid = originalCurrent
     } catch {
       if (runtimeUid) {
-        // Carry over saved proxy_chains metadata onto the imported runtime profile for display
         const rtItem = items.find((i) => i.uid === runtimeUid)
         if (rtItem && originalChainsByUid.has(originalCurrent)) {
           rtItem.proxy_chains = originalChainsByUid.get(originalCurrent)
@@ -214,6 +288,8 @@ function importClashVergeProfiles({
 
   return {
     importedCount,
+    preservedLocalCount,
+    preservedModifiedCount,
     currentUid,
     mixedPort: importedMixedPort,
     registry,

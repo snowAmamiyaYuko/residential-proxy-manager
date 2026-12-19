@@ -54,7 +54,13 @@ export interface LineEngineBridge {
     key?: string
     label: string
     favorite: boolean
-  }) => Promise<{ ok: boolean; favorite: boolean; key: string }>
+  }) => Promise<{
+    ok: boolean
+    favorite: boolean
+    key: string
+    synced?: boolean
+    syncError?: string
+  }>
 }
 
 type EngineWindow = Window & {

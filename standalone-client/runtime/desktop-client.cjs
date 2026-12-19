@@ -35,6 +35,7 @@ const {
   setSelectedInProfile,
   transformProxiesToView,
 } = require('./proxy-chain.cjs')
+const { createProfilePublisher } = require('./profile-publisher.cjs')
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..')
 const DEFAULT_MIHOMO =
@@ -813,11 +814,21 @@ async function startDesktopClient(options = {}) {
     return fs.readFileSync(p, 'utf8')
   }
 
-  function buildRenderedRuntimeConfig() {
+  const engineDir = path.join(stateDir, 'line-engine')
+  let profilePublisher = null
+
+  function buildRenderedRuntimeConfig(extraOverlayNodes = new Map()) {
     const uid = state.profiles.current || state.profiles.items[0]?.uid
     const profileItem = state.profiles.items.find((i) => i.uid === uid)
     const rawYaml = readProfileYamlByUid(uid)
-    const parsed = composerLib.parseProfileYaml(rawYaml)
+    let parsed = composerLib.parseProfileYaml(rawYaml)
+    if (profilePublisher) {
+      parsed = profilePublisher.applyOverlayToParsedBase(
+        parsed,
+        uid,
+        extraOverlayNodes,
+      )
+    }
     const rendered = applyRuntimeOverrides(parsed, {
       apiPort,
       mixedPort,
@@ -944,12 +955,13 @@ async function startDesktopClient(options = {}) {
   }
   startTrafficStream()
 
-  async function reloadCoreConfig() {
+  async function reloadCoreConfig(extraOverlayNodes = new Map()) {
     const prevYaml = fs.existsSync(configPath)
       ? fs.readFileSync(configPath, 'utf8')
       : null
     const prevObj = state.activeConfigObj
-    const { rendered, renderedYaml } = buildRenderedRuntimeConfig()
+    const { rendered, renderedYaml } =
+      buildRenderedRuntimeConfig(extraOverlayNodes)
     const candidatePath = path.join(coreHome, 'runtime-config.candidate.yaml')
     fs.writeFileSync(candidatePath, renderedYaml, 'utf8')
     try {
@@ -1600,7 +1612,36 @@ async function startDesktopClient(options = {}) {
     }
   }
 
-  const engineDir = path.join(stateDir, 'line-engine')
+  profilePublisher = createProfilePublisher({
+    engineDir,
+    composerLib,
+    getCurrentUid: () => state.profiles.current || state.profiles.items[0]?.uid,
+    readBaseProfileYaml: (uid) => readProfileYamlByUid(uid),
+    getActiveChainNodeNames: (uid) => {
+      const item = state.profiles.items.find((i) => i.uid === uid)
+      const names = []
+      for (const chain of getActiveSelectedChains(item).values()) {
+        if (Array.isArray(chain?.nodes)) names.push(...chain.nodes)
+      }
+      return names
+    },
+    reloadCoreConfig,
+    writeLog: writeLauncherLog,
+  })
+  // Apply any persisted engine overlay exits on startup without modifying base YAML
+  if (
+    profilePublisher.getRefsForProfile(
+      state.profiles.current || state.profiles.items[0]?.uid,
+    ).length > 0
+  ) {
+    await reloadCoreConfig().catch((err) => {
+      writeLauncherLog(
+        'WARN',
+        `Startup overlay restore failed (continuing with base profile): ${err?.message || err}`,
+      )
+    })
+  }
+
   const lineEngine = createLineEngine({
     mihomoBin: opts.mihomo,
     coreHome,
@@ -1609,75 +1650,17 @@ async function startDesktopClient(options = {}) {
     composerLib,
     qualityLib,
     getActiveConfig: () => state.activeConfigObj,
-    onPublishExits: async (exits) => {
-      const uid = state.profiles.current || state.profiles.items[0]?.uid
-      const target = state.profiles.items.find((i) => i.uid === uid)
-      if (!target) return
-      const rawYaml = readProfileYamlByUid(uid)
-      const parsed = composerLib.parseProfileYaml(rawYaml)
-      // Remove previously auto-published standalone exits before re-composing fresh ones
-      const removedNames = new Set()
-      if (Array.isArray(parsed.proxies)) {
-        parsed.proxies = parsed.proxies.filter((p) => {
-          if (
-            composerLib.canUseAsExit(p) &&
-            p.type?.toLowerCase() === 'openvpn'
-          ) {
-            removedNames.add(p.name)
-            return false
-          }
-          return true
-        })
-      }
-      if (Array.isArray(parsed['proxy-groups'])) {
-        for (const g of parsed['proxy-groups']) {
-          if (Array.isArray(g.proxies)) {
-            g.proxies = g.proxies.filter((n) => !removedNames.has(n))
-          }
-        }
-      }
-      const composed = composerLib.composeChainProfile(parsed, exits)
-      validateYamlWithRealMihomo(composed.yaml)
-      fs.writeFileSync(
-        path.join(profilesDir, target.file),
-        composed.yaml,
-        'utf8',
-      )
-      target.updated = Math.floor(Date.now() / 1000)
-      persistRegistry()
-      await reloadCoreConfig()
-      writeLauncherLog(
-        'INFO',
-        `Published ${composed.published.length} exit(s) to profile ${target.name} (${composed.group}).`,
-      )
-    },
-    onEnsureExitInProfile: async (exitNode) => {
-      const uid = state.profiles.current || state.profiles.items[0]?.uid
-      const target = state.profiles.items.find((i) => i.uid === uid)
-      if (!target) return
-      const rawYaml = readProfileYamlByUid(uid)
-      const parsed = composerLib.parseProfileYaml(rawYaml)
-      if (
-        Array.isArray(parsed.proxies) &&
-        parsed.proxies.some((p) => p?.name === exitNode.name)
-      ) {
-        return
-      }
-      const composed = composerLib.composeChainProfile(parsed, [exitNode])
-      validateYamlWithRealMihomo(composed.yaml)
-      fs.writeFileSync(
-        path.join(profilesDir, target.file),
-        composed.yaml,
-        'utf8',
-      )
-      target.updated = Math.floor(Date.now() / 1000)
-      persistRegistry()
-      await reloadCoreConfig()
-      writeLauncherLog(
-        'INFO',
-        `Synced newly favorited exit into profile ${target.name}.`,
-      )
-    },
+    capturePublishBaseline: () => profilePublisher.captureBaseline(),
+    getReferencedCandidateFiles: () =>
+      profilePublisher.getReferencedCandidateFiles(),
+    onPublishExits: async ({ baseline, refs, exits }) =>
+      profilePublisher.publishOverlay({
+        baseline,
+        refs,
+        resolvedNodes: exits,
+      }),
+    onEnsureExitInProfile: async ({ ref, node }) =>
+      profilePublisher.ensureFavoriteInOverlay({ ref, node }),
     writeLog: writeLauncherLog,
   })
 
@@ -1999,6 +1982,7 @@ async function startDesktopClient(options = {}) {
   return {
     url: uiUrl,
     bootstrapUrl: opts.noWindow ? bootstrapUrl : undefined,
+    profilePublisher: opts.noWindow ? profilePublisher : undefined,
     mixedPort,
     apiPort,
     mihomoVersion: versionInfo?.version || 'unknown',
