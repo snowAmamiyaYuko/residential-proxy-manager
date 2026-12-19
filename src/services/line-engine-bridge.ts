@@ -47,6 +47,11 @@ export interface LineEngineBridge {
   updateConditions: (
     patch: Partial<EngineConditions>,
   ) => Promise<LineEngineStatus>
+  toggleFavorite: (payload: {
+    key?: string
+    label: string
+    favorite: boolean
+  }) => Promise<{ ok: boolean; favorite: boolean; key: string }>
 }
 
 type EngineWindow = Window & {

@@ -221,16 +221,39 @@ const { combinePatrolObservation } = require('./runtime/line-engine.cjs')
     ).json()
     assert.equal(updatedStatus.conditions.maxFraudScore, 5)
     assert.equal(updatedStatus.conditions.patrolIntervalMinutes, 30)
-    console.log(
-      '[PASS] Built-in engine status & condition persistence endpoints verified.',
-    )
     const snap = await (await fetch(app.url + '/__archive_snapshot')).json()
     assert.ok(snap.files['stable-labels.json'])
     assert.equal(snap.files[`favorites/${favHash}.json`], '')
     assert.equal(snap.files['settings.json'], undefined)
     assert.ok(!JSON.stringify(snap).includes('MUST_NOT_LEAK'))
-    const stamp = await (await fetch(app.url + '/__archive_stamp')).json()
-    assert.ok(typeof stamp.stamp === 'string' && stamp.stamp.length > 0)
+    const stampBefore = (
+      await (await fetch(app.url + '/__archive_stamp')).json()
+    ).stamp
+    assert.ok(typeof stampBefore === 'string' && stampBefore.length > 0)
+    const rmFav = await (
+      await fetch(app.url + '/__engine/favorite', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: favHash,
+          label: 'OVPN TCP | JP Tokyo | 203.0.113.20 | 00000000',
+          favorite: false,
+        }),
+      })
+    ).json()
+    assert.equal(rmFav.ok, true)
+    assert.equal(rmFav.favorite, false)
+    const snapAfter = await (
+      await fetch(app.url + '/__archive_snapshot')
+    ).json()
+    assert.equal(snapAfter.files[`favorites/${favHash}.json`], undefined)
+    const stampAfter = (
+      await (await fetch(app.url + '/__archive_stamp')).json()
+    ).stamp
+    assert.notEqual(stampAfter, stampBefore)
+    console.log(
+      '[PASS] Built-in engine status, condition persistence, and favorite toggle verified.',
+    )
     console.log(
       '[PASS] Read-only archive auto-mount verified (allowlist enforced, zero secret leakage)!',
     )

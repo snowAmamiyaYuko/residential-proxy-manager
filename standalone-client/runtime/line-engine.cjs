@@ -1179,6 +1179,92 @@ function createLineEngine({
     return getStatus()
   }
 
+  async function toggleFavorite({ key, label, favorite }) {
+    const cleanLabel = typeof label === 'string' ? label.trim() : ''
+    const hash =
+      typeof key === 'string' && /^[a-f0-9]{64}$/.test(key)
+        ? key
+        : cleanLabel
+          ? sha256(cleanLabel)
+          : ''
+    if (!hash) throw new Error('无效的线路标识。')
+
+    const favFile = path.join(engineDir, 'favorites', `${hash}.json`)
+    if (!favorite) {
+      fs.rmSync(favFile, { force: true })
+      writeLog('INFO', `Removed favorite line (${hash.slice(0, 8)}).`)
+      return { ok: true, favorite: false, key: hash }
+    }
+
+    if (!cleanLabel) throw new Error('缺少线路名称，无法加入收藏。')
+
+    // 1. Try active Clash config concrete proxy nodes first (supports OpenVPN & HTTPS)
+    const cfg = getActiveConfig() || {}
+    const proxies = Array.isArray(cfg.proxies) ? cfg.proxies : []
+    let concrete = proxies.find(
+      (p) => p?.name === cleanLabel && composerLib.canUseAsExit(p),
+    )
+
+    // 2. Fallback: look up cached .ovpn candidate via stable-labels.json or direct profile ID
+    const labels = readJsonSafe(labelsFile, {})
+    let matchedProfileId = ''
+    if (!concrete) {
+      for (const [id, mapped] of Object.entries(labels)) {
+        if (
+          mapped === cleanLabel ||
+          id.toUpperCase() === cleanLabel.toUpperCase()
+        ) {
+          matchedProfileId = id.toUpperCase()
+          break
+        }
+      }
+      if (!matchedProfileId && /^OVPN (?:TCP|UDP) /i.test(cleanLabel)) {
+        matchedProfileId = cleanLabel.toUpperCase()
+      }
+      if (matchedProfileId) {
+        const cached = loadCachedOvpnCandidates(
+          path.join(engineDir, 'profiles'),
+        )
+        const found = cached.find(
+          (item) => item.node.name.toUpperCase() === matchedProfileId,
+        )
+        if (found) concrete = found.node
+      }
+    }
+
+    if (!concrete) {
+      throw new Error(
+        '找不到该线路的原始节点配置（可能尚未缓存或不在当前配置中），无法加入收藏。',
+      )
+    }
+
+    const savedNode = structuredClone(concrete)
+    delete savedNode['dialer-proxy']
+    savedNode.name = cleanLabel
+    const finalHash = sha256(cleanLabel)
+    atomicWrite(
+      path.join(engineDir, 'favorites', `${finalHash}.json`),
+      JSON.stringify(savedNode, null, 2),
+    )
+
+    // Ensure stable-labels.json records the label and remove any non-favorite cooldown
+    const idInfo = qualityLib.extractNodeIdentity(savedNode)
+    const profileKey = matchedProfileId || idInfo?.identity?.toUpperCase() || ''
+    if (profileKey) {
+      if (!labels[profileKey]) {
+        labels[profileKey] = cleanLabel
+        atomicWrite(labelsFile, JSON.stringify(labels, null, 2))
+      }
+      fs.rmSync(
+        path.join(engineDir, 'retest-cooldown', `${sha256(profileKey)}.json`),
+        { force: true },
+      )
+    }
+
+    writeLog('INFO', `Added favorite line (${finalHash.slice(0, 8)}).`)
+    return { ok: true, favorite: true, key: finalHash }
+  }
+
   function getStatus() {
     const savedHistory = readJsonSafe(historyFile, { history: [] })
     const latestPatrolAt =
@@ -1231,6 +1317,7 @@ function createLineEngine({
   return {
     getStatus,
     updateConditions,
+    toggleFavorite,
     startPatrol,
     stopPatrol,
     startScreen,

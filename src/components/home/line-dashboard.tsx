@@ -59,6 +59,14 @@ function tone(state: Check['state'] | undefined) {
   }
 }
 
+function orbRank(orbTone: string, isCurrent: boolean) {
+  if (isCurrent && orbTone === 'up') return 0
+  if (orbTone === 'up') return 1
+  if (orbTone === 'checking') return 2
+  if (orbTone === 'down') return 4
+  return 3
+}
+
 export function LineDashboard({ text: t, runtime }: Props) {
   const [tab, setTab] = useState<'favorites' | 'patrol'>('favorites')
   const [picker, setPicker] = useState<'front' | 'exit'>()
@@ -127,7 +135,28 @@ export function LineDashboard({ text: t, runtime }: Props) {
       item.measured > (winner?.measured ?? '') ? item : winner,
     undefined,
   )
-  const visible = favorites
+  const orbToneFor = (line: (typeof lines)[number]) => {
+    const check = latest.get(line.key)
+    const changed = Boolean(check?.ip && line.ip && check.ip !== line.ip)
+    if (checkingKeys.has(line.key)) return 'checking'
+    if (changed) return 'uncertain'
+    if (check?.state === 'failed') return 'down'
+    if (line === active) return 'up'
+    return tone(check?.state)
+  }
+  const visible = [...favorites].sort((a, b) => {
+    const rankDiff =
+      orbRank(orbToneFor(a), a === active) -
+      orbRank(orbToneFor(b), b === active)
+    if (rankDiff !== 0) return rankDiff
+    const delayA = latest.get(a.key)?.ms ?? a.delay ?? Infinity
+    const delayB = latest.get(b.key)?.ms ?? b.delay ?? Infinity
+    return (
+      delayA - delayB ||
+      (b.speed ?? -1) - (a.speed ?? -1) ||
+      (a.risk ?? 101) - (b.risk ?? 101)
+    )
+  })
   const recent = checks
   const state = !runtime
     ? t.readOnly

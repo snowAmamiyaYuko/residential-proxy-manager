@@ -108,11 +108,16 @@ export function useHomeChain(
             (/^(?:HTTPS|URnetwork)\b/i.test(node.name) ||
               profile.proxy_chains?.[groupName]?.nodes.at(-1) === node.name))
         const latency = node.history.at(-1)?.delay
+        const checking = Boolean(
+          line && archive?.progress?.active?.includes(line.key),
+        )
         return [
           {
             name: node.name,
             exit,
             line,
+            check,
+            checking,
             ip: check?.ip ?? line?.ip,
             delay:
               latency && latency > 0 && latency < 16000

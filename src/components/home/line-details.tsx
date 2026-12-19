@@ -1,5 +1,9 @@
+import { use, useState } from 'react'
+
+import { LineArchiveContext } from '@/hooks/use-line-archive'
 import type { lines as LineStrings } from '@/locales/en/home.json'
 import type { Check, LineRecord } from '@/services/line-archive'
+import { getLineEngineBridge } from '@/services/line-engine-bridge'
 import { timeOf } from '@/utils/line-location'
 
 type Labels = typeof LineStrings
@@ -14,6 +18,29 @@ export function LineDetails({
   check?: Check
   close: () => void
 }) {
+  const archiveCtx = use(LineArchiveContext)
+  const bridge = getLineEngineBridge()
+  const [busy, setBusy] = useState(false)
+  const [errorMsg, setErrorMsg] = useState('')
+
+  const handleToggleFavorite = async () => {
+    if (!bridge?.toggleFavorite || busy) return
+    setBusy(true)
+    setErrorMsg('')
+    try {
+      await bridge.toggleFavorite({
+        key: line.key,
+        label: line.label,
+        favorite: !line.favorite,
+      })
+      await archiveCtx?.refresh?.()
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const rows = [
     [text.area, line.location],
     [text.cachedIp, line.ip || '—'],
@@ -30,10 +57,22 @@ export function LineDetails({
     <div className="line-detail">
       <div>
         <strong>{text.detail}</strong>
-        <button type="button" onClick={close}>
-          {text.close}
-        </button>
+        <span className="line-detail-actions">
+          {bridge?.toggleFavorite && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleToggleFavorite()}
+            >
+              {line.favorite ? '取消收藏' : '加入收藏'}
+            </button>
+          )}
+          <button type="button" onClick={close}>
+            {text.close}
+          </button>
+        </span>
       </div>
+      {errorMsg && <p role="alert">{errorMsg}</p>}
       <dl>
         {rows.map(([name, value]) => (
           <div key={name}>

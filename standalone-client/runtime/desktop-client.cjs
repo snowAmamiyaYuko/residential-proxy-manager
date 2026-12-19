@@ -444,13 +444,20 @@ function readArchiveStamp(archiveDir) {
       }
     }
   } catch {}
-  let favCount = 0
+  let favDigest = ''
   try {
-    favCount = fs
+    const favNames = fs
       .readdirSync(path.join(root, 'favorites'), { withFileTypes: true })
-      .filter((e) => e.isFile() && ARCHIVE_FAVORITE_RE.test(e.name)).length
+      .filter((e) => e.isFile() && ARCHIVE_FAVORITE_RE.test(e.name))
+      .map((e) => e.name)
+      .sort()
+    favDigest = crypto
+      .createHash('sha256')
+      .update(favNames.join(','))
+      .digest('hex')
+      .slice(0, 12)
   } catch {}
-  return JSON.stringify([...stamps, latestReport, favCount])
+  return JSON.stringify([...stamps, latestReport, favDigest])
 }
 
 /**
@@ -587,6 +594,16 @@ function buildDesktopClientScript(hasArchiveMount) {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Update conditions failed');
+      return data;
+    },
+    async toggleFavorite(payload) {
+      const res = await fetch('/__engine/favorite', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload || {}),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Toggle favorite failed');
       return data;
     },
   };
@@ -1640,6 +1657,15 @@ async function startDesktopClient(options = {}) {
         const status = lineEngine.updateConditions(body)
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(status))
+        return
+      }
+      if (urlObj.pathname === '/__engine/favorite' && req.method === 'POST') {
+        let raw = ''
+        for await (const chunk of req) raw += chunk
+        const body = raw ? JSON.parse(raw) : {}
+        const result = await lineEngine.toggleFavorite(body)
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(result))
         return
       }
       if (urlObj.pathname === '/__archive_stamp') {
