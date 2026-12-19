@@ -472,6 +472,15 @@ async function startDesktopClient(options = {}) {
   fs.mkdirSync(coreHome, { recursive: true })
   fs.mkdirSync(profilesDir, { recursive: true })
 
+  const logFile = path.join(stateDir, 'launcher.log')
+  function writeLauncherLog(level, message) {
+    try {
+      const line = `[${new Date().toISOString()}] [${level}] ${message}\n`
+      fs.appendFileSync(logFile, line, 'utf8')
+    } catch {}
+  }
+  writeLauncherLog('INFO', 'Starting standalone desktop client...')
+
   function validateYamlWithRealMihomo(yamlText) {
     const parsed = composerLib.parseProfileYaml(yamlText)
     const safeObj = applyRuntimeOverrides(parsed, {
@@ -512,6 +521,7 @@ async function startDesktopClient(options = {}) {
   let importedInfo = null
   if (opts.reimport || !fs.existsSync(registryFile)) {
     if (fs.existsSync(opts.clashDir)) {
+      writeLauncherLog('INFO', 'Importing Clash Verge profiles (read-only)...')
       importedInfo = importClashVergeProfiles({
         sourceDir: opts.clashDir,
         stateDir,
@@ -519,6 +529,10 @@ async function startDesktopClient(options = {}) {
         validateYaml: validateYamlWithRealMihomo,
       })
       preferredMixedPort = importedInfo.mixedPort || 7897
+      writeLauncherLog(
+        'INFO',
+        `Imported ${importedInfo.importedCount} profile(s), active=${importedInfo.currentUid}`,
+      )
     }
   }
 
@@ -703,6 +717,10 @@ async function startDesktopClient(options = {}) {
   }
 
   const versionInfo = await mihomoRequest(apiPort, secret, 'GET', '/version')
+  writeLauncherLog(
+    'INFO',
+    `Mihomo ready: ${versionInfo?.version || 'unknown'} | mixed-port=${mixedPort} | api-port=${apiPort}`,
+  )
 
   // Restore saved group selections / active chains on startup
   async function restoreActiveSelections() {
@@ -1391,9 +1409,13 @@ async function startDesktopClient(options = {}) {
       ],
       { detached: false, stdio: 'ignore', windowsHide: false },
     )
-    appWindowProc.on('exit', async () => {
-      if (!closed && activeWindows === 0) {
-        await sleep(500)
+    appWindowProc.on('exit', async (code) => {
+      writeLauncherLog(
+        'INFO',
+        `Desktop host process exited (code=${code}, windowEverOpened=${windowEverOpened}, activeWindows=${activeWindows})`,
+      )
+      if (!closed && windowEverOpened && activeWindows === 0) {
+        await sleep(1000)
         if (!closed && activeWindows === 0) {
           console.log('桌面窗口已退出，正在清理系统代理与 Mihomo 内核...')
           await shutdown()
@@ -1410,6 +1432,7 @@ async function startDesktopClient(options = {}) {
     mihomoVersion: versionInfo?.version || 'unknown',
     profileCount: state.profiles.items.length,
     currentProfile: state.profiles.current,
+    logFile,
     importedInfo,
     shutdown,
   }
@@ -1417,6 +1440,28 @@ async function startDesktopClient(options = {}) {
 
 if (require.main === module) {
   const opts = parseArgs(process.argv.slice(2))
+  const fallbackLog = path.join(path.resolve(opts.stateDir), 'launcher.log')
+  const recordFatal = (tag, err) => {
+    const msg = err?.stack || err?.message || String(err)
+    console.error(`[${tag}]`, msg)
+    try {
+      fs.mkdirSync(path.dirname(fallbackLog), { recursive: true })
+      fs.appendFileSync(
+        fallbackLog,
+        `[${new Date().toISOString()}] [${tag}] ${msg}\n`,
+        'utf8',
+      )
+    } catch {}
+  }
+  process.on('uncaughtException', (err) => {
+    recordFatal('UNCAUGHT', err)
+    process.exit(1)
+  })
+  process.on('unhandledRejection', (err) => {
+    recordFatal('UNHANDLED', err)
+    process.exit(1)
+  })
+
   startDesktopClient(opts)
     .then((app) => {
       console.log('==========================================================')
@@ -1428,6 +1473,7 @@ if (require.main === module) {
       console.log(
         ` 已载入订阅数 : ${app.profileCount} 份 (当前: ${app.currentProfile})`,
       )
+      console.log(` 运行日志文件 : ${app.logFile}`)
       console.log(
         ' 隔离保护     : 使用独立 state 目录，绝不修改原 Clash Verge 文件',
       )
@@ -1444,7 +1490,7 @@ if (require.main === module) {
       process.on('SIGTERM', onStop)
     })
     .catch((err) => {
-      console.error('启动失败:', err?.message || err)
+      recordFatal('STARTUP_ERROR', err)
       process.exit(1)
     })
 }
