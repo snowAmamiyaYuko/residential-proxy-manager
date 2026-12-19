@@ -24,8 +24,8 @@
     background:linear-gradient(90deg,color-mix(in srgb,var(--surface) 65%,transparent),color-mix(in srgb,var(--surface) 40%,transparent));
     font-size:clamp(12.5px,1.64cqw,25px);color:var(--muted);
     b{font-weight:500;color:var(--ink)}
-    b[data-on=true]{color:var(--up);font-weight:650}
-    b[data-on=false]{color:color-mix(in srgb,var(--down) 58%,var(--muted));font-weight:550}
+    b[data-on=true]{color:var(--on-pink);font-weight:650}
+    b[data-on=false]{color:inherit;font-weight:inherit}
     border-bottom:1px solid var(--stroke);
     >span:last-child,>button.bar-action:last-child{margin-left:auto}
     button.bar-action{
@@ -87,6 +87,10 @@
     border:1px solid var(--stroke);
     border-radius:9px;
     box-shadow:0 2px 13px #1b41650c;
+    &[data-tab=favorites]{
+      width:min(100%,47.5cqw);
+      &:has(table){flex:0 1 auto;min-height:0}
+    }
   }
   .line-tabs{
     flex-wrap:wrap;gap:0 1.2em;border-bottom:1px solid var(--stroke);padding:0 1em;min-height:clamp(43px,min(6cqw,7.25vh),90px);
@@ -136,6 +140,7 @@
 }
 @container (max-width:785px){
   .line-home .line-work{width:100%;padding:0 12px 12px}
+  .line-home .line-board[data-tab=favorites]{width:100%}
   .line-home .line-live{width:68%;min-height:206px}
   .line-home .line-bar{margin:0 -12px;padding:8px 14px;background:var(--surface)}
   .client-frame .client-portrait{left:55%;top:34px;height:253px;mask-image:linear-gradient(to right,transparent,#000 32%),linear-gradient(to top,transparent,#000 25%);mask-composite:intersect}
