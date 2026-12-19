@@ -27,6 +27,14 @@ const {
   readJsonBody,
   sanitizeRuntimeConfigForClient,
 } = require('./session-auth.cjs')
+const {
+  applyProxyChainsToConfig,
+  formatChainName,
+  getActiveSelectedChains,
+  isChainNodeName,
+  setSelectedInProfile,
+  transformProxiesToView,
+} = require('./proxy-chain.cjs')
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..')
 const DEFAULT_MIHOMO =
@@ -184,7 +192,7 @@ async function mihomoRequest(apiPort, secret, method, urlPath, body) {
 
 function applyRuntimeOverrides(
   baseObj,
-  { apiPort, mixedPort, secret, mode, proxyChains },
+  { apiPort, mixedPort, secret, mode, profileItem, onBrokenChains },
 ) {
   const cfg = structuredClone(baseObj)
   cfg['mixed-port'] = mixedPort
@@ -209,98 +217,11 @@ function applyRuntimeOverrides(
     ? cfg['proxy-groups']
     : []
 
-  const byName = new Map(cfg.proxies.map((p) => [p.name, p]))
-  const groupByName = new Map(cfg['proxy-groups'].map((g) => [g.name, g]))
-
-  for (const [groupName, chain] of Object.entries(proxyChains || {})) {
-    if (!chain || !Array.isArray(chain.nodes) || chain.nodes.length < 2)
-      continue
-    const [frontName, exitName] = chain.nodes
-    const exitBase = byName.get(exitName)
-    if (!exitBase) continue
-    if (!byName.has(chain.name)) {
-      const chainedNode = {
-        ...structuredClone(exitBase),
-        name: chain.name,
-        'dialer-proxy': frontName,
-      }
-      cfg.proxies.push(chainedNode)
-      byName.set(chain.name, chainedNode)
-    }
-    const group = groupByName.get(groupName)
-    if (
-      group &&
-      Array.isArray(group.proxies) &&
-      !group.proxies.includes(chain.name)
-    ) {
-      group.proxies.unshift(chain.name)
-    }
+  const { brokenChains } = applyProxyChainsToConfig(cfg, profileItem)
+  if (brokenChains.length > 0 && typeof onBrokenChains === 'function') {
+    onBrokenChains(brokenChains)
   }
   return cfg
-}
-
-function transformProxiesToView(rawProxies) {
-  const entries = rawProxies?.proxies || {}
-  const groupTypes = new Set([
-    'Selector',
-    'URLTest',
-    'Fallback',
-    'LoadBalance',
-    'Relay',
-  ])
-  const records = {}
-  const groups = []
-  let globalGroup = null
-  const standalone = []
-
-  for (const [name, item] of Object.entries(entries)) {
-    if (!item || typeof item !== 'object') continue
-    if (groupTypes.has(item.type)) {
-      const members = (item.all || []).map((memberName) => {
-        const target = entries[memberName]
-        if (target && groupTypes.has(target.type)) {
-          return { kind: 'group', name: memberName }
-        }
-        return { kind: 'node', recordId: `rec:${memberName}`, name: memberName }
-      })
-      const g = {
-        name,
-        type: item.type,
-        members,
-        history: Array.isArray(item.history) ? item.history : [],
-        now: item.now || '',
-        fixed: item.fixed || undefined,
-      }
-      if (name === 'GLOBAL') globalGroup = g
-      else groups.push(g)
-    } else {
-      const recordId = `rec:${name}`
-      records[recordId] = {
-        recordId,
-        name,
-        type: item.type || 'Unknown',
-        history: Array.isArray(item.history) ? item.history : [],
-        source: { kind: 'core', proxyName: name },
-        udp: Boolean(item.udp),
-      }
-      if (
-        !['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE'].includes(
-          name,
-        )
-      ) {
-        standalone.push(recordId)
-      }
-    }
-  }
-
-  return {
-    schemaVersion: 1,
-    groups,
-    records,
-    standalone,
-    global: globalGroup,
-    providers: [],
-  }
 }
 
 function decodeChunkedBody(raw) {
@@ -892,7 +813,7 @@ async function startDesktopClient(options = {}) {
     return fs.readFileSync(p, 'utf8')
   }
 
-  function writeActiveConfig() {
+  function buildRenderedRuntimeConfig() {
     const uid = state.profiles.current || state.profiles.items[0]?.uid
     const profileItem = state.profiles.items.find((i) => i.uid === uid)
     const rawYaml = readProfileYamlByUid(uid)
@@ -902,9 +823,20 @@ async function startDesktopClient(options = {}) {
       mixedPort,
       secret,
       mode: state.mode,
-      proxyChains: profileItem?.proxy_chains || {},
+      profileItem,
+      onBrokenChains: (broken) => {
+        writeLauncherLog(
+          'WARN',
+          `Active proxy chain incomplete (protected via reject adapter): ${broken.map((b) => `${b.groupName}:${b.chainName}`).join(', ')}`,
+        )
+      },
     })
     const renderedYaml = yamlLib.dump(rendered, { lineWidth: -1, noRefs: true })
+    return { rendered, renderedYaml }
+  }
+
+  function writeActiveConfig() {
+    const { rendered, renderedYaml } = buildRenderedRuntimeConfig()
     fs.writeFileSync(configPath, renderedYaml, 'utf8')
     state.activeConfigObj = rendered
     return rendered
@@ -955,7 +887,8 @@ async function startDesktopClient(options = {}) {
     `Mihomo ready: ${versionInfo?.version || 'unknown'} | mixed-port=${mixedPort} | api-port=${apiPort}`,
   )
 
-  // Restore saved group selections / active chains on startup
+  // Restore only explicitly saved user selections (`currentItem.selected`).
+  // Never blindly activate idle chains in `currentItem.proxy_chains`.
   async function restoreActiveSelections() {
     const currentItem = state.profiles.items.find(
       (i) => i.uid === state.profiles.current,
@@ -972,19 +905,6 @@ async function startDesktopClient(options = {}) {
             { name: sel.now },
           ).catch(() => {})
         }
-      }
-    }
-    for (const [groupName, chain] of Object.entries(
-      currentItem.proxy_chains || {},
-    )) {
-      if (chain?.name) {
-        await mihomoRequest(
-          apiPort,
-          secret,
-          'PUT',
-          `/proxies/${encodeURIComponent(groupName)}`,
-          { name: chain.name },
-        ).catch(() => {})
       }
     }
   }
@@ -1025,15 +945,37 @@ async function startDesktopClient(options = {}) {
   startTrafficStream()
 
   async function reloadCoreConfig() {
-    writeActiveConfig()
-    execFileSync(opts.mihomo, ['-t', '-d', coreHome, '-f', configPath], {
-      windowsHide: true,
-      stdio: 'pipe',
-    })
-    await mihomoRequest(apiPort, secret, 'PUT', '/configs?force=true', {
-      path: configPath,
-    })
-    await restoreActiveSelections()
+    const prevYaml = fs.existsSync(configPath)
+      ? fs.readFileSync(configPath, 'utf8')
+      : null
+    const prevObj = state.activeConfigObj
+    const { rendered, renderedYaml } = buildRenderedRuntimeConfig()
+    const candidatePath = path.join(coreHome, 'runtime-config.candidate.yaml')
+    fs.writeFileSync(candidatePath, renderedYaml, 'utf8')
+    try {
+      execFileSync(opts.mihomo, ['-t', '-d', coreHome, '-f', candidatePath], {
+        windowsHide: true,
+        stdio: 'pipe',
+      })
+      fs.writeFileSync(configPath, renderedYaml, 'utf8')
+      state.activeConfigObj = rendered
+      await mihomoRequest(apiPort, secret, 'PUT', '/configs?force=true', {
+        path: configPath,
+      })
+      await restoreActiveSelections()
+    } catch (err) {
+      if (prevYaml !== null) {
+        fs.writeFileSync(configPath, prevYaml, 'utf8')
+        state.activeConfigObj = prevObj
+        await mihomoRequest(apiPort, secret, 'PUT', '/configs?force=true', {
+          path: configPath,
+        }).catch(() => {})
+        await restoreActiveSelections().catch(() => {})
+      }
+      throw err
+    } finally {
+      fs.rmSync(candidatePath, { force: true })
+    }
   }
 
   // Real dual-hop exit IP probing with generation cancellation
@@ -1358,78 +1300,203 @@ async function startDesktopClient(options = {}) {
         return []
       case 'get_proxy_view': {
         const raw = await mihomoRequest(apiPort, secret, 'GET', '/proxies')
-        return transformProxiesToView(raw)
+        const currentItem = state.profiles.items.find(
+          (i) => i.uid === state.profiles.current,
+        )
+        return transformProxiesToView(raw, state.activeConfigObj, currentItem)
       }
       case 'switch_proxy_node': {
+        const groupName = args.groupName
+        const proxyName = args.proxyName
+        const unfix = Boolean(args.unfix)
+        const currentItem = state.profiles.items.find(
+          (i) => i.uid === state.profiles.current,
+        )
+        if (!currentItem) {
+          throw new Error('No active profile')
+        }
+        const savedChain = currentItem.proxy_chains?.[groupName]
+        const activeChains = getActiveSelectedChains(currentItem)
+        const wasChainActive = activeChains.has(groupName)
+
+        // Case 1: Re-activating a saved chain from the proxy group selector
+        if (savedChain && proxyName === savedChain.name && !unfix) {
+          return handleIpc('set_proxy_chain', {
+            profileUid: currentItem.uid,
+            groupNames: [groupName],
+            action: { connect: savedChain.nodes },
+          }).then(() => null)
+        }
+
+        // Case 2: Leaving an active chain back to a regular node (or unfixing URLTest)
+        if (wasChainActive) {
+          const prevSelected = structuredClone(currentItem.selected || [])
+          try {
+            setSelectedInProfile(currentItem, groupName, unfix ? null : proxyName)
+            await reloadCoreConfig()
+            if (unfix) {
+              await mihomoRequest(
+                apiPort,
+                secret,
+                'DELETE',
+                `/proxies/${encodeURIComponent(groupName)}/fixed`,
+              ).catch(() => {})
+            }
+            persistRegistry()
+            return null
+          } catch (err) {
+            currentItem.selected = prevSelected
+            await reloadCoreConfig().catch(() => {})
+            throw err
+          }
+        }
+
+        // Case 3: Normal node switch or URLTest unfix
+        if (unfix) {
+          await mihomoRequest(
+            apiPort,
+            secret,
+            'DELETE',
+            `/proxies/${encodeURIComponent(groupName)}/fixed`,
+          ).catch(() => {})
+          setSelectedInProfile(currentItem, groupName, null)
+          persistRegistry()
+          return null
+        }
         await mihomoRequest(
           apiPort,
           secret,
           'PUT',
-          `/proxies/${encodeURIComponent(args.groupName)}`,
-          { name: args.proxyName },
+          `/proxies/${encodeURIComponent(groupName)}`,
+          { name: proxyName },
         )
-        const currentItem = state.profiles.items.find(
-          (i) => i.uid === state.profiles.current,
-        )
-        if (currentItem) {
-          const sel = Array.isArray(currentItem.selected)
-            ? currentItem.selected.filter((s) => s.name !== args.groupName)
-            : []
-          sel.push({ name: args.groupName, now: args.proxyName })
-          currentItem.selected = sel
-          persistRegistry()
-        }
+        setSelectedInProfile(currentItem, groupName, proxyName)
+        persistRegistry()
         return null
       }
       case 'set_proxy_chain': {
-        const groupName = (args.groupNames && args.groupNames[0]) || 'Proxies'
         const currentItem = state.profiles.items.find(
           (i) => i.uid === state.profiles.current,
         )
+        if (!currentItem) {
+          throw new Error('No active profile')
+        }
+        if (
+          typeof args.profileUid === 'string' &&
+          args.profileUid &&
+          args.profileUid !== currentItem.uid
+        ) {
+          throw new Error('The active profile changed')
+        }
+        const groupNames = Array.isArray(args.groupNames) && args.groupNames.length > 0
+          ? args.groupNames.filter((g) => typeof g === 'string' && g)
+          : ['Proxies']
+        const action = args.action
+        const snapshotChains = structuredClone(currentItem.proxy_chains || {})
+        const snapshotSelected = structuredClone(currentItem.selected || [])
         const chains = (currentItem.proxy_chains ||= {})
-        if (args.action === 'delete') {
-          const prev = chains[groupName]?.previous
-          delete chains[groupName]
-          persistRegistry()
-          await reloadCoreConfig()
-          if (prev) {
-            await mihomoRequest(
-              apiPort,
-              secret,
-              'PUT',
-              `/proxies/${encodeURIComponent(groupName)}`,
-              { name: prev },
-            ).catch(() => {})
+        const rawBefore = await mihomoRequest(apiPort, secret, 'GET', '/proxies')
+        const liveProxies = rawBefore?.proxies || {}
+        const activeBefore = getActiveSelectedChains(currentItem)
+        const baseNodeNames = new Set(
+          (state.activeConfigObj?.proxies || [])
+            .map((p) => p?.name)
+            .filter((n) => typeof n === 'string' && !isChainNodeName(n)),
+        )
+
+        const deletedGroups = []
+        let needsReload = false
+
+        try {
+          for (const groupName of groupNames) {
+            const liveGroup = liveProxies[groupName]
+            const currentNow =
+              liveGroup?.type === 'URLTest'
+                ? liveGroup.fixed || null
+                : liveGroup?.now || null
+            const saved = chains[groupName]
+            const isActive =
+              activeBefore.has(groupName) ||
+              (saved && liveGroup?.now === saved.name)
+            const previous = isActive ? saved?.previous || null : currentNow
+
+            if (action && typeof action === 'object' && Array.isArray(action.connect)) {
+              const nodes = action.connect
+              if (nodes.length < 2) {
+                throw new Error('A chain needs at least two nodes')
+              }
+              if (
+                !liveGroup ||
+                !['Selector', 'URLTest'].includes(liveGroup.type)
+              ) {
+                throw new Error(`Proxy group is not selectable: ${groupName}`)
+              }
+              const groupMembers = new Set(liveGroup.all || [])
+              const seen = new Set()
+              for (const node of nodes) {
+                if (
+                  typeof node !== 'string' ||
+                  !node ||
+                  isChainNodeName(node) ||
+                  seen.has(node) ||
+                  !groupMembers.has(node) ||
+                  !baseNodeNames.has(node)
+                ) {
+                  throw new Error(`Proxy unavailable: ${node}`)
+                }
+                seen.add(node)
+              }
+              const routeName = formatChainName(groupName, nodes)
+              chains[groupName] = {
+                name: routeName,
+                nodes: [...nodes],
+                previous,
+              }
+              setSelectedInProfile(currentItem, groupName, routeName)
+              needsReload = true
+              continue
+            }
+
+            if (
+              action === 'disconnect' ||
+              action === 'delete' ||
+              action === 'clearUnused'
+            ) {
+              if (!saved) continue
+              if (action === 'clearUnused' && isActive) continue
+              if (action !== 'disconnect') {
+                delete chains[groupName]
+                deletedGroups.push(groupName)
+              }
+              if (!isActive) continue
+              const groupMembers = new Set(liveGroup?.all || [])
+              const validPrev =
+                previous &&
+                !isChainNodeName(previous) &&
+                groupMembers.has(previous)
+                  ? previous
+                  : null
+              setSelectedInProfile(currentItem, groupName, validPrev)
+              needsReload = true
+              continue
+            }
+
+            throw new Error(`Unsupported proxy chain action: ${JSON.stringify(action)}`)
           }
-          return args.groupNames || [groupName]
-        }
-        if (args.action?.connect) {
-          const nodes = args.action.connect
-          const rawBefore = await mihomoRequest(
-            apiPort,
-            secret,
-            'GET',
-            '/proxies',
-          )
-          const currentNow = rawBefore?.proxies?.[groupName]?.now || null
-          const routeName = `🔗 ${nodes.join(' → ')} 〔${groupName}〕`
-          chains[groupName] = {
-            name: routeName,
-            nodes,
-            previous: currentNow,
+
+          if (needsReload) {
+            await reloadCoreConfig()
           }
           persistRegistry()
-          await reloadCoreConfig()
-          await mihomoRequest(
-            apiPort,
-            secret,
-            'PUT',
-            `/proxies/${encodeURIComponent(groupName)}`,
-            { name: routeName },
-          )
-          return []
+          return deletedGroups
+        } catch (err) {
+          currentItem.proxy_chains = snapshotChains
+          currentItem.selected = snapshotSelected
+          if (needsReload) {
+            await reloadCoreConfig().catch(() => {})
+          }
+          throw err
         }
-        return []
       }
       case 'plugin:mihomo|delay_proxy_by_name': {
         const rawUrl =

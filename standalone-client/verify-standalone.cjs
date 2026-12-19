@@ -12,6 +12,10 @@ const {
   parseVpnGateCsv,
 } = require('./runtime/ovpn-feed.cjs')
 const { combinePatrolObservation } = require('./runtime/line-engine.cjs')
+const {
+  applyProxyChainsToConfig,
+  formatChainName,
+} = require('./runtime/proxy-chain.cjs')
 
 ;(async () => {
   // 0. Unit checks for pure Node VPN Gate CSV + .ovpn parser and dual-front patrol matrix
@@ -129,10 +133,19 @@ const { combinePatrolObservation } = require('./runtime/line-engine.cjs')
     '    port: 18080',
     '    password: SYNTHETIC_NODE_SECRET',
     '  - <<: *b',
+    '    name: Relay-01',
+    '    port: 18082',
+    '  - <<: *b',
     '    name: JP-Exit',
     '    port: 18081',
     'proxy-groups:',
     '  - name: Proxies',
+    '    type: select',
+    '    proxies:',
+    '      - HK-01',
+    '      - Relay-01',
+    '      - JP-Exit',
+    '  - name: Backup',
     '    type: select',
     '    proxies:',
     '      - HK-01',
@@ -161,9 +174,17 @@ const { combinePatrolObservation } = require('./runtime/line-engine.cjs')
       '    type: remote',
       '    name: Synthetic-Sub',
       '    file: p1.yaml',
+      '    selected:',
+      '      - name: Proxies',
+      '        now: "🔗\u2009HK-01 → JP-Exit 〔Proxies〕"',
       '    proxy_chains:',
       '      Proxies:',
       '        name: "🔗\u2009HK-01 → JP-Exit 〔Proxies〕"',
+      '        nodes:',
+      '          - HK-01',
+      '          - JP-Exit',
+      '      Backup:',
+      '        name: "🔗\u2009HK-01 → JP-Exit 〔Backup〕"',
       '        nodes:',
       '          - HK-01',
       '          - JP-Exit',
@@ -318,7 +339,92 @@ const { combinePatrolObservation } = require('./runtime/line-engine.cjs')
       })
     ).json()
     const proxiesGroup = viewRes.result.groups.find((g) => g.name === 'Proxies')
-    assert.equal(proxiesGroup.now, '🔗\u2009HK-01 → JP-Exit 〔Proxies〕')
+    const activeChainName = '🔗\u2009HK-01 → JP-Exit 〔Proxies〕'
+    assert.equal(proxiesGroup.now, activeChainName)
+    // P0-04: dialerProxy metadata must be exposed on chain records
+    const exitRec = viewRes.result.records[`rec:${activeChainName}`]
+    assert.equal(exitRec.dialerProxy, 'HK-01')
+    // P0-04: Saved-but-inactive chain in Backup group must NOT be auto-activated on startup
+    const backupGroup = viewRes.result.groups.find((g) => g.name === 'Backup')
+    assert.notEqual(backupGroup.now, '🔗\u2009HK-01 → JP-Exit 〔Backup〕')
+    const idleBackupChain =
+      viewRes.result.records['rec:🔗\u2009HK-01 → JP-Exit 〔Backup〕']
+    assert.equal(idleBackupChain.type, 'Chain')
+
+    // P0-04: 3-hop chain A -> B -> C must render intermediate hop and full dialer-proxy chain
+    const ipc = async (cmd, args = {}) => {
+      const r = await fetch(app.url + '/__ipc', {
+        method: 'POST',
+        headers: authedHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ cmd, args }),
+      })
+      const json = await r.json()
+      if (!r.ok || json.error) throw new Error(json.error || `IPC ${cmd} failed`)
+      return json.result
+    }
+    await ipc('set_proxy_chain', {
+      profileUid: 'p1',
+      groupNames: ['Proxies'],
+      action: { connect: ['HK-01', 'Relay-01', 'JP-Exit'] },
+    })
+    const view3 = await ipc('get_proxy_view')
+    const hop3Name = formatChainName('Proxies', ['HK-01', 'Relay-01', 'JP-Exit'])
+    const hop3Mid = `${hop3Name} · 1`
+    assert.equal(
+      view3.groups.find((g) => g.name === 'Proxies').now,
+      hop3Name,
+    )
+    assert.equal(view3.records[`rec:${hop3Mid}`].dialerProxy, 'HK-01')
+    assert.equal(view3.records[`rec:${hop3Name}`].dialerProxy, hop3Mid)
+
+    // P0-04: clearUnused removes idle Backup chain while keeping active Proxies chain
+    const cleared = await ipc('set_proxy_chain', {
+      profileUid: 'p1',
+      groupNames: ['Proxies', 'Backup'],
+      action: 'clearUnused',
+    })
+    assert.deepEqual(cleared, ['Backup'])
+
+    // P0-04: Switching back to single-hop HK-01 + reload must NOT reactivate saved chain
+    await ipc('switch_proxy_node', {
+      groupName: 'Proxies',
+      proxyName: 'HK-01',
+      unfix: false,
+    })
+    await ipc('enhance_profiles')
+    const viewSingle = await ipc('get_proxy_view')
+    assert.equal(
+      viewSingle.groups.find((g) => g.name === 'Proxies').now,
+      'HK-01',
+    )
+    // Saved chain remains selectable as type 'Chain'
+    assert.equal(viewSingle.records[`rec:${hop3Name}`].type, 'Chain')
+
+    // P0-04: Broken active chain with missing hop must emit reject adapter, never bare exit
+    const brokenTest = applyProxyChainsToConfig(
+      {
+        proxies: [{ name: 'HK-01', type: 'http', server: '127.0.0.1', port: 18080 }],
+        'proxy-groups': [{ name: 'Proxies', type: 'url-test', proxies: ['HK-01'] }],
+      },
+      {
+        selected: [{ name: 'Proxies', now: formatChainName('Proxies', ['HK-01', 'MISSING-EXIT']) }],
+        proxy_chains: {
+          Proxies: {
+            name: formatChainName('Proxies', ['HK-01', 'MISSING-EXIT']),
+            nodes: ['HK-01', 'MISSING-EXIT'],
+          },
+        },
+      },
+    )
+    assert.equal(brokenTest.brokenChains.length, 1)
+    const rejectNode = brokenTest.cfg.proxies.find(
+      (p) => p.name === formatChainName('Proxies', ['HK-01', 'MISSING-EXIT']),
+    )
+    assert.equal(rejectNode.type, 'reject')
+    assert.equal(brokenTest.cfg['proxy-groups'][0].type, 'select')
+    console.log(
+      '[PASS] P0-04 3-hop chain rendering, dialerProxy metadata, saved-vs-active separation, clearUnused, single-hop persistence across reload, and broken-chain reject guard verified.',
+    )
     const engineStatus = await (
       await fetch(app.url + '/__engine/status', { headers: authedHeaders() })
     ).json()
