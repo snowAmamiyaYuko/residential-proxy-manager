@@ -10,8 +10,12 @@
   --on-pink:rgb(244 234 235);
   --on-pink-shadow:0 1px 2px #36507880,0 0 1px #36507866;
   --blossom-shadow:drop-shadow(0 0 1.5px #36507888);
-  --dot-rim:0 0 0 1px #fbfcffcc,0 1px 2px #182f5440;
-  --current-dot-ring:0 0 0 1px #435b7a78,0 0 0 3.5px #f4eaebaa;
+  --orb-up:#5fd3b3;
+  --orb-check:#6cb4ff;
+  --orb-warn:#f4b961;
+  --orb-down:#f2889b;
+  --dot-rim:0 0 0 1px #ffffffb8,0 1px 4px color-mix(in srgb,currentColor 45%,transparent);
+  --current-dot-ring:0 0 0 1px #ffffffcc,0 0 0 3.5px #f4eaebb8,0 1px 5px #88a4cc55;
   --delay-orange:#d97706;
   --down:#b1324f;
   --warn:#855007;
@@ -31,8 +35,12 @@
     --on-pink:rgb(244 234 235);
     --on-pink-shadow:none;
     --blossom-shadow:drop-shadow(0 0 2px #f4eaeb44);
-    --dot-rim:0 0 0 1px #0b1b3599,0 0 4px color-mix(in srgb,currentColor 45%,transparent);
-    --current-dot-ring:0 0 0 1px #0b1b3588,0 0 0 3.5px #f4eaeb40,0 0 8px #f4eaeb66;
+    --orb-up:#7cf2d0;
+    --orb-check:#8fd0ff;
+    --orb-warn:#ffd68a;
+    --orb-down:#ff9eb0;
+    --dot-rim:0 0 0 1px #ffffff44,0 0 6px color-mix(in srgb,currentColor 55%,transparent);
+    --current-dot-ring:0 0 0 1px #ffffff66,0 0 0 3.5px #f4eaeb38,0 0 9px #f4eaeb78;
     --delay-orange:#ffad60;
     --down:#ffa4b2;
     --warn:#ffce82;
@@ -69,20 +77,20 @@
   }
   .client-title{
     height:clamp(46px,min(4.8cqw,6.2vh),58px);
-    border-bottom:1px solid var(--stroke);z-index:2;
+    z-index:2;
     font-size:clamp(12.5px,1.05cqw,14.5px);
     .client-brand{
       gap:.5em;font-size:1.15em!important;font-weight:500!important;letter-spacing:.04em;
       svg{width:1.45em;height:1.45em;color:var(--on-pink);filter:var(--blossom-shadow)}
     }
     button.client-tools{
-      color:var(--muted);padding-left:1em;height:1.4em;line-height:1;border-left:1px solid var(--stroke);
+      color:var(--muted);padding-left:.4em;height:1.4em;line-height:1;
       &:hover,&[aria-expanded=true]{color:var(--accent);text-decoration:underline;text-underline-offset:5px}
     }
     .client-grip{flex:1;align-self:stretch;min-width:12px}
     .client-skin{
-      padding:4px;gap:3px;background:color-mix(in srgb,var(--hover) calc(var(--card-alpha,58%) * .7),transparent);
-      border:1px solid var(--stroke);border-radius:9px;color:var(--muted);
+      padding:3px;gap:3px;background:color-mix(in srgb,var(--hover) calc(var(--card-alpha,58%) * .7),transparent);
+      border-radius:9px;color:var(--muted);
       button{
         gap:.42em;padding:.37em .78em;border-radius:6px;letter-spacing:.01em;
         &:hover{color:var(--accent)}
@@ -113,7 +121,7 @@
     gap:2.2cqw;
     min-height:clamp(32px,min(3.4cqw,4.6vh),42px);
     font-size:clamp(11.5px,.98cqw,13.5px);
-    border-top:1px solid var(--stroke);color:var(--muted);
+    color:var(--muted);
     b{font-weight:500;color:var(--accent);font-size:1.08em}
     >span:nth-child(2) b{color:var(--down)}
     >span:last-child:nth-child(2){margin-left:auto}
