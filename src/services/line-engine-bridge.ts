@@ -4,6 +4,7 @@ export interface EngineConditions {
   minMbps: number
   maxDelayMs: number
   publishMode: 'combined' | 'tested' | 'favorites'
+  favoriteMode: 'manual' | 'auto'
   publishLimit: number
   parallel: number
   speedTestMiB: number
@@ -36,6 +37,7 @@ export interface LineEngineStatus {
   counts: {
     favorites: number
     cachedProfiles: number
+    frozenCooldowns?: number
   }
 }
 

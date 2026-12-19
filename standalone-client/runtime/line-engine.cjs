@@ -211,6 +211,7 @@ function defaultEngineConditions(qualityLib) {
   const base = qualityLib.createDefaultScreeningConditions()
   return {
     ...base,
+    favoriteMode: 'manual',
     parallel: 3,
     speedTestMiB: 8,
     maxProfiles: 0,
@@ -351,6 +352,7 @@ function createLineEngine({
   qualityLib,
   getActiveConfig,
   onPublishExits,
+  onEnsureExitInProfile,
   writeLog = () => {},
 }) {
   fs.mkdirSync(engineDir, { recursive: true })
@@ -1043,13 +1045,34 @@ function createLineEngine({
         const passedRows = sortScreenRows(rows).filter(
           (r) => r.Status === 'Passed',
         )
+        const autoFavorite = cond.favoriteMode === 'auto'
         for (const row of passedRows) {
           const id = row.Profile.toUpperCase()
           if (!labels[id]) {
             labels[id] = formatDisplayLabel(row)
           }
-          if (!favIds.has(id)) {
-            rememberPassCooldown(engineDir, id, labels[id])
+          const finalLabel = labels[id]
+          if (autoFavorite) {
+            // Auto mode: immediately append passed line to favorites and clear any freeze cooldown
+            const item = byProfileId.get(id)
+            if (item && !favIds.has(id)) {
+              const savedNode = structuredClone(item.node)
+              delete savedNode['dialer-proxy']
+              savedNode.name = finalLabel
+              atomicWrite(
+                path.join(engineDir, 'favorites', `${sha256(finalLabel)}.json`),
+                JSON.stringify(savedNode, null, 2),
+              )
+              favorites.push(savedNode)
+              favIds.add(id)
+            }
+            fs.rmSync(
+              path.join(engineDir, 'retest-cooldown', `${sha256(id)}.json`),
+              { force: true },
+            )
+          } else if (!favIds.has(id)) {
+            // Manual mode (default): freeze passed non-favorites for 30 days until manually favorited
+            rememberPassCooldown(engineDir, id, finalLabel)
           }
         }
         atomicWrite(labelsFile, JSON.stringify(labels, null, 2))
@@ -1176,6 +1199,9 @@ function createLineEngine({
     if (['combined', 'tested', 'favorites'].includes(patch.publishMode)) {
       next.publishMode = patch.publishMode
     }
+    if (['manual', 'auto'].includes(patch.favoriteMode)) {
+      next.favoriteMode = patch.favoriteMode
+    }
     if (Number.isFinite(Number(patch.publishLimit))) {
       next.publishLimit = Math.max(
         1,
@@ -1287,6 +1313,15 @@ function createLineEngine({
       )
     }
 
+    if (typeof onEnsureExitInProfile === 'function') {
+      await onEnsureExitInProfile(savedNode).catch((err) => {
+        writeLog(
+          'WARN',
+          `Failed to sync favorite to active profile: ${err.message}`,
+        )
+      })
+    }
+
     writeLog('INFO', `Added favorite line (${finalHash.slice(0, 8)}).`)
     return { ok: true, favorite: true, key: finalHash }
   }
@@ -1299,6 +1334,7 @@ function createLineEngine({
     const cachedCount = loadCachedOvpnCandidates(
       path.join(engineDir, 'profiles'),
     ).length
+    const frozenCount = readActiveCooldowns(engineDir).size
     return {
       engineDir,
       patrol: { ...patrolState, lastAt: latestPatrolAt },
@@ -1307,6 +1343,7 @@ function createLineEngine({
       counts: {
         favorites: favCount,
         cachedProfiles: cachedCount,
+        frozenCooldowns: frozenCount,
       },
     }
   }

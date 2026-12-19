@@ -112,7 +112,10 @@ function EnginePanel({
       </div>
 
       <p className="tools-engine-meta">
-        内置引擎 · 缓存候选 {status.counts.cachedProfiles} · 定时巡检{' '}
+        内置引擎 · 缓存候选 {status.counts.cachedProfiles} · 冻结冷却{' '}
+        {status.counts.frozenCooldowns ?? 0} · 收藏模式{' '}
+        {status.conditions.favoriteMode === 'auto' ? '自动追加' : '手动解冻'} ·
+        定时巡检{' '}
         {status.conditions.patrolIntervalMinutes
           ? `${status.conditions.patrolIntervalMinutes} 分钟`
           : '关'}
@@ -152,6 +155,21 @@ function EnginePanel({
 
       {showSettings && draft && (
         <div className="tools-engine-form">
+          <label>
+            <span>收藏模式</span>
+            <select
+              value={draft.favoriteMode || 'manual'}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  favoriteMode: e.target.value as 'manual' | 'auto',
+                })
+              }
+            >
+              <option value="manual">手动（冻结30天）</option>
+              <option value="auto">自动追加收藏</option>
+            </select>
+          </label>
           <label>
             <span>定时巡检</span>
             <select
@@ -323,13 +341,17 @@ export function ArchiveTools({
   const [roundKeys, setRoundKeys] = useState<string[] | null>(null)
   const search = query.trim().toLowerCase()
   const lines = archive?.lines ?? []
+  const latestRoundLines = lines.filter((line) => line.inLatestRound)
+  const displayPool = latestRoundLines.length > 0 ? latestRoundLines : lines
   const current = lines.find((line) => line.key === selected)
   if (library) {
     const roundSet = roundKeys?.length ? new Set(roundKeys) : null
-    const results = lines
+    const sourceLines = roundSet
+      ? lines.filter((line) => roundSet.has(line.key))
+      : displayPool
+    const results = sourceLines
       .filter(
         (line) =>
-          (!roundSet || roundSet.has(line.key)) &&
           (!onlyUnfavorited || !line.favorite) &&
           [line.location, line.ip, line.protocol].some((value) =>
             value.toLowerCase().includes(search),
@@ -373,13 +395,20 @@ export function ArchiveTools({
               </button>
               {roundSet && (
                 <button type="button" onClick={() => setRoundKeys(null)}>
-                  显示全部
+                  返回最近一轮
                 </button>
               )}
               <span>
-                {results.length} / {lines.length}
+                {results.length} / {sourceLines.length}
               </span>
             </div>
+            {archive?.archivedReports ? (
+              <p className="tools-engine-meta">
+                仅显示最近一轮通过记录（全部 {archive.archivedReports}{' '}
+                轮历史报告已按 CSV
+                文件保存；手动模式下点地名「加入收藏」即可解冻）
+              </p>
+            ) : null}
             {results.length ? (
               <div className="line-scroll">
                 <table>
@@ -431,10 +460,11 @@ export function ArchiveTools({
           ? t.favorites +
             ' · ' +
             lines.filter((line) => line.favorite).length +
-            '　' +
-            t.tested +
-            ' · ' +
-            lines.length
+            '　最近通过 · ' +
+            latestRoundLines.length +
+            (archive.archivedReports
+              ? `（历史报告文件 ${archive.archivedReports} 份）`
+              : '')
           : t.selectState}
       </p>
       <input
@@ -479,7 +509,7 @@ export function ArchiveTools({
                 openLibrary()
               }}
             >
-              {t.tested} · {t.locate}
+              最近通过 · {t.locate}
             </button>
             <button type="button" disabled={reading} onClick={forget}>
               {t.disconnect}

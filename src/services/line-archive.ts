@@ -14,6 +14,7 @@ export interface LineRecord {
   delay: number | null
   measured: string
   favorite: boolean
+  inLatestRound?: boolean
 }
 export interface Check {
   key: string
@@ -31,6 +32,8 @@ export interface Archive {
   checking: boolean
   progress?: { done: number; total: number; active: string[] }
   checkedAt?: number
+  latestRound?: string
+  archivedReports?: number
 }
 
 const report =
@@ -295,15 +298,23 @@ export async function loadArchive(read: ReadArchive): Promise<Archive> {
     if (match) favorites.add(match[1])
   }
   const latest = new Map<string, Record<string, string>>()
+  const latestRoundProfiles = new Set<string>()
+  let latestRound: string | undefined
   let unreadable = 0
-  for (const path of [...files.keys()]
+  const reportPaths = [...files.keys()]
     .filter((name) => report.test(name))
     .sort()
     .reverse()
-    .slice(0, 100)) {
+    .slice(0, 100)
+  for (const path of reportPaths) {
     try {
       const text = await files.get(path)!()
-      for (const [id, pass] of passes(text))
+      const roundPasses = passes(text)
+      if (!latestRound && roundPasses.size > 0) {
+        latestRound = path.split('/')[1]
+        for (const id of roundPasses.keys()) latestRoundProfiles.add(id)
+      }
+      for (const [id, pass] of roundPasses)
         if (!latest.has(id)) latest.set(id, pass)
     } catch {
       unreadable++
@@ -338,6 +349,7 @@ export async function loadArchive(read: ReadArchive): Promise<Archive> {
       delay: metric(row?.DelayMs),
       measured: row?.CheckedAt || '',
       favorite: pinned,
+      inLatestRound: latestRoundProfiles.has(profile),
     })
   }
   const history = files.get('patrol-history.json')
@@ -389,5 +401,7 @@ export async function loadArchive(read: ReadArchive): Promise<Archive> {
     progress,
     unreadable,
     unmatched: favorites.size - matched.size,
+    latestRound,
+    archivedReports: reportPaths.length,
   }
 }

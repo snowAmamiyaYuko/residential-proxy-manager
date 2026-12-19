@@ -1500,6 +1500,33 @@ async function startDesktopClient(options = {}) {
         `Published ${composed.published.length} exit(s) to profile ${target.name} (${composed.group}).`,
       )
     },
+    onEnsureExitInProfile: async (exitNode) => {
+      const uid = state.profiles.current || state.profiles.items[0]?.uid
+      const target = state.profiles.items.find((i) => i.uid === uid)
+      if (!target) return
+      const rawYaml = readProfileYamlByUid(uid)
+      const parsed = composerLib.parseProfileYaml(rawYaml)
+      if (
+        Array.isArray(parsed.proxies) &&
+        parsed.proxies.some((p) => p?.name === exitNode.name)
+      ) {
+        return
+      }
+      const composed = composerLib.composeChainProfile(parsed, [exitNode])
+      validateYamlWithRealMihomo(composed.yaml)
+      fs.writeFileSync(
+        path.join(profilesDir, target.file),
+        composed.yaml,
+        'utf8',
+      )
+      target.updated = Math.floor(Date.now() / 1000)
+      persistRegistry()
+      await reloadCoreConfig()
+      writeLauncherLog(
+        'INFO',
+        `Synced newly favorited exit into profile ${target.name}.`,
+      )
+    },
     writeLog: writeLauncherLog,
   })
 

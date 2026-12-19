@@ -212,15 +212,21 @@ const { combinePatrolObservation } = require('./runtime/line-engine.cjs')
     assert.equal(engineStatus.patrol.running, false)
     assert.equal(engineStatus.screen.running, false)
     assert.equal(engineStatus.conditions.maxFraudScore, 7)
+    assert.equal(engineStatus.conditions.favoriteMode, 'manual')
     const updatedStatus = await (
       await fetch(app.url + '/__engine/conditions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ maxFraudScore: 5, patrolIntervalMinutes: 30 }),
+        body: JSON.stringify({
+          maxFraudScore: 5,
+          patrolIntervalMinutes: 30,
+          favoriteMode: 'auto',
+        }),
       })
     ).json()
     assert.equal(updatedStatus.conditions.maxFraudScore, 5)
     assert.equal(updatedStatus.conditions.patrolIntervalMinutes, 30)
+    assert.equal(updatedStatus.conditions.favoriteMode, 'auto')
     const snap = await (await fetch(app.url + '/__archive_snapshot')).json()
     assert.ok(snap.files['stable-labels.json'])
     assert.equal(snap.files[`favorites/${favHash}.json`], '')
