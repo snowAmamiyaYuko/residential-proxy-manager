@@ -501,7 +501,7 @@ export function LineDashboard({ text: t, runtime }: Props) {
                         <tr>
                           <th>{t.time}</th>
                           <th>{t.area}</th>
-                          <th>{t.status}</th>
+                          <th className="col-status">{t.status}</th>
                           <th>{t.ip}</th>
                           <th>{t.elapsed}</th>
                         </tr>
@@ -518,13 +518,15 @@ export function LineDashboard({ text: t, runtime }: Props) {
                                 {byKey.get(check.key)?.location}
                               </button>
                             </td>
-                            <td>
+                            <td className="col-status">
                               <span
-                                className="line-state"
+                                className="line-dot"
+                                tabIndex={0}
+                                role="img"
+                                aria-label={t[check.state]}
+                                data-tip={t[check.state]}
                                 data-tone={tone(check.state)}
-                              >
-                                {t[check.state]}
-                              </span>
+                              />
                             </td>
                             <td>{check.ip || '—'}</td>
                             <td data-latency={latencyTier(check.ms)}>
@@ -538,7 +540,7 @@ export function LineDashboard({ text: t, runtime }: Props) {
                     <table>
                       <thead>
                         <tr>
-                          <th>{t.status}</th>
+                          <th className="col-status">{t.status}</th>
                           <th>{t.area}</th>
 
                           <th>{t.speed} Mbps</th>
@@ -576,9 +578,14 @@ export function LineDashboard({ text: t, runtime }: Props) {
                                   : undefined
                               }
                             >
-                              <td>
+                              <td className="col-status">
                                 <span
-                                  className="line-state"
+                                  className="line-dot"
+                                  tabIndex={0}
+                                  role="img"
+                                  aria-label={label}
+                                  data-tip={label}
+                                  data-current={line === active || undefined}
                                   data-tone={
                                     inspecting
                                       ? 'checking'
@@ -590,9 +597,7 @@ export function LineDashboard({ text: t, runtime }: Props) {
                                             ? 'up'
                                             : tone(check?.state)
                                   }
-                                >
-                                  {label}
-                                </span>
+                                />
                               </td>
                               <td>
                                 <button

@@ -35,9 +35,9 @@ function Blossom() {
           transform={'rotate(' + angle + ' 16 16)'}
           d="M16 17Q6 5 14 2L16 4L18 2Q26 5 16 17Z"
           fill="currentColor"
-          fillOpacity="0.16"
+          fillOpacity="0.45"
           stroke="currentColor"
-          strokeWidth="1.3"
+          strokeWidth="1.25"
         />
       ))}
       <circle cx="16" cy="16" r="3.3" fill="#f3bf66" />
