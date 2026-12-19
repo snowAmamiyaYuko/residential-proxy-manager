@@ -10,9 +10,9 @@
   - 首页视觉收口（经用户实页确认）：全站切换 `Noto Sans SC / JP` 柔细字体并收紧桌面字号与字重；修复 `.hop-path` 箭头 `auto` 轨道拉宽；去掉顶栏/状态带/底栏/卡片/表格硬分界线，CG 贯穿整窗并在工具箱新增独立的「卡片与表格浓度」滑块（默认 `58%`，与「信息区底色浓度」独立）；统一「我的收藏 / 巡检记录」紧凑宽度（≤ 半页宽）；樱花粉点缀（顶栏花瓣、开关「开」、`<100ms` 延迟、使用中圆球光环）、4 档耗时着色及粉彩露珠状态圆球（悬停显示文案，巡检中带轻呼吸动效）；状态带「规则模式」紧贴 `TUN` 排列。
   - 二级页面与核心业务模型：统一工具箱、弹窗及二级页（订阅/代理/设置/解锁等）的磨砂玻璃视觉与中文地名标注；新增纯前端配置合成器 [profile-composer.ts](src/services/profile-composer.ts)（复现 YAML 合并键、`proxy-providers` 独立前置展开、OpenVPN + HTTPS 双协议出口合成、保留原规则与 `MATCH` 回退、探针 DNS 提取）及优质库留存模型 [quality-library.ts](src/services/quality-library.ts)（五维状态分离、用户可配筛选阈值、掉线/超时/资料缺失不剔除、出口 IP 变化作废旧分数、离线收藏留存、非收藏 30 天冷却与仅确认劣质剔除）。
   - 验证与演示：前端类型、架构、定向 lint、Biome 格式、43 项前端测试以及 `web:build` / 离线只读版构建全部通过；最新交互演示与只读版已刷新至 `D:\tmp\代理管理-首页选线`。仓库内独立桌面测试启动器已统一归档至 [standalone-client/](standalone-client/)（`standalone-client/state/` 已加入 `.gitignore` 严格隔离个人配置），通过双击 `standalone-client/代理管理.cmd` 以无地址栏独立桌面窗口呼出，只读导入本机 Clash 配置并接入真实独立内核 `openvpn-subscription-mihomo.exe`（Mihomo Meta v1.19.32）与 Windows 系统代理（退出自动恢复），零修改原 Clash Verge 目录。
-- 旧程序的两个巡检脚本已按 [补丁](integrations/portable-patrol.patch) 更新并核对，未重启，备份在 `D:\tmp\ovpn-client-work-20261217\patrol-backup-20261219`。原有 5 项巡检测试和双并发标识检查通过。后台下次启动才会输出 active。
+- 旧程序的两个巡检脚本已按 [补丁](integrations/portable-patrol.patch) 更新并核对，未重启，备份已收纳至 `D:\tmp\代理管理-素材归档\patrol-backup-20261219`。原有 5 项巡检测试和双并发标识检查通过。后台下次启动才会输出 active。
 - 下一轮交由 Codex 审查本轮提交并决定是否合并或推进桌面构建隔离 / 二级页面迁移。当前机无 Rust/MSVC，原生探测命令尚未编译，必须在工具链齐备后运行 `pnpm gen:contract`、`pnpm gen:contract --check`、`cargo clippy` 和 Rust 构建，隔离实测真实节点、回退及实际出口 IP。当前 IPC 前端定义由命令签名临时生成。未打包 Windows EXE，未合并 main。
-- 提示语以用户指定的六张图为准，**仅可读取，未经许可禁止修改或写入归档目录**。路径为 `D:\tmp\代理客户端设计归档-20261218-中文地名版\04-分状态效果图\03-中文地名版\晴日花田\01-我的收藏`。本轮已查看。巡检提示需带真实地名。
+- 提示语以用户指定的六张图为准，**仅可读取，未经许可禁止修改或写入归档目录**。路径已收纳至 `D:\tmp\代理管理-素材归档\代理客户端设计归档-20261218-中文地名版\04-分状态效果图\03-中文地名版\晴日花田\01-我的收藏`。本轮已查看。巡检提示需带真实地名。
 
 **设计决定 · 2026-12-18 修正**　从零设计并实现一套独立的二次元 Windows 客户端界面，最终完整替代 Clash Verge Rev，并接管旧 OpenVPN 订阅管理器的工作。以用户确认的[独立主窗口效果图](docs/independent-ui-reference.png)为视觉基准。完整保留原版的功能，以新界面提供全部操作入口。**新旧 UI 切换可以舍弃，独立新 UI 必须完成。** 此决定取代此前“家宽首页可切回原版”的交付要求。
 
@@ -82,7 +82,7 @@ git diff --stat home-v1..HEAD
 - **旧程序**　`%USERPROFILE%\Documents\Codex\2026-11-23\markdown-1-c-users-amamiyayuko-documents\outputs\OpenVPN-Portable`。旧代码与运行数据都在本仓库外。订阅服务目录为 `subscription-service`。不要把整个便携包复制进 Git。
 - **旧程序阅读顺序**　导入看 `OpenVpnClash.ps1`。筛选、排名看 `native/worker.cjs`、`native/chain-catalog.cjs`。发布、清理、冷却看 `subscription-service/` 下的 `service.cjs`、`profile.cjs`、`prune-quality.cjs`、`retest-cooldown.cjs`。巡检看 `patrol.cjs`、`patrol-schedule.cjs`。旧版已实现双前置复核和历史诊断，巡检本身不会清理或发布节点。非收藏通过后默认有 30 天复测冷却。
 - **参考实现**　`D:\tmp\free-home-line-main\free-home-line-main\scripts` 下的 `screen_multicountry.py`、`rescreen2.py`、`health.py`。只借鉴思路，勿直接运行其清空绑定、替换代理或写凭据流程。
-- **交付与素材**　`D:\tmp\家宽首页-第一版`、`D:\tmp\OpenVPN-Design-20261217-CG`。授权参考素材在用户图片库的 `Camera Roll` 和 `永远的七日之都`。内置四张 WebP 已入本地库，保留原图。当前仅作个人本地定制，公开发布前另行确认素材授权。
+- **交付与素材**　素材与历史备份已统一收纳于 `D:\tmp\代理管理-素材归档`（含 `OpenVPN-Design-20261217-CG`、`代理客户端设计归档-20261218-中文地名版`、`patrol-backup-20261219`）。授权参考素材在用户图片库的 `Camera Roll` 和 `永远的七日之都`。内置四张 WebP 已入本地库，保留原图。当前仅作个人本地定制，公开发布前另行确认素材授权。
 
 ## 4. 分阶段推进
 
