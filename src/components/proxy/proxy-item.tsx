@@ -10,9 +10,11 @@ import {
   type SxProps,
   type Theme,
 } from '@mui/material'
+import { use } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { BaseLoading } from '@/components/base'
+import { LineArchiveContext } from '@/hooks/use-line-archive'
 import { useProxyDelayState } from '@/hooks/use-proxy-delay-state'
 import delayManager from '@/services/delay'
 import {
@@ -20,6 +22,7 @@ import {
   type ProxyGroupView,
   type ResolvedProxyMember,
 } from '@/types/proxy-view'
+import { hopName } from '@/utils/line-location'
 
 interface Props {
   group: ProxyGroupView
@@ -54,6 +57,10 @@ export const ProxyItem = (props: Props) => {
   const details = memberDetails(member)
   const unresolved = member.kind === 'unresolved'
   const name = member.ref.name
+  const archive = use(LineArchiveContext)?.archive
+  const archiveLine = archive?.lines.find((line) => line.label === name)
+  const displayName =
+    (archiveLine?.favorite ? '★ ' : '') + hopName(name, archiveLine?.location)
   const type = unresolved ? member.ref.reason : (details?.type ?? '')
   const now = member.kind === 'group' ? member.group.now : undefined
 
@@ -71,9 +78,8 @@ export const ProxyItem = (props: Props) => {
         selected={!unresolved && selected}
         onClick={unresolved ? undefined : () => onClick?.(member)}
         sx={[
-          { borderRadius: 1 },
+          { borderRadius: 2 },
           ({ palette: { mode, primary } }) => {
-            const bgcolor = mode === 'light' ? '#ffffff' : '#24252f'
             const selectColor = mode === 'light' ? primary.main : primary.light
             const showDelay = delayValue > 0
 
@@ -90,7 +96,8 @@ export const ProxyItem = (props: Props) => {
                     ? alpha(primary.main, 0.15)
                     : alpha(primary.main, 0.35),
               },
-              backgroundColor: bgcolor,
+              backgroundColor: 'var(--sub-card)',
+              backdropFilter: 'blur(8px)',
               marginBottom: '8px',
               height: '40px',
             }
@@ -109,7 +116,7 @@ export const ProxyItem = (props: Props) => {
                   color: 'text.primary',
                 }}
               >
-                {name}
+                {displayName}
                 {showType && now && ` - ${now}`}
               </Box>
               {showType && <TypeBox>{type}</TypeBox>}

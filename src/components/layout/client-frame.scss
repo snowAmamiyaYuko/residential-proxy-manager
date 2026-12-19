@@ -21,6 +21,9 @@
   --warn:#855007;
   --photo-x:47%;
   --side:65%;
+  --sub-card:color-mix(in srgb,var(--surface) max(54%,var(--card-alpha,58%)),transparent);
+  --sub-hover:color-mix(in srgb,var(--hover) max(48%,var(--card-alpha,58%)),transparent);
+  --sub-veil:color-mix(in srgb,var(--paper) clamp(26%,calc(var(--shade,0) * 100% + 36%),82%),transparent);
   --font-soft:"Noto Sans SC","Noto Sans JP","DengXian","PingFang SC","Segoe UI","Microsoft YaHei UI",sans-serif;
   color-scheme:light;
   &[data-skin=moon]{
@@ -127,39 +130,58 @@
     >span:last-child:nth-child(2){margin-left:auto}
   }
   .base-page{
-    background:color-mix(in srgb,var(--paper) 78%,transparent);
-    >header{flex-basis:50px;background:color-mix(in srgb,var(--surface) 78%,transparent);border-bottom-color:var(--stroke);color:var(--ink);gap:10px}
+    background:var(--sub-veil);
+    >header{
+      flex-basis:48px;
+      background:color-mix(in srgb,var(--surface) max(42%,var(--card-alpha,58%)),transparent);
+      backdrop-filter:blur(8px);
+      border-bottom:0;
+      color:var(--ink);
+      gap:10px;
+    }
     >header>.MuiTypography-root{font-size:15.5px;font-weight:500;color:var(--ink)}
-    .base-container{min-height:0}
-    .base-container,.base-container>section{background-color:transparent!important}
-    .MuiPaper-root{border-radius:10px;background-color:color-mix(in srgb,var(--surface) 88%,transparent);border:1px solid var(--stroke)}
+    .base-container{min-height:0;background-color:transparent!important}
+    .base-container>section{background-color:transparent!important}
+    .MuiPaper-root,.MuiCard-root{
+      border-radius:12px;
+      background-color:var(--sub-card);
+      backdrop-filter:blur(8px);
+      border:0!important;
+      box-shadow:0 4px 16px #1b41650c;
+    }
+    .MuiDivider-root{border-color:color-mix(in srgb,var(--stroke) 48%,transparent)}
+    .MuiOutlinedInput-notchedOutline{border-color:color-mix(in srgb,var(--stroke) 85%,transparent)}
   }
   .skin-auto{margin-bottom:10px;color:var(--accent)!important}
   .tools-traffic{
-    background:var(--surface);border-radius:8px;display:flex;gap:20px;align-items:center;padding:10px 16px;margin-bottom:12px;
+    background:var(--sub-card);backdrop-filter:blur(8px);border-radius:12px;display:flex;gap:20px;align-items:center;padding:10px 16px;margin-bottom:12px;box-shadow:0 4px 16px #1b41650c;
     button{width:185px;height:50px;cursor:pointer;background:none;border:0}
   }
   .client-toolbox{
-    margin:auto;padding:0;box-sizing:border-box;border:1px solid var(--stroke);border-radius:15px;
-    color:var(--ink);background:var(--surface);font:400 13.5px/1.55 var(--font-soft);
+    margin:auto;padding:0;box-sizing:border-box;border:0;border-radius:16px;
+    color:var(--ink);
+    background:color-mix(in srgb,var(--surface) max(78%,var(--card-alpha,58%)),transparent);
+    backdrop-filter:blur(14px);
+    box-shadow:0 12px 36px #0d203d22;
+    font:400 13.5px/1.55 var(--font-soft);
     width:min(580px,94vw);max-height:90vh;
-    &::backdrop{background:#091c3855;backdrop-filter:blur(5px)}
+    &::backdrop{background:#091c3844;backdrop-filter:blur(6px)}
     .tools-content{padding:18px 22px}
-    button,a{color:var(--ink);background:transparent;text-decoration:none;border:0;border-radius:6px;font:inherit;padding:6px 10px;cursor:pointer}
-    button:hover:not(:disabled),a:hover,a.active{background:var(--hover);color:var(--accent)}
+    button,a{color:var(--ink);background:transparent;text-decoration:none;border:0;border-radius:8px;font:inherit;padding:6px 10px;cursor:pointer;transition:background-color .15s ease,color .15s ease}
+    button:hover:not(:disabled),a:hover,a.active{background:var(--sub-hover);color:var(--accent)}
     button:disabled{opacity:.5;cursor:default}
     .tools-heading{display:flex;align-items:center;gap:12px;margin-bottom:14px}
     .tools-heading strong{font-size:16px;font-weight:500}
     .tools-close{margin-left:auto;font-size:20px;line-height:1;color:var(--muted)}
     .tools-pages{
-      padding:0;margin:0;list-style:none;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;
-      a,button{height:100%;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;width:100%;padding:11px 5px;border:1px solid var(--stroke);border-radius:9px;font-weight:400;overflow-wrap:anywhere;text-align:center}
+      padding:0;margin:0;list-style:none;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;
+      a,button{height:100%;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;width:100%;padding:12px 5px;background:color-mix(in srgb,var(--hover) 44%,transparent);border-radius:10px;font-weight:400;overflow-wrap:anywhere;text-align:center}
       svg{width:22px;height:22px;color:var(--accent)}
       button{cursor:grab;touch-action:none}
     }
-    .tools-commands,.tools-archive>div{display:flex;gap:5px;flex-wrap:wrap;margin-top:10px}
-    .tools-commands button,.tools-commands a,.tools-archive button{background:color-mix(in srgb,var(--hover) 60%,var(--surface));font-size:13px}
-    .tools-archive,.tools-appearance{border-top:1px solid var(--stroke);margin-top:16px;padding-top:14px}
+    .tools-commands,.tools-archive>div{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+    .tools-commands button,.tools-commands a,.tools-archive button{background:color-mix(in srgb,var(--hover) 48%,transparent);font-size:13px}
+    .tools-archive,.tools-appearance{margin-top:18px;padding-top:4px}
     .tools-archive p{color:var(--muted);margin:4px 0}
     .tools-appearance label{display:grid;grid-template-columns:1fr auto;gap:8px}
     .tools-appearance label+label{margin-top:12px}

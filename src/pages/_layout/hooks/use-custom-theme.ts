@@ -321,9 +321,12 @@ export const useCustomTheme = () => {
           border-color: var(--window-border-color) !important;
         }
 
-        /* 确保模态框和对话框跟随当前皮肤色板 */
+        /* 确保模态框和对话框跟随当前皮肤磨砂玻璃色板 */
         .MuiDialog-paper {
-          background-color: ${sp.surface} !important;
+          background-color: color-mix(in srgb, ${sp.surface} 90%, transparent) !important;
+          backdrop-filter: blur(14px);
+          border-radius: 14px !important;
+          border: 0 !important;
         }
 
         /* 移除可能的白色点或线条 */

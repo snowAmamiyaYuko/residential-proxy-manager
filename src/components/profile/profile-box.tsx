@@ -5,7 +5,7 @@ export const ProfileBox = styled(Box)(
     const { mode, primary, text } = theme.palette
     const key = `${mode}-${!!selected}`
 
-    const backgroundColor = mode === 'light' ? '#ffffff' : '#282A36'
+    const backgroundColor = 'var(--sub-card)'
 
     const color = {
       'light-true': text.secondary,
@@ -48,8 +48,10 @@ export const ProfileBox = styled(Box)(
       padding: '8px 16px',
       boxSizing: 'border-box',
       backgroundColor,
+      backdropFilter: 'blur(8px)',
+      boxShadow: '0 3px 12px #1b41650b',
       ...borderSelect,
-      borderRadius: '8px',
+      borderRadius: '12px',
       color,
       '& h2': { color: h2color },
     }

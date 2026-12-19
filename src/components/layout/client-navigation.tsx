@@ -16,7 +16,6 @@ const SENSORS = [PointerSensor, KeyboardSensor]
 export function ClientNavigation({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation()
   const { verge, mutateVerge, patchVerge } = useVerge()
-  const isCollapsed = verge?.collapse_navbar ?? false
   const [menuUnlocked, setMenuUnlocked] = useState(false)
 
   const handleMenuOrderOptimisticUpdate = useCallback(
@@ -107,16 +106,6 @@ export function ClientNavigation({ onClose }: { onClose: () => void }) {
             {t('layout.components.navigation.menu.restoreDefaultOrder')}
           </button>
         )}
-        <button
-          type="button"
-          onClick={() => void patchVerge({ collapse_navbar: !isCollapsed })}
-        >
-          {t(
-            isCollapsed
-              ? 'layout.components.navigation.menu.expandNavBar'
-              : 'layout.components.navigation.menu.collapseNavBar',
-          )}
-        </button>
       </div>
     </nav>
   )

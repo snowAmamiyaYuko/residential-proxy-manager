@@ -280,9 +280,12 @@ const UnlockPage = () => {
                 variant="outlined"
                 sx={{
                   height: '100%',
-                  borderRadius: 2,
+                  borderRadius: 3,
+                  border: 'none',
                   borderLeft: `4px solid ${getStatusBorderColor(item.status)}`,
-                  backgroundColor: isDark ? '#282a36' : '#ffffff',
+                  backgroundColor: 'var(--sub-card)',
+                  backdropFilter: 'blur(8px)',
+                  boxShadow: '0 4px 16px #1b41650c',
                   position: 'relative',
                   overflow: 'hidden',
                   '&:hover': {

@@ -20,7 +20,6 @@ import { useTranslation } from 'react-i18next'
 import { useIconCache } from '@/hooks/use-icon-cache'
 import { useVerge } from '@/hooks/use-verge'
 import type { ProxyChain_Serialize as SavedChain } from '@/services/bindings'
-import { useThemeMode } from '@/services/states'
 import { isChainActive, type ResolvedProxyMember } from '@/types/proxy-view'
 
 import { ProxyGroupHeaderBlock } from './proxy-group-header-block'
@@ -63,9 +62,6 @@ const ProxyGroupHeader = (props: RenderProps) => {
   const enable_group_icon = verge?.enable_group_icon ?? true
   const toolsOnLeft = verge?.proxy_group_tools_position === 'left'
   const headerId = useId()
-  const mode = useThemeMode()
-  const isDark = mode === 'dark'
-  const itembackgroundcolor = isDark ? '#282A36' : '#ffffff'
   const iconCachePath = useIconCache({
     icon: group.icon,
     cacheKey: group.name.replaceAll(' ', ''),
@@ -217,7 +213,9 @@ const ProxyGroupHeader = (props: RenderProps) => {
               : undefined,
         }}
         style={{
-          background: itembackgroundcolor,
+          background: 'var(--sub-card)',
+          backdropFilter: 'blur(8px)',
+          boxShadow: '0 3px 12px #1b41650b',
           height: '100%',
           borderRadius: '8px',
         }}
