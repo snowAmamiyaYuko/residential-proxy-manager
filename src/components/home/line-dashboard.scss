@@ -150,12 +150,12 @@
   .line-home .line-board{width:100%}
   .line-home .line-live{width:68%;min-height:206px}
   .line-home .line-bar{margin:0 -12px;padding:8px 14px;background:var(--surface)}
-  .client-frame .client-portrait{left:55%;top:34px;height:253px;mask-image:linear-gradient(to right,transparent,#000 32%),linear-gradient(to top,transparent,#000 25%);mask-composite:intersect}
+  .client-frame .client-portrait{left:55%;top:84px;height:253px;mask-image:linear-gradient(to right,transparent,#000 32%),linear-gradient(to top,transparent,#000 25%);mask-composite:intersect}
   .line-home .line-scroll{max-height:max(213px,calc(100vh - 413px))}
 }
 @container (max-width:560px){
   .line-home .line-live{flex-direction:column;align-items:flex-start;width:100%;min-height:235px}
-  .client-frame .client-portrait{left:40%;height:168px;top:36px}
+  .client-frame .client-portrait{left:40%;height:168px;top:86px}
   .line-home button.line-character{width:110px}
   .line-home .line-info{width:100%;margin-top:3px}
   .line-home .line-info h2{font-size:20px}

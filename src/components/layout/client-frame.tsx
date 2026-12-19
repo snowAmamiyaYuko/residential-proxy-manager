@@ -97,6 +97,9 @@ export function ClientFrame({
         } as CSSProperties
       }
     >
+      <div className="client-landscape" />
+      <div className="client-tint" />
+      <div className="client-portrait" />
       <header className="client-title" data-tauri-drag-region="true">
         {onHome ? (
           <button type="button" className="client-brand" onClick={onHome}>
@@ -224,12 +227,7 @@ export function ClientFrame({
             </div>
           )}
         </dialog>
-        <main className="client-body">
-          <div className="client-landscape" />
-          <div className="client-tint" />
-          <div className="client-portrait" />
-          {children}
-        </main>
+        <main className="client-body">{children}</main>
       </LineArchiveContext>
       <footer className="client-foot">
         {footer ?? (
