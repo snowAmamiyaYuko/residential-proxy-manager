@@ -23,6 +23,8 @@ const {
 const REPO_ROOT = path.resolve(__dirname, '..', '..')
 const DEFAULT_MIHOMO =
   'C:\\Users\\AmamiyaYuko\\Documents\\Codex\\2026-11-23\\markdown-1-c-users-amamiyayuko-documents\\outputs\\OpenVPN-Portable\\subscription-service\\state\\core\\openvpn-subscription-mihomo.exe'
+const DEFAULT_ARCHIVE_STATE_DIR =
+  'C:\\Users\\AmamiyaYuko\\Documents\\Codex\\2026-11-23\\markdown-1-c-users-amamiyayuko-documents\\outputs\\OpenVPN-Portable\\subscription-service\\state'
 const DEFAULT_DIST_DIR = path.join(REPO_ROOT, 'dist')
 const JS_YAML_PATH = path.join(
   REPO_ROOT,
@@ -120,6 +122,7 @@ function parseArgs(argv) {
   const opts = {
     stateDir: path.join(rootDir, 'state'),
     clashDir: DEFAULT_CLASH_VERGE_DIR,
+    archiveDir: process.env.ARCHIVE_STATE_DIR || DEFAULT_ARCHIVE_STATE_DIR,
     mihomo: process.env.MIHOMO_BIN || DEFAULT_MIHOMO,
     distDir: process.env.UI_DIST_DIR || DEFAULT_DIST_DIR,
     reimport: false,
@@ -134,6 +137,8 @@ function parseArgs(argv) {
     else if (argv[i] === '--auto-sysproxy') opts.autoEnableSysProxy = true
     else if (argv[i] === '--state' && argv[i + 1]) opts.stateDir = argv[++i]
     else if (argv[i] === '--clash-dir' && argv[i + 1]) opts.clashDir = argv[++i]
+    else if (argv[i] === '--archive-dir' && argv[i + 1])
+      opts.archiveDir = argv[++i]
   }
   return opts
 }
@@ -393,11 +398,129 @@ async function queryPublicIpThroughProbe(proxyPort, authHeader) {
   return ''
 }
 
-function buildDesktopClientScript() {
+const ARCHIVE_REPORT_RE = /^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_[a-f0-9]{6}$/
+const ARCHIVE_FAVORITE_RE = /^[a-f0-9]{64}\.json$/
+const ARCHIVE_MAX_BYTES = 12 * 1024 * 1024
+
+function readArchiveStamp(archiveDir) {
+  const root = path.resolve(archiveDir)
+  const statInfo = (name) => {
+    try {
+      const st = fs.statSync(path.join(root, name))
+      return st.isFile() ? [Math.floor(st.mtimeMs), st.size] : null
+    } catch {
+      return null
+    }
+  }
+  const stamps = [
+    statInfo('patrol-status.json'),
+    statInfo('patrol-history.json'),
+    statInfo('stable-labels.json'),
+  ]
+  let latestReport = null
+  const reportsDir = path.join(root, 'reports')
+  try {
+    const names = fs
+      .readdirSync(reportsDir, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && ARCHIVE_REPORT_RE.test(e.name))
+      .map((e) => e.name)
+      .sort()
+    const newest = names[names.length - 1]
+    if (newest) {
+      try {
+        const csvStat = fs.statSync(
+          path.join(reportsDir, newest, 'results.csv'),
+        )
+        latestReport = [newest, Math.floor(csvStat.mtimeMs), csvStat.size]
+      } catch {
+        latestReport = [newest, null]
+      }
+    }
+  } catch {}
+  let favCount = 0
+  try {
+    favCount = fs
+      .readdirSync(path.join(root, 'favorites'), { withFileTypes: true })
+      .filter((e) => e.isFile() && ARCHIVE_FAVORITE_RE.test(e.name)).length
+  } catch {}
+  return JSON.stringify([...stamps, latestReport, favCount])
+}
+
+/**
+ * Strictly read-only allowlisted archive snapshot.
+ * Never opens favorites/*.json contents or any credential/config/ovpn file.
+ */
+function readArchiveSnapshot(archiveDir) {
+  const root = path.resolve(archiveDir)
+  const files = {}
+  const readAllowedFile = (relPath) => {
+    const full = path.join(root, relPath)
+    try {
+      const st = fs.statSync(full)
+      if (!st.isFile() || st.size > ARCHIVE_MAX_BYTES) return
+      files[relPath.replace(/\\/g, '/')] = fs
+        .readFileSync(full, 'utf8')
+        .replace(/^\uFEFF/, '')
+    } catch {}
+  }
+
+  readAllowedFile('stable-labels.json')
+  readAllowedFile('patrol-status.json')
+  readAllowedFile('patrol-history.json')
+
+  try {
+    const favDir = path.join(root, 'favorites')
+    for (const entry of fs.readdirSync(favDir, { withFileTypes: true })) {
+      if (entry.isFile() && ARCHIVE_FAVORITE_RE.test(entry.name)) {
+        // Filename only (SHA-256 of stable label); never read favorite file body.
+        files[`favorites/${entry.name}`] = ''
+      }
+    }
+  } catch {}
+
+  try {
+    const reportsDir = path.join(root, 'reports')
+    const rounds = fs
+      .readdirSync(reportsDir, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && ARCHIVE_REPORT_RE.test(e.name))
+      .map((e) => e.name)
+      .sort()
+      .reverse()
+      .slice(0, 100)
+    for (const round of rounds) {
+      readAllowedFile(path.join('reports', round, 'results.csv'))
+    }
+  } catch {}
+
+  return files
+}
+
+function buildDesktopClientScript(hasArchiveMount) {
+  const archiveMountSnippet = hasArchiveMount
+    ? `
+  window.__VFC_ARCHIVE_MOUNT__ = {
+    async stamp() {
+      const res = await fetch('/__archive_stamp');
+      if (!res.ok) throw new Error('Archive stamp unavailable');
+      const data = await res.json();
+      return String(data.stamp || '');
+    },
+    async read() {
+      const res = await fetch('/__archive_snapshot');
+      if (!res.ok) throw new Error('Archive snapshot unavailable');
+      const data = await res.json();
+      const map = new Map();
+      for (const [k, v] of Object.entries(data.files || {})) {
+        map.set(k, async () => String(v));
+      }
+      return map;
+    },
+  };`
+    : ''
   return `(() => {
   const view = { label: 'main' };
   let cbIndex = 0;
-  document.title = '代理管理';
+  document.title = '代理管理';${archiveMountSnippet}
   try {
     const es = new EventSource('/__window_alive');
     window.addEventListener('beforeunload', () => es.close());
@@ -1253,7 +1376,16 @@ async function startDesktopClient(options = {}) {
     }
   }
 
-  const clientScript = buildDesktopClientScript()
+  const archiveDirAvailable = Boolean(
+    opts.archiveDir &&
+      fs.existsSync(
+        path.join(path.resolve(opts.archiveDir), 'stable-labels.json'),
+      ),
+  )
+  if (archiveDirAvailable) {
+    writeLauncherLog('INFO', 'Mounted read-only predecessor state archive.')
+  }
+  const clientScript = buildDesktopClientScript(archiveDirAvailable)
   let activeWindows = 0
   let windowEverOpened = false
   let closeTimer = null
@@ -1339,6 +1471,34 @@ async function startDesktopClient(options = {}) {
           'Content-Type': 'application/javascript; charset=utf-8',
         })
         res.end(clientScript)
+        return
+      }
+      if (urlObj.pathname === '/__archive_stamp') {
+        if (!archiveDirAvailable) {
+          res.writeHead(404, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'Archive not mounted' }))
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            stamp: readArchiveStamp(opts.archiveDir),
+          }),
+        )
+        return
+      }
+      if (urlObj.pathname === '/__archive_snapshot') {
+        if (!archiveDirAvailable) {
+          res.writeHead(404, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'Archive not mounted' }))
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            files: readArchiveSnapshot(opts.archiveDir),
+          }),
+        )
         return
       }
       if (urlObj.pathname === '/__ipc' && req.method === 'POST') {

@@ -68,6 +68,31 @@ type PickerWindow = Window & {
   showDirectoryPicker?: (options: {
     mode: 'read'
   }) => Promise<FileSystemDirectoryHandle>
+  __VFC_ARCHIVE_MOUNT__?: MountedArchive
+}
+
+export interface MountedArchive {
+  read: ReadArchive
+  stamp: () => Promise<string>
+}
+
+export function getMountedArchive(): MountedArchive | undefined {
+  if (typeof window === 'undefined') return undefined
+  const mount = (window as PickerWindow).__VFC_ARCHIVE_MOUNT__
+  return mount &&
+    typeof mount.read === 'function' &&
+    typeof mount.stamp === 'function'
+    ? mount
+    : undefined
+}
+
+export function mountForDirectory(
+  folder: FileSystemDirectoryHandle,
+): MountedArchive {
+  return {
+    read: sourceForDirectory(folder),
+    stamp: () => patrolStamp(folder),
+  }
 }
 
 export function selectDirectory() {

@@ -1,14 +1,15 @@
-import { createContext, useCallback, useEffect, useState } from 'react'
+import { createContext, useCallback, useEffect, useRef, useState } from 'react'
 
 import {
   findDiscoveredLine,
+  getMountedArchive,
   loadArchive,
-  patrolStamp,
+  mountForDirectory,
   selectDirectory,
   selectedFiles,
-  sourceForDirectory,
   type Archive,
   type LineRecord,
+  type MountedArchive,
 } from '@/services/line-archive'
 import { useQuery } from '@/services/query-client'
 
@@ -16,7 +17,7 @@ type Source = Parameters<typeof loadArchive>[0]
 
 interface Session {
   archive: Archive
-  folder?: FileSystemDirectoryHandle
+  mount?: MountedArchive
   stamp?: string
   discovered?: LineRecord
 }
@@ -28,6 +29,7 @@ const isPermissionError = (error: unknown) =>
 export function useLineArchive() {
   const [reading, setReading] = useState(false)
   const [failed, setFailed] = useState(false)
+  const autoMountedRef = useRef(false)
   const { data, mutate } = useQuery<Session | null>({
     queryKey: ['home-line-archive'],
     queryFn: () => null,
@@ -36,9 +38,44 @@ export function useLineArchive() {
     refetchOnReconnect: false,
   })
 
+  const read = useCallback(
+    async (source: Source, mount?: MountedArchive) => {
+      setReading(true)
+      try {
+        const stamp = mount ? await mount.stamp() : undefined
+        const archive = await loadArchive(source)
+        await mutate(
+          (previous) => {
+            const sameMount = Boolean(mount && previous?.mount === mount)
+            const discovered = sameMount
+              ? (findDiscoveredLine(previous?.archive, archive) ??
+                previous?.discovered)
+              : undefined
+            return { archive, mount, stamp, discovered }
+          },
+          { revalidate: false },
+        )
+        setFailed(false)
+      } catch {
+        setFailed(true)
+      } finally {
+        setReading(false)
+      }
+    },
+    [mutate],
+  )
+
   useEffect(() => {
-    const folder = data?.folder
-    if (!folder || reading) return
+    if (autoMountedRef.current || data) return
+    const hostMount = getMountedArchive()
+    if (!hostMount) return
+    autoMountedRef.current = true
+    void read(hostMount.read, hostMount)
+  }, [data, read])
+
+  useEffect(() => {
+    const mount = data?.mount
+    if (!mount || reading) return
     let cancelled = false
     let failures = 0
     let timer: ReturnType<typeof setTimeout>
@@ -46,11 +83,11 @@ export function useLineArchive() {
       if (cancelled) return
       try {
         if (!document.hidden) {
-          const stamp = await patrolStamp(folder)
+          const stamp = await mount.stamp()
           failures = 0
           if (!cancelled) setFailed(false)
           if (!cancelled && stamp !== data.stamp) {
-            const archive = await loadArchive(sourceForDirectory(folder))
+            const archive = await loadArchive(mount.read)
             if (cancelled) return
             await mutate(
               (previous) => {
@@ -58,7 +95,7 @@ export function useLineArchive() {
                 const discovered =
                   findDiscoveredLine(previous.archive, archive) ??
                   previous.discovered
-                return { archive, folder, stamp, discovered }
+                return { archive, mount, stamp, discovered }
               },
               { revalidate: false },
             )
@@ -84,30 +121,6 @@ export function useLineArchive() {
     }
   }, [data, mutate, reading])
 
-  const read = async (source: Source, folder?: FileSystemDirectoryHandle) => {
-    setReading(true)
-    try {
-      const stamp = folder ? await patrolStamp(folder) : undefined
-      const archive = await loadArchive(source)
-      await mutate(
-        (previous) => {
-          const sameFolder = Boolean(folder && previous?.folder === folder)
-          const discovered = sameFolder
-            ? (findDiscoveredLine(previous?.archive, archive) ??
-              previous?.discovered)
-            : undefined
-          return { archive, folder, stamp, discovered }
-        },
-        { revalidate: false },
-      )
-      setFailed(false)
-    } catch {
-      setFailed(true)
-    } finally {
-      setReading(false)
-    }
-  }
-
   const choose = async (fallback: HTMLInputElement | null) => {
     try {
       const request = selectDirectory()
@@ -116,7 +129,8 @@ export function useLineArchive() {
         return
       }
       const folder = await request
-      await read(sourceForDirectory(folder), folder)
+      const mount = mountForDirectory(folder)
+      await read(mount.read, mount)
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return
       fallback?.click()
@@ -133,7 +147,7 @@ export function useLineArchive() {
     )
   }, [mutate])
 
-  const folder = data?.folder
+  const mount = data?.mount
   return {
     archive: data?.archive,
     discovered: data?.discovered,
@@ -142,10 +156,9 @@ export function useLineArchive() {
     failed,
     choose,
     importFiles: (files: FileList) => read(selectedFiles(files)),
-    refresh: folder
-      ? () => read(sourceForDirectory(folder), folder)
-      : undefined,
+    refresh: mount ? () => read(mount.read, mount) : undefined,
     forget: () => {
+      autoMountedRef.current = true
       setFailed(false)
       void mutate(null, { revalidate: false })
     },

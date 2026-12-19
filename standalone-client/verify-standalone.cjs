@@ -18,7 +18,29 @@ const { startDesktopClient } = require('./runtime/desktop-client.cjs')
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-desktop-test-'))
   const fakeClash = path.join(tmpRoot, 'clash-src')
   const fakeState = path.join(tmpRoot, 'client-state')
+  const fakeArchive = path.join(tmpRoot, 'legacy-state')
   fs.mkdirSync(path.join(fakeClash, 'profiles'), { recursive: true })
+  fs.mkdirSync(path.join(fakeArchive, 'favorites'), { recursive: true })
+  fs.writeFileSync(
+    path.join(fakeArchive, 'stable-labels.json'),
+    JSON.stringify({
+      'OVPN TCP 198.51.100.20:1194 00000000':
+        'OVPN TCP | JP Tokyo | 203.0.113.20 | 00000000',
+    }),
+    'utf8',
+  )
+  // Secret canary inside favorites/*.json and settings.json must NEVER be exposed!
+  const favHash = 'a'.repeat(64)
+  fs.writeFileSync(
+    path.join(fakeArchive, 'favorites', `${favHash}.json`),
+    '{"secret":"MUST_NOT_LEAK"}',
+    'utf8',
+  )
+  fs.writeFileSync(
+    path.join(fakeArchive, 'settings.json'),
+    '{"token":"MUST_NOT_LEAK"}',
+    'utf8',
+  )
 
   const sampleProfile = [
     'base: &b',
@@ -79,6 +101,7 @@ const { startDesktopClient } = require('./runtime/desktop-client.cjs')
   const app = await startDesktopClient({
     clashDir: fakeClash,
     stateDir: fakeState,
+    archiveDir: fakeArchive,
     reimport: true,
     noWindow: true,
     noSysProxy: true,
@@ -105,6 +128,20 @@ const { startDesktopClient } = require('./runtime/desktop-client.cjs')
     ).json()
     const proxiesGroup = viewRes.result.groups.find((g) => g.name === 'Proxies')
     assert.equal(proxiesGroup.now, '🔗\u2009HK-01 → JP-Exit 〔Proxies〕')
+    const bridgeJs = await (
+      await fetch(app.url + '/__desktop_bridge.js')
+    ).text()
+    assert.ok(bridgeJs.includes('__VFC_ARCHIVE_MOUNT__'))
+    const snap = await (await fetch(app.url + '/__archive_snapshot')).json()
+    assert.ok(snap.files['stable-labels.json'])
+    assert.equal(snap.files[`favorites/${favHash}.json`], '')
+    assert.equal(snap.files['settings.json'], undefined)
+    assert.ok(!JSON.stringify(snap).includes('MUST_NOT_LEAK'))
+    const stamp = await (await fetch(app.url + '/__archive_stamp')).json()
+    assert.ok(typeof stamp.stamp === 'string' && stamp.stamp.length > 0)
+    console.log(
+      '[PASS] Read-only archive auto-mount verified (allowlist enforced, zero secret leakage)!',
+    )
     console.log(
       '[PASS] Imported Clash profile with YAML << merges, stripped named-pipe/TUN, and restored active A->B chain in live Mihomo!',
     )
