@@ -125,6 +125,10 @@
   td button{color:var(--ink);padding:5px 0;background:none;border:0;font-weight:400}
   tr[data-active=true]{td:not(:first-child),button{font-weight:500;color:var(--accent)}background:color-mix(in srgb,var(--hover) 73%,transparent)}
   tbody tr:hover{background:var(--hover)}
+  [data-latency=fast],tr[data-active=true] td[data-latency=fast]{color:var(--on-pink);text-shadow:var(--on-pink-shadow);font-weight:500}
+  [data-latency=good],tr[data-active=true] td[data-latency=good]{color:var(--up)}
+  [data-latency=slow],tr[data-active=true] td[data-latency=slow]{color:var(--delay-orange)}
+  [data-latency=bad],tr[data-active=true] td[data-latency=bad]{color:var(--down)}
   .line-detail{overflow:auto;max-height:50vh;padding:12px 16px;overflow-wrap:anywhere}
   .line-detail{
     >div{justify-content:space-between}
@@ -179,7 +183,8 @@
     small{max-width:100%;font-size:clamp(11px,.95cqw,13px);line-height:1.45;font-weight:400;color:color-mix(in srgb,var(--ink) 84%,var(--muted));font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
   }
   .hop-arrow{color:var(--accent);line-height:1.32;padding:0 2px;font-weight:400}
-  .hop-delay{align-self:end;white-space:nowrap;font-size:clamp(11px,.95cqw,13px);font-weight:400;color:color-mix(in srgb,var(--ink) 84%,var(--muted))}
+  .hop-delay{align-self:end;white-space:nowrap;font-size:clamp(11px,.95cqw,13px);font-weight:400}
+  .hop-delay:not([data-latency]){color:color-mix(in srgb,var(--ink) 84%,var(--muted))}
 }
 .client-toolbox.hop-dialog {
   .hop-find{display:flex;gap:10px;margin-bottom:12px}

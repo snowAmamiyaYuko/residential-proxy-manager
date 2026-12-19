@@ -35,6 +35,14 @@ interface Props {
   }
 }
 
+function latencyTier(ms: number | null | undefined) {
+  if (ms == null) return undefined
+  if (ms < 100) return 'fast'
+  if (ms < 200) return 'good'
+  if (ms <= 500) return 'slow'
+  return 'bad'
+}
+
 function tone(state: Check['state'] | undefined) {
   switch (state) {
     case 'failed':
@@ -398,7 +406,7 @@ export function LineDashboard({ text: t, runtime }: Props) {
                   <strong>{exitName}</strong>
                   <small>{exit ? chain.ips[1] || '—' : '—'}</small>
                 </button>
-                <span className="hop-delay">
+                <span className="hop-delay" data-latency={latencyTier(delay)}>
                   {delay != null ? delay + ' ms' : '—'}
                 </span>
               </div>
@@ -519,7 +527,9 @@ export function LineDashboard({ text: t, runtime }: Props) {
                               </span>
                             </td>
                             <td>{check.ip || '—'}</td>
-                            <td>{check.ms == null ? '—' : check.ms + ' ms'}</td>
+                            <td data-latency={latencyTier(check.ms)}>
+                              {check.ms == null ? '—' : check.ms + ' ms'}
+                            </td>
                           </tr>
                         ))}
                       </tbody>
@@ -607,7 +617,13 @@ export function LineDashboard({ text: t, runtime }: Props) {
                                   ? '—'
                                   : (line.speed?.toFixed(1) ?? '—')}
                               </td>
-                              <td>
+                              <td
+                                data-latency={
+                                  changed || check?.state === 'failed'
+                                    ? undefined
+                                    : latencyTier(line.delay)
+                                }
+                              >
                                 {changed ||
                                 check?.state === 'failed' ||
                                 line.delay === null
