@@ -22,6 +22,10 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 static CANCEL: Notify = Notify::const_new();
 const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const STDERR_LIMIT: u64 = 512;
+const IP_ENDPOINTS: &[&str] = &[
+    "https://my.ippure.com/v1/info",
+    "https://api.ipify.org?format=json",
+];
 
 async fn wait_cancelled(generation: u64) {
     loop {
@@ -35,16 +39,8 @@ async fn wait_cancelled(generation: u64) {
     }
 }
 
-async fn public_ip(port: u16, auth: &str) -> Option<String> {
-    let proxy = reqwest::Proxy::all(format!("http://{LOOPBACK}:{port}")).ok()?.basic_auth("probe", auth);
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .proxy(proxy)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(14))
-        .build()
-        .ok()?;
-    let mut response = client.get("https://my.ippure.com/v1/info").send().await.ok()?.error_for_status().ok()?;
+async fn fetch_ip(client: &reqwest::Client, url: &str) -> Option<String> {
+    let mut response = client.get(url).send().await.ok()?.error_for_status().ok()?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
         if bytes.len() + chunk.len() > 65536 {
@@ -58,6 +54,23 @@ async fn public_ip(port: u16, auth: &str) -> Option<String> {
         return None;
     }
     Some(ip.to_string())
+}
+
+async fn public_ip(port: u16, auth: &str) -> Option<String> {
+    let proxy = reqwest::Proxy::all(format!("http://{LOOPBACK}:{port}")).ok()?.basic_auth("probe", auth);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .proxy(proxy)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(9))
+        .build()
+        .ok()?;
+    for &url in IP_ENDPOINTS {
+        if let Some(ip) = fetch_ip(&client, url).await {
+            return Some(ip);
+        }
+    }
+    None
 }
 
 async fn selected_nodes(uid: &str, names: &[String]) -> Result<Vec<Value>> {
