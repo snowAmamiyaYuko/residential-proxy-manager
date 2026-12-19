@@ -4,7 +4,8 @@
       "updateAll": "Actualizar todas las suscripciones",
       "viewRuntimeConfig": "Ver configuración en tiempo de ejecución",
       "reactivate": "Reactivar suscripciones",
-      "import": "Importar"
+      "import": "Importar",
+      "chainCompose": "Chain Compose & Preflight"
     },
     "batch": {
       "actions": {
@@ -216,6 +217,51 @@
     },
     "qrViewer": {
       "title": "Subscription QR Code"
+    },
+    "chainCompose": {
+      "action": "Chain Compose & Preflight",
+      "title": "Chain Profile Preflight & Compose",
+      "baseSource": "Base Subscription",
+      "selectProfile": "Load from existing profile",
+      "loadFile": "Import local YAML",
+      "baseYamlLabel": "Base Profile YAML (supports << merge keys and proxy-providers)",
+      "exitYamlLabel": "Additional Exit B Nodes YAML (optional, supports OpenVPN and HTTPS tls:true)",
+      "preferredGroup": "Target selector group (blank = auto-detect Proxies / MATCH)",
+      "outputName": "Local profile name",
+      "defaultOutputName": "Composed Chain Profile",
+      "qualityTitle": "Quality Library Read-Only Preflight (outages & missing data never prune)",
+      "noArchive": "No local state directory connected (open your state folder from Toolbox to inspect)",
+      "maxFraudScore": "Max Fraud Score",
+      "requireResidential": "Residential IP Only",
+      "minMbps": "Min Mbps (0 = unlimited)",
+      "maxDelayMs": "Max Delay ms (0 = unlimited)",
+      "publishMode": "Publish Scope",
+      "publishModes": {
+        "combined": "Tested + Favorites",
+        "tested": "Tested Only",
+        "favorites": "Favorites Only"
+      },
+      "publishLimit": "Publish Limit",
+      "statTotal": "Archived",
+      "statPublishable": "Publishable",
+      "statOfflineFav": "Offline Favorites Kept",
+      "statRecheck": "Recheck / IP Changed",
+      "statPrune": "Confirmed Prune",
+      "compose": "Preflight & Compose YAML",
+      "copyYaml": "Copy YAML",
+      "exportYaml": "Export .yaml",
+      "saveProfile": "Save as Local Profile",
+      "resultGroup": "Target Group",
+      "resultFront": "Front A Nodes",
+      "resultRegional": "HK/TW Fronts",
+      "resultExits": "Published Exit B",
+      "resultRules": "Rules Kept",
+      "resultDns": "Entry DNS",
+      "copied": "Composed YAML copied",
+      "saved": "Saved as local profile",
+      "saveFailed": "Failed to save local profile",
+      "readFailed": "Failed to read selected profile",
+      "emptyBase": "Select a profile or paste a base YAML first"
     }
   }
 }

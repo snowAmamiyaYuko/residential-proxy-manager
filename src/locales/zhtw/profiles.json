@@ -4,7 +4,8 @@
       "updateAll": "更新所有訂閱",
       "viewRuntimeConfig": "查看執行時訂閱",
       "reactivate": "重新啟用訂閱",
-      "import": "匯入"
+      "import": "匯入",
+      "chainCompose": "鏈式合成預檢"
     },
     "batch": {
       "actions": {
@@ -216,6 +217,51 @@
     },
     "qrViewer": {
       "title": "Subscription QR Code"
+    },
+    "chainCompose": {
+      "action": "鏈式合成預檢",
+      "title": "鏈式配置預檢與合成",
+      "baseSource": "基礎普通訂閱",
+      "selectProfile": "從已有訂閱載入",
+      "loadFile": "匯入本機 YAML",
+      "baseYamlLabel": "基礎訂閱 YAML（支援 << 合併鍵與 proxy-providers）",
+      "exitYamlLabel": "附加出口 B 節點 YAML（可選，支援 OpenVPN 與 HTTPS tls:true）",
+      "preferredGroup": "目標選擇組（留空自動識別 Proxies / MATCH）",
+      "outputName": "儲存的本機訂閱名稱",
+      "defaultOutputName": "鏈式合成訂閱",
+      "qualityTitle": "優質庫唯讀預檢（離線與資料缺失不觸發清理）",
+      "noArchive": "未連接本機狀態目錄（可在首頁工具箱開啟 state 目錄以連動預檢）",
+      "maxFraudScore": "最高風險分",
+      "requireResidential": "僅保留住宅 IP",
+      "minMbps": "最低速度 Mbps（0 不限）",
+      "maxDelayMs": "最高延遲 ms（0 不限）",
+      "publishMode": "發布範圍",
+      "publishModes": {
+        "combined": "測試結果＋收藏",
+        "tested": "僅測試結果",
+        "favorites": "僅已收藏"
+      },
+      "publishLimit": "發布上限",
+      "statTotal": "歸檔總數",
+      "statPublishable": "可發布",
+      "statOfflineFav": "離線收藏留存",
+      "statRecheck": "待複核/IP變更",
+      "statPrune": "確認劣質可清理",
+      "compose": "預檢並合成 YAML",
+      "copyYaml": "複製 YAML",
+      "exportYaml": "匯出 .yaml",
+      "saveProfile": "儲存為本機訂閱",
+      "resultGroup": "目標分組",
+      "resultFront": "獨立前置 A",
+      "resultRegional": "港台前置",
+      "resultExits": "合成出口 B",
+      "resultRules": "保留規則",
+      "resultDns": "探針直連 DNS",
+      "copied": "已複製合成 YAML",
+      "saved": "已儲存為本機訂閱",
+      "saveFailed": "儲存本機訂閱失敗",
+      "readFailed": "讀取所選訂閱失敗",
+      "emptyBase": "請先選擇已有訂閱或貼上基礎訂閱 YAML"
     }
   }
 }

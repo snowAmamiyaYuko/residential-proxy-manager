@@ -6,6 +6,7 @@ import {
 } from '@dnd-kit/react'
 import { isSortable } from '@dnd-kit/react/sortable'
 import {
+  AccountTreeRounded,
   CheckBoxOutlineBlankRounded,
   CheckBoxRounded,
   ClearRounded,
@@ -37,6 +38,10 @@ import {
   BaseStyledTextField,
   type DialogRef,
 } from '@/components/base'
+import {
+  ChainComposeDialog,
+  type ChainComposeDialogRef,
+} from '@/components/profile/chain-compose-dialog'
 import { ProfileItem } from '@/components/profile/profile-item'
 import { ProfileMore } from '@/components/profile/profile-more'
 import {
@@ -173,6 +178,7 @@ const ProfilePage = () => {
 
   const viewerRef = useRef<ProfileViewerRef>(null)
   const configRef = useRef<DialogRef>(null)
+  const composeRef = useRef<ChainComposeDialogRef>(null)
 
   const profileItems = useMemo(() => {
     const items = profiles.items || []
@@ -581,6 +587,15 @@ const ProfilePage = () => {
               <IconButton
                 size="small"
                 color="inherit"
+                title={t('profiles.page.actions.chainCompose')}
+                onClick={() => composeRef.current?.open()}
+              >
+                <AccountTreeRounded />
+              </IconButton>
+
+              <IconButton
+                size="small"
+                color="inherit"
                 title={t('profiles.page.actions.viewRuntimeConfig')}
                 onClick={() => configRef.current?.open()}
               >
@@ -832,6 +847,12 @@ const ProfilePage = () => {
         }}
       />
       <ConfigViewer ref={configRef} />
+      <ChainComposeDialog
+        ref={composeRef}
+        onSaved={async () => {
+          await mutateProfiles()
+        }}
+      />
     </BasePage>
   )
 }

@@ -6,6 +6,7 @@ import {
   composeChainProfile,
   extractEntryDns,
   isRegionalFront,
+  parseExitNodesYaml,
   parseProfileYaml,
   type ClashProxyNode,
 } from './profile-composer'
@@ -236,5 +237,38 @@ rules:
     expect(isRegionalFront({ name: 'A | sub | 香港 BGP 01' })).toBe(true)
     expect(isRegionalFront({ name: 'A | sub | TW-Taipei-02' })).toBe(true)
     expect(isRegionalFront({ name: 'A | sub | JP-Tokyo-01' })).toBe(false)
+  })
+
+  it('parses dual-protocol exit lists from raw proxy lists or full Clash profiles', () => {
+    const fromList = parseExitNodesYaml(`
+- name: 'OVPN TCP | JP Tokyo | 203.0.113.20 | A1B2C3D4'
+  type: openvpn
+  server: 198.51.100.20
+  port: 1194
+  proto: tcp
+- name: 'HTTPS | JP Osaka | 203.0.113.21 | E5F60718'
+  type: http
+  server: jp-exit.example.test
+  port: 443
+  tls: true
+- name: 'Plain-HTTP-Ignored'
+  type: http
+  server: 198.51.100.99
+  port: 8080
+`)
+    expect(fromList.map((n) => n.name)).toEqual([
+      'OVPN TCP | JP Tokyo | 203.0.113.20 | A1B2C3D4',
+      'HTTPS | JP Osaka | 203.0.113.21 | E5F60718',
+    ])
+
+    const fromMapping = parseExitNodesYaml(`
+proxies:
+  - name: 'HTTPS | JP Tokyo | 203.0.113.22 | 5678EF01'
+    type: http
+    server: jp2.example.test
+    port: 443
+    tls: true
+`)
+    expect(fromMapping).toHaveLength(1)
   })
 })

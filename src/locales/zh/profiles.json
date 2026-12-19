@@ -4,7 +4,8 @@
       "updateAll": "更新所有订阅",
       "viewRuntimeConfig": "查看运行时订阅",
       "reactivate": "重新激活订阅",
-      "import": "导入"
+      "import": "导入",
+      "chainCompose": "链式合成预检"
     },
     "batch": {
       "actions": {
@@ -216,6 +217,51 @@
     },
     "qrViewer": {
       "title": "订阅二维码"
+    },
+    "chainCompose": {
+      "action": "链式合成预检",
+      "title": "链式配置预检与合成",
+      "baseSource": "基础普通订阅",
+      "selectProfile": "从已有订阅载入",
+      "loadFile": "导入本地 YAML",
+      "baseYamlLabel": "基础订阅 YAML（支持 << 合并键与 proxy-providers）",
+      "exitYamlLabel": "附加出口 B 节点 YAML（可选，支持 OpenVPN 与 HTTPS tls:true）",
+      "preferredGroup": "目标选择组（留空自动识别 Proxies / MATCH）",
+      "outputName": "保存的本地订阅名称",
+      "defaultOutputName": "链式合成订阅",
+      "qualityTitle": "优质库只读预检（掉线与资料缺失不触发清理）",
+      "noArchive": "未连接本地状态目录（可在首页工具箱中打开 state 目录以联动预检）",
+      "maxFraudScore": "最高风险分",
+      "requireResidential": "仅保留住宅 IP",
+      "minMbps": "最低速度 Mbps（0 不限）",
+      "maxDelayMs": "最高延迟 ms（0 不限）",
+      "publishMode": "发布范围",
+      "publishModes": {
+        "combined": "测试结果＋收藏",
+        "tested": "仅测试结果",
+        "favorites": "仅已收藏"
+      },
+      "publishLimit": "发布上限",
+      "statTotal": "归档总数",
+      "statPublishable": "可发布",
+      "statOfflineFav": "离线收藏留存",
+      "statRecheck": "待复核/IP变更",
+      "statPrune": "确认劣质可清理",
+      "compose": "预检并合成 YAML",
+      "copyYaml": "复制 YAML",
+      "exportYaml": "导出 .yaml",
+      "saveProfile": "保存为本地订阅",
+      "resultGroup": "目标分组",
+      "resultFront": "独立前置 A",
+      "resultRegional": "港台前置",
+      "resultExits": "合成出口 B",
+      "resultRules": "保留规则",
+      "resultDns": "探针直连 DNS",
+      "copied": "已复制合成 YAML",
+      "saved": "已保存为本地订阅",
+      "saveFailed": "保存本地订阅失败",
+      "readFailed": "读取所选订阅失败",
+      "emptyBase": "请先选择已有订阅或粘贴基础订阅 YAML"
     }
   }
 }

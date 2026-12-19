@@ -1,3 +1,4 @@
+import type { Archive, Check } from './line-archive'
 import type { ClashProxyNode } from './profile-composer'
 
 export type ExitProtocol = 'openvpn' | 'https'
@@ -520,4 +521,71 @@ export function selectPublishableEntries(
   }
   // Combined mode keeps favorites first (including offline favorites) and fills remaining slots with passed nodes.
   return [...favorites, ...testedPassed].slice(0, limit)
+}
+
+function mapArchivePatrolState(state: Check['state']): PatrolOutcome['state'] {
+  if (state === 'ok' || state === 'recovered') return 'ok'
+  if (state === 'failed') return 'offline'
+  if (state === 'noIp') return 'no_ip'
+  return 'error'
+}
+
+export function entriesFromArchive(
+  archive: Archive,
+  conditions: ScreeningConditions,
+  now = Date.now(),
+): QualityNodeEntry[] {
+  const latestCheckByKey = new Map<string, Check>()
+  for (const check of archive.checks) {
+    const existing = latestCheckByKey.get(check.key)
+    if (!existing || check.at > existing.at) {
+      latestCheckByKey.set(check.key, check)
+    }
+  }
+
+  return archive.lines.map((line) => {
+    const protocol: ExitProtocol = line.protocol.toUpperCase().includes('HTTPS')
+      ? 'https'
+      : 'openvpn'
+    let entry = createQualityEntry({
+      identity: line.key,
+      protocol,
+      displayName: line.label,
+      source: protocol === 'https' ? 'urnetwork' : 'archive',
+      favorite: line.favorite,
+    })
+
+    const measuredAt = line.measured ? Date.parse(line.measured) : Number.NaN
+    if (line.ip || line.risk !== null) {
+      const screened = applyScreeningResult(
+        entry,
+        {
+          exitIp: line.ip || null,
+          location: line.location !== '—' ? line.location : undefined,
+          fraudScore: line.risk,
+          residential: line.measured ? true : null,
+          speedMbps: line.speed,
+          delayMs: line.delay,
+        },
+        conditions,
+        Number.isFinite(measuredAt) ? measuredAt : now,
+      )
+      entry = screened.entry
+    }
+
+    const latestCheck = latestCheckByKey.get(line.key)
+    if (latestCheck && latestCheck.state !== 'pending') {
+      entry = recordPatrolOutcome(
+        entry,
+        {
+          state: mapArchivePatrolState(latestCheck.state),
+          ip: latestCheck.ip,
+          latencyMs: latestCheck.ms ?? null,
+        },
+        latestCheck.at,
+      )
+    }
+
+    return entry
+  })
 }

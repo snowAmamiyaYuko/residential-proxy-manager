@@ -473,6 +473,51 @@ export interface TranslationResources {
         }
       }
       modals: {
+        chainCompose: {
+          action: string
+          baseSource: string
+          baseYamlLabel: string
+          compose: string
+          copied: string
+          copyYaml: string
+          defaultOutputName: string
+          emptyBase: string
+          exitYamlLabel: string
+          exportYaml: string
+          loadFile: string
+          maxDelayMs: string
+          maxFraudScore: string
+          minMbps: string
+          noArchive: string
+          outputName: string
+          preferredGroup: string
+          publishLimit: string
+          publishMode: string
+          publishModes: {
+            combined: string
+            favorites: string
+            tested: string
+          }
+          qualityTitle: string
+          readFailed: string
+          requireResidential: string
+          resultDns: string
+          resultExits: string
+          resultFront: string
+          resultGroup: string
+          resultRegional: string
+          resultRules: string
+          saved: string
+          saveFailed: string
+          saveProfile: string
+          selectProfile: string
+          statOfflineFav: string
+          statPrune: string
+          statPublishable: string
+          statRecheck: string
+          statTotal: string
+          title: string
+        }
         confirmDelete: {
           message: string
           title: string
@@ -584,6 +629,7 @@ export interface TranslationResources {
       }
       page: {
         actions: {
+          chainCompose: string
           import: string
           reactivate: string
           updateAll: string

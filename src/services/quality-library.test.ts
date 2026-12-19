@@ -4,6 +4,7 @@ import {
   applyScreeningResult,
   createDefaultScreeningConditions,
   createQualityEntry,
+  entriesFromArchive,
   evaluateCoreQuality,
   extractNodeIdentity,
   planConfirmedQualityPrune,
@@ -202,5 +203,85 @@ describe('quality-library', () => {
     )
     expect(planConfirmedQualityPrune([bad], conditions)).toHaveLength(1)
     expect(selectPublishableEntries([bad], conditions)).toHaveLength(0)
+  })
+
+  it('converts loaded archive records and patrol checks into separated quality entries', () => {
+    const conditions = createDefaultScreeningConditions()
+    const entries = entriesFromArchive(
+      {
+        lines: [
+          {
+            key: 'k-ok',
+            label: 'OVPN TCP | JP Tokyo | 203.0.113.20 | 00000000',
+            location: '东京都青梅市',
+            ip: '203.0.113.20',
+            protocol: 'TCP',
+            risk: 2,
+            speed: 68.4,
+            delay: 86,
+            measured: '2026-12-19T08:00:00Z',
+            favorite: true,
+          },
+          {
+            key: 'k-offline-fav',
+            label: 'HTTPS | JP Osaka | 203.0.113.21 | 00000001',
+            location: '大阪府大阪市',
+            ip: '203.0.113.21',
+            protocol: 'HTTPS',
+            risk: 3,
+            speed: 55.1,
+            delay: 99,
+            measured: '2026-12-19T08:00:00Z',
+            favorite: true,
+          },
+          {
+            key: 'k-ip-changed',
+            label: 'OVPN UDP | JP Fukuoka | 203.0.113.25 | 00000005',
+            location: '福冈县福冈市',
+            ip: '203.0.113.25',
+            protocol: 'UDP',
+            risk: 4,
+            speed: 40.0,
+            delay: 112,
+            measured: '2026-12-19T08:00:00Z',
+            favorite: false,
+          },
+        ],
+        checks: [
+          {
+            key: 'k-offline-fav',
+            state: 'failed',
+            at: 1_700_000_100_000,
+          },
+          {
+            key: 'k-ip-changed',
+            state: 'ok',
+            at: 1_700_000_200_000,
+            ip: '203.0.113.99',
+            ms: 120,
+          },
+        ],
+        unreadable: 0,
+        unmatched: 0,
+        checking: false,
+      },
+      conditions,
+    )
+
+    expect(entries).toHaveLength(3)
+    expect(entries[1]).toMatchObject({
+      protocol: 'https',
+      favorite: true,
+      liveStatus: 'offline',
+      quality: { status: 'passed' },
+    })
+    expect(entries[2]).toMatchObject({
+      liveStatus: 'recheck_needed',
+      quality: { status: 'invalidated_by_ip_change' },
+    })
+    expect(
+      selectPublishableEntries(entries, conditions).map((e) => e.identity),
+    ).toEqual(['k-ok', 'k-offline-fav'])
+    expect(planConfirmedQualityPrune(entries, conditions)).toEqual([])
   })
 })

@@ -127,6 +127,26 @@ export function parseProfileYaml(text: string): ClashProfileDocument {
   return resolved as ClashProfileDocument
 }
 
+export function parseExitNodesYaml(text: string): ClashProxyNode[] {
+  if (!text.trim()) return []
+  let parsed: unknown
+  try {
+    parsed = load(text)
+  } catch {
+    throw new Error('Invalid exit nodes YAML syntax.')
+  }
+  const resolved = resolveYamlMerges(parsed)
+  const rawList = Array.isArray(resolved)
+    ? resolved
+    : isPlainRecord(resolved) && Array.isArray(resolved.proxies)
+      ? resolved.proxies
+      : null
+  if (!rawList) {
+    throw new Error('Exit YAML must be a proxy list or contain a proxies list.')
+  }
+  return rawList.filter(canUseAsExit)
+}
+
 export function canUseAsFront(node: unknown): node is ClashProxyNode {
   if (!isPlainRecord(node)) return false
   return (
