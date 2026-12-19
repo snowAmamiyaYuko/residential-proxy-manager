@@ -13,6 +13,7 @@
   --warn:#855007;
   --photo-x:47%;
   --side:65%;
+  --font-soft:"Noto Sans SC","Noto Sans JP","DengXian","PingFang SC","Segoe UI","Microsoft YaHei UI",sans-serif;
   color-scheme:light;
   &[data-skin=moon]{
     --paper:#0b1b35;
@@ -37,7 +38,9 @@
   min-width:0;
   background:var(--paper);
   color:var(--ink);
-  font:14px/1.5 "Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif;
+  font:400 13.5px/1.55 var(--font-soft);
+  letter-spacing:.015em;
+  -webkit-font-smoothing:antialiased;
   font-variant-numeric:tabular-nums;
   box-sizing:border-box;
   isolation:isolate;
@@ -47,17 +50,17 @@
     display:flex;align-items:center;
   }
   .client-title,.client-foot{
-    flex:none;gap:clamp(12px,1.55cqw,24px);
+    flex:none;gap:clamp(12px,1.4cqw,20px);
     padding:0 2.2%;background:var(--surface);white-space:nowrap;
     button:not(.MuiButtonBase-root){cursor:pointer;appearance:none;background:transparent;color:inherit;border:0;padding:0;font:inherit}
   }
   .client-title{
-    height:clamp(54px,min(6.42cqw,8.1vh),100px);
+    height:clamp(46px,min(4.8cqw,6.2vh),58px);
     border-bottom:1px solid var(--stroke);z-index:2;
-    font-size:clamp(13px,1.63cqw,25px);
+    font-size:clamp(12.5px,1.05cqw,14.5px);
     .client-brand{
-      gap:.55em;font-size:1.24em!important;font-weight:700!important;letter-spacing:.02em;
-      svg{width:1.55em;height:1.55em;color:var(--accent)}
+      gap:.5em;font-size:1.15em!important;font-weight:500!important;letter-spacing:.04em;
+      svg{width:1.45em;height:1.45em;color:var(--accent)}
     }
     button.client-tools{
       color:var(--muted);padding-left:1em;height:1.4em;line-height:1;border-left:1px solid var(--stroke);
@@ -70,7 +73,7 @@
       button{
         gap:.42em;padding:.37em .78em;border-radius:6px;letter-spacing:.01em;
         &:hover{color:var(--accent)}
-        &[aria-pressed=true]{background:var(--surface);color:var(--accent);font-weight:650;filter:drop-shadow(0 1px 2px #001c471a)}
+        &[aria-pressed=true]{background:var(--surface);color:var(--accent);font-weight:500;filter:drop-shadow(0 1px 2px #001c471a)}
         svg{fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round;width:1.25em;height:1.25em}
       }
     }
@@ -94,18 +97,18 @@
     mask-image:linear-gradient(to right,transparent,#000 30%);
   }
   .client-foot{
-    gap:2.6cqw;
-    min-height:clamp(36px,min(4.75cqw,6.3vh),72px);
-    font-size:clamp(12px,1.55cqw,24px);
+    gap:2.2cqw;
+    min-height:clamp(32px,min(3.4cqw,4.6vh),42px);
+    font-size:clamp(11.5px,.98cqw,13.5px);
     border-top:1px solid var(--stroke);color:var(--muted);
-    b{font-weight:600;color:var(--accent);font-size:1.2em}
+    b{font-weight:500;color:var(--accent);font-size:1.08em}
     >span:nth-child(2) b{color:var(--down)}
     >span:last-child:nth-child(2){margin-left:auto}
   }
   .base-page{
     background:color-mix(in srgb,var(--paper) 78%,transparent);
-    >header{flex-basis:54px;background:color-mix(in srgb,var(--surface) 78%,transparent);border-bottom-color:var(--stroke);color:var(--ink);gap:10px}
-    >header>.MuiTypography-root{font-size:17px;font-weight:650;color:var(--ink)}
+    >header{flex-basis:50px;background:color-mix(in srgb,var(--surface) 78%,transparent);border-bottom-color:var(--stroke);color:var(--ink);gap:10px}
+    >header>.MuiTypography-root{font-size:15.5px;font-weight:500;color:var(--ink)}
     .base-container{min-height:0}
     .base-container,.base-container>section{background-color:transparent!important}
     .MuiPaper-root{border-radius:10px;background-color:color-mix(in srgb,var(--surface) 88%,transparent);border:1px solid var(--stroke)}
@@ -117,7 +120,7 @@
   }
   .client-toolbox{
     margin:auto;padding:0;box-sizing:border-box;border:1px solid var(--stroke);border-radius:15px;
-    color:var(--ink);background:var(--surface);font:14px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif;
+    color:var(--ink);background:var(--surface);font:400 13.5px/1.55 var(--font-soft);
     width:min(580px,94vw);max-height:90vh;
     &::backdrop{background:#091c3855;backdrop-filter:blur(5px)}
     .tools-content{padding:18px 22px}
@@ -125,11 +128,11 @@
     button:hover:not(:disabled),a:hover,a.active{background:var(--hover);color:var(--accent)}
     button:disabled{opacity:.5;cursor:default}
     .tools-heading{display:flex;align-items:center;gap:12px;margin-bottom:14px}
-    .tools-heading strong{font-size:19px;font-weight:650}
-    .tools-close{margin-left:auto;font-size:22px;line-height:1;color:var(--muted)}
+    .tools-heading strong{font-size:16px;font-weight:500}
+    .tools-close{margin-left:auto;font-size:20px;line-height:1;color:var(--muted)}
     .tools-pages{
       padding:0;margin:0;list-style:none;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;
-      a,button{height:100%;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;width:100%;padding:11px 5px;border:1px solid var(--stroke);border-radius:9px;font-weight:550;overflow-wrap:anywhere;text-align:center}
+      a,button{height:100%;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;width:100%;padding:11px 5px;border:1px solid var(--stroke);border-radius:9px;font-weight:400;overflow-wrap:anywhere;text-align:center}
       svg{width:22px;height:22px;color:var(--accent)}
       button{cursor:grab;touch-action:none}
     }
