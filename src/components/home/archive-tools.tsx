@@ -336,7 +336,7 @@ export function ArchiveTools({
   const fileRef = useRef<HTMLInputElement>(null)
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState('')
-  const [sortByLatest, setSortByLatest] = useState(true)
+  const [sortByLatest, setSortByLatest] = useState(false)
   const [onlyUnfavorited, setOnlyUnfavorited] = useState(false)
   const [roundKeys, setRoundKeys] = useState<string[] | null>(null)
   const search = query.trim().toLowerCase()
@@ -360,9 +360,11 @@ export function ArchiveTools({
       .sort((a, b) =>
         sortByLatest
           ? (b.measured || '').localeCompare(a.measured || '') ||
+            (a.risk ?? 101) - (b.risk ?? 101) ||
             (b.speed ?? -1) - (a.speed ?? -1)
           : (a.risk ?? 101) - (b.risk ?? 101) ||
-            (b.speed ?? -1) - (a.speed ?? -1),
+            (b.speed ?? -1) - (a.speed ?? -1) ||
+            (a.delay ?? Infinity) - (b.delay ?? Infinity),
       )
     return (
       <div className="line-home tool-history">
@@ -384,7 +386,7 @@ export function ArchiveTools({
                 onChange={(event) => setQuery(event.target.value)}
               />
               <button type="button" onClick={() => setSortByLatest((v) => !v)}>
-                {sortByLatest ? '最新通过优先' : '风险与速度'}
+                {sortByLatest ? '最新通过优先' : 'IP 纯净度优先'}
               </button>
               <button
                 type="button"
@@ -521,7 +523,7 @@ export function ArchiveTools({
         onOpenRecent={(keys) => {
           setSelected('')
           setQuery('')
-          setSortByLatest(true)
+          setSortByLatest(false)
           setRoundKeys(keys.length ? keys : null)
           openLibrary()
         }}
