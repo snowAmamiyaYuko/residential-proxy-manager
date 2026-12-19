@@ -20,6 +20,7 @@ target
 
 # Local subscription state, private profiles and credentials
 /state/
+/standalone-client/state/
 **/subscription-service/state/
 .env
 .env.*

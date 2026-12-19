@@ -1,0 +1,1452 @@
+'use strict'
+
+const http = require('node:http')
+const tls = require('node:tls')
+const net = require('node:net')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const crypto = require('node:crypto')
+const { once } = require('node:events')
+const { spawn, execFileSync } = require('node:child_process')
+
+const {
+  getSystemProxy,
+  setSystemProxy,
+  restoreSystemProxy,
+} = require('./sysproxy.cjs')
+const {
+  DEFAULT_CLASH_VERGE_DIR,
+  importClashVergeProfiles,
+} = require('./import-clash.cjs')
+
+const REPO_ROOT = path.resolve(__dirname, '..', '..')
+const DEFAULT_MIHOMO =
+  'C:\\Users\\AmamiyaYuko\\Documents\\Codex\\2026-11-23\\markdown-1-c-users-amamiyayuko-documents\\outputs\\OpenVPN-Portable\\subscription-service\\state\\core\\openvpn-subscription-mihomo.exe'
+const DEFAULT_DIST_DIR = path.join(REPO_ROOT, 'dist')
+const JS_YAML_PATH = path.join(
+  REPO_ROOT,
+  'node_modules',
+  'js-yaml',
+  'dist',
+  'js-yaml.mjs',
+)
+const COMPOSER_PATH = path.join(
+  REPO_ROOT,
+  'src',
+  'services',
+  'profile-composer.ts',
+)
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.jpg': 'image/jpeg',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.ico': 'image/x-icon',
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+async function isPortFree(port) {
+  return new Promise((resolve) => {
+    const s = net.createServer()
+    s.once('error', () => resolve(false))
+    s.once('listening', () => {
+      s.close(() => resolve(true))
+    })
+    s.listen(port, '127.0.0.1')
+  })
+}
+
+async function freePort(preferredList = []) {
+  for (const p of preferredList) {
+    if (Number.isInteger(p) && p > 0 && p < 65536 && (await isPortFree(p))) {
+      return p
+    }
+  }
+  const s = net.createServer()
+  s.listen(0, '127.0.0.1')
+  await once(s, 'listening')
+  const { port } = s.address()
+  s.close()
+  await once(s, 'close')
+  return port
+}
+
+function findDesktopAppHost() {
+  const candidates = [
+    path.join(
+      process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
+      'Microsoft',
+      'Edge',
+      'Application',
+      'msedge.exe',
+    ),
+    path.join(
+      process.env.ProgramFiles || 'C:\\Program Files',
+      'Microsoft',
+      'Edge',
+      'Application',
+      'msedge.exe',
+    ),
+    path.join(
+      process.env.ProgramFiles || 'C:\\Program Files',
+      'Google',
+      'Chrome',
+      'Application',
+      'chrome.exe',
+    ),
+    path.join(
+      process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
+      'Google',
+      'Chrome',
+      'Application',
+      'chrome.exe',
+    ),
+  ]
+  return candidates.find((p) => fs.existsSync(p)) || ''
+}
+
+function parseArgs(argv) {
+  const rootDir = path.resolve(__dirname, '..')
+  const opts = {
+    stateDir: path.join(rootDir, 'state'),
+    clashDir: DEFAULT_CLASH_VERGE_DIR,
+    mihomo: process.env.MIHOMO_BIN || DEFAULT_MIHOMO,
+    distDir: process.env.UI_DIST_DIR || DEFAULT_DIST_DIR,
+    reimport: false,
+    noWindow: false,
+    noSysProxy: false,
+    autoEnableSysProxy: false,
+  }
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--reimport') opts.reimport = true
+    else if (argv[i] === '--no-window') opts.noWindow = true
+    else if (argv[i] === '--no-sysproxy') opts.noSysProxy = true
+    else if (argv[i] === '--auto-sysproxy') opts.autoEnableSysProxy = true
+    else if (argv[i] === '--state' && argv[i + 1]) opts.stateDir = argv[++i]
+    else if (argv[i] === '--clash-dir' && argv[i + 1]) opts.clashDir = argv[++i]
+  }
+  return opts
+}
+
+async function mihomoRequest(apiPort, secret, method, urlPath, body) {
+  const payload = body !== undefined ? JSON.stringify(body) : undefined
+  const res = await fetch(`http://127.0.0.1:${apiPort}${urlPath}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${secret}`,
+      ...(payload !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    },
+    body: payload,
+    signal: AbortSignal.timeout(15000),
+  })
+  const text = await res.text()
+  if (!res.ok) {
+    throw new Error(
+      `Mihomo ${method} ${urlPath} failed (${res.status}): ${text}`,
+    )
+  }
+  if (!text) return null
+  try {
+    return JSON.parse(text)
+  } catch {
+    return text
+  }
+}
+
+function applyRuntimeOverrides(
+  baseObj,
+  { apiPort, mixedPort, secret, mode, proxyChains },
+) {
+  const cfg = structuredClone(baseObj)
+  cfg['mixed-port'] = mixedPort
+  cfg['allow-lan'] = false
+  cfg.mode = mode || cfg.mode || 'rule'
+  cfg['log-level'] = cfg['log-level'] || 'info'
+  cfg['external-controller'] = `127.0.0.1:${apiPort}`
+  cfg.secret = secret
+  // Strip Clash Verge named pipes, TLS controller, TUN, and legacy ports to guarantee zero collision
+  delete cfg['external-controller-pipe']
+  delete cfg['external-controller-unix']
+  delete cfg['external-controller-tls']
+  delete cfg.tun
+  delete cfg.port
+  delete cfg['socks-port']
+  delete cfg['redir-port']
+  delete cfg['tproxy-port']
+  delete cfg['external-ui']
+
+  cfg.proxies = Array.isArray(cfg.proxies) ? cfg.proxies : []
+  cfg['proxy-groups'] = Array.isArray(cfg['proxy-groups'])
+    ? cfg['proxy-groups']
+    : []
+
+  const byName = new Map(cfg.proxies.map((p) => [p.name, p]))
+  const groupByName = new Map(cfg['proxy-groups'].map((g) => [g.name, g]))
+
+  for (const [groupName, chain] of Object.entries(proxyChains || {})) {
+    if (!chain || !Array.isArray(chain.nodes) || chain.nodes.length < 2)
+      continue
+    const [frontName, exitName] = chain.nodes
+    const exitBase = byName.get(exitName)
+    if (!exitBase) continue
+    if (!byName.has(chain.name)) {
+      const chainedNode = {
+        ...structuredClone(exitBase),
+        name: chain.name,
+        'dialer-proxy': frontName,
+      }
+      cfg.proxies.push(chainedNode)
+      byName.set(chain.name, chainedNode)
+    }
+    const group = groupByName.get(groupName)
+    if (
+      group &&
+      Array.isArray(group.proxies) &&
+      !group.proxies.includes(chain.name)
+    ) {
+      group.proxies.unshift(chain.name)
+    }
+  }
+  return cfg
+}
+
+function transformProxiesToView(rawProxies) {
+  const entries = rawProxies?.proxies || {}
+  const groupTypes = new Set([
+    'Selector',
+    'URLTest',
+    'Fallback',
+    'LoadBalance',
+    'Relay',
+  ])
+  const records = {}
+  const groups = []
+  let globalGroup = null
+  const standalone = []
+
+  for (const [name, item] of Object.entries(entries)) {
+    if (!item || typeof item !== 'object') continue
+    if (groupTypes.has(item.type)) {
+      const members = (item.all || []).map((memberName) => {
+        const target = entries[memberName]
+        if (target && groupTypes.has(target.type)) {
+          return { kind: 'group', name: memberName }
+        }
+        return { kind: 'node', recordId: `rec:${memberName}`, name: memberName }
+      })
+      const g = {
+        name,
+        type: item.type,
+        members,
+        history: Array.isArray(item.history) ? item.history : [],
+        now: item.now || '',
+        fixed: item.fixed || undefined,
+      }
+      if (name === 'GLOBAL') globalGroup = g
+      else groups.push(g)
+    } else {
+      const recordId = `rec:${name}`
+      records[recordId] = {
+        recordId,
+        name,
+        type: item.type || 'Unknown',
+        history: Array.isArray(item.history) ? item.history : [],
+        source: { kind: 'core', proxyName: name },
+        udp: Boolean(item.udp),
+      }
+      if (
+        !['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE'].includes(
+          name,
+        )
+      ) {
+        standalone.push(recordId)
+      }
+    }
+  }
+
+  return {
+    schemaVersion: 1,
+    groups,
+    records,
+    standalone,
+    global: globalGroup,
+    providers: [],
+  }
+}
+
+function decodeChunkedBody(raw) {
+  let out = ''
+  let offset = 0
+  while (offset < raw.length) {
+    const lineEnd = raw.indexOf('\r\n', offset)
+    if (lineEnd === -1) break
+    const size = parseInt(raw.slice(offset, lineEnd).split(';')[0].trim(), 16)
+    if (!Number.isFinite(size) || size <= 0) break
+    const start = lineEnd + 2
+    out += raw.slice(start, start + size)
+    offset = start + size + 2
+  }
+  return out
+}
+
+function httpsGetJsonViaProxy(proxyPort, authHeader, host, reqPath, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let tlsSock = null
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try {
+        tlsSock?.destroy()
+      } catch {}
+      reject(new Error(`Probe timeout for ${host}`))
+    }, timeoutMs)
+
+    const finish = (err, val) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      try {
+        tlsSock?.destroy()
+      } catch {}
+      if (err) reject(err)
+      else resolve(val)
+    }
+
+    const req = http.request({
+      host: '127.0.0.1',
+      port: proxyPort,
+      method: 'CONNECT',
+      path: `${host}:443`,
+      headers: {
+        Host: `${host}:443`,
+        'Proxy-Authorization': authHeader,
+      },
+    })
+    req.on('error', (err) => finish(err))
+    req.on('connect', (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy()
+        return finish(new Error(`CONNECT failed: ${res.statusCode}`))
+      }
+      tlsSock = tls.connect({ socket, servername: host }, () => {
+        tlsSock.write(
+          `GET ${reqPath} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: ProxyManager/2.6\r\nAccept: application/json\r\nConnection: close\r\n\r\n`,
+        )
+      })
+      let raw = ''
+      tlsSock.setEncoding('utf8')
+      tlsSock.on('data', (chunk) => {
+        if (raw.length < 65536) raw += chunk
+      })
+      tlsSock.on('error', (err) => finish(err))
+      tlsSock.on('end', () => {
+        const sep = raw.indexOf('\r\n\r\n')
+        if (sep === -1) return finish(new Error('Invalid HTTP response'))
+        const head = raw.slice(0, sep)
+        let body = raw.slice(sep + 4)
+        if (/transfer-encoding:\s*chunked/i.test(head)) {
+          body = decodeChunkedBody(body)
+        }
+        try {
+          const parsed = JSON.parse(body.trim())
+          if (typeof parsed?.ip === 'string' && net.isIP(parsed.ip.trim())) {
+            return finish(null, parsed.ip.trim())
+          }
+          return finish(new Error('No valid ip field in response'))
+        } catch (err) {
+          return finish(err)
+        }
+      })
+    })
+    req.end()
+  })
+}
+
+async function queryPublicIpThroughProbe(proxyPort, authHeader) {
+  const endpoints = [
+    { host: 'my.ippure.com', path: '/v1/info' },
+    { host: 'api.ipify.org', path: '/?format=json' },
+  ]
+  for (const ep of endpoints) {
+    try {
+      const ip = await httpsGetJsonViaProxy(
+        proxyPort,
+        authHeader,
+        ep.host,
+        ep.path,
+        9000,
+      )
+      if (ip) return ip
+    } catch {}
+  }
+  return ''
+}
+
+function buildDesktopClientScript() {
+  return `(() => {
+  const view = { label: 'main' };
+  let cbIndex = 0;
+  document.title = '代理管理';
+  try {
+    const es = new EventSource('/__window_alive');
+    window.addEventListener('beforeunload', () => es.close());
+  } catch {}
+  async function callBridge(cmd, args) {
+    const res = await fetch('/__ipc', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cmd, args: args ?? {} }),
+    });
+    const data = await res.json();
+    if (!res.ok || data.error) {
+      throw new Error(data.error || ('IPC failed: ' + cmd));
+    }
+    return data.result;
+  }
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: view, currentWebview: view },
+    transformCallback: () => ++cbIndex,
+    unregisterCallback() {},
+    convertFileSrc: () => '',
+    invoke: async (cmd, args) => {
+      if (cmd === 'plugin:event|listen') return ++cbIndex;
+      if (cmd === 'plugin:event|unlisten') return null;
+      if (
+        cmd === 'plugin:mihomo|ws_traffic' ||
+        cmd === 'plugin:mihomo|ws_connections_count' ||
+        cmd === 'plugin:mihomo|ws_connections' ||
+        cmd === 'plugin:mihomo|ws_logs'
+      ) {
+        const kind = cmd.endsWith('traffic')
+          ? 'traffic'
+          : cmd.endsWith('ws_connections_count')
+            ? 'connections_count'
+            : cmd.endsWith('ws_connections')
+              ? 'connections'
+              : 'logs';
+        const poll = async () => {
+          try {
+            const payload = await callBridge('__live_metrics', { kind });
+            if (payload !== null) args?.onMessage?.onmessage?.(payload);
+          } catch {}
+        };
+        poll();
+        const timer = setInterval(poll, 1200);
+        return timer;
+      }
+      return callBridge(cmd, args);
+    },
+  };
+})();`
+}
+
+async function startDesktopClient(options = {}) {
+  const opts = { ...parseArgs([]), ...options }
+  if (!fs.existsSync(opts.mihomo)) {
+    throw new Error(`找不到独立 Mihomo 内核: ${opts.mihomo}`)
+  }
+  if (!fs.existsSync(opts.distDir)) {
+    throw new Error(`找不到前端构建目录: ${opts.distDir}`)
+  }
+
+  const yamlLib = await import('file:///' + JS_YAML_PATH.replace(/\\/g, '/'))
+  const composerLib = await import(
+    'file:///' + COMPOSER_PATH.replace(/\\/g, '/')
+  )
+
+  const stateDir = path.resolve(opts.stateDir)
+  const coreHome = path.join(stateDir, 'core-home')
+  const profilesDir = path.join(stateDir, 'profiles')
+  fs.mkdirSync(coreHome, { recursive: true })
+  fs.mkdirSync(profilesDir, { recursive: true })
+
+  function validateYamlWithRealMihomo(yamlText) {
+    const parsed = composerLib.parseProfileYaml(yamlText)
+    const safeObj = applyRuntimeOverrides(parsed, {
+      apiPort: 0,
+      mixedPort: 0,
+      secret: 'check',
+      mode: parsed.mode || 'rule',
+      proxyChains: {},
+    })
+    delete safeObj['external-controller']
+    delete safeObj.secret
+    const checkFile = path.join(coreHome, `check-${crypto.randomUUID()}.yaml`)
+    try {
+      fs.writeFileSync(
+        checkFile,
+        yamlLib.dump(safeObj, { lineWidth: -1, noRefs: true }),
+        'utf8',
+      )
+      execFileSync(opts.mihomo, ['-t', '-d', coreHome, '-f', checkFile], {
+        windowsHide: true,
+        stdio: 'pipe',
+      })
+    } catch (err) {
+      const detail =
+        err?.stdout?.toString('utf8') ||
+        err?.stderr?.toString('utf8') ||
+        err.message
+      throw new Error(`Mihomo -t 校验失败: ${detail.trim()}`)
+    } finally {
+      fs.rmSync(checkFile, { force: true })
+    }
+    return parsed
+  }
+
+  // First-run or --reimport: read-only import from user's Clash Verge directory
+  const registryFile = path.join(stateDir, 'profiles.json')
+  let preferredMixedPort = 7897
+  let importedInfo = null
+  if (opts.reimport || !fs.existsSync(registryFile)) {
+    if (fs.existsSync(opts.clashDir)) {
+      importedInfo = importClashVergeProfiles({
+        sourceDir: opts.clashDir,
+        stateDir,
+        yamlLib,
+        validateYaml: validateYamlWithRealMihomo,
+      })
+      preferredMixedPort = importedInfo.mixedPort || 7897
+    }
+  }
+
+  let profilesRegistry = { current: '', items: [] }
+  if (fs.existsSync(registryFile)) {
+    profilesRegistry = JSON.parse(fs.readFileSync(registryFile, 'utf8'))
+  }
+  if (!profilesRegistry.items.length) {
+    // Fallback minimal valid profile if no Clash Verge directory existed
+    const fallbackUid = 'default-direct'
+    const fallbackYaml = yamlLib.dump(
+      {
+        mode: 'rule',
+        'log-level': 'info',
+        proxies: [],
+        'proxy-groups': [
+          { name: 'Proxies', type: 'select', proxies: ['DIRECT'] },
+        ],
+        rules: ['MATCH,Proxies'],
+      },
+      { lineWidth: -1, noRefs: true },
+    )
+    fs.writeFileSync(
+      path.join(profilesDir, `${fallbackUid}.yaml`),
+      fallbackYaml,
+      'utf8',
+    )
+    profilesRegistry = {
+      current: fallbackUid,
+      items: [
+        {
+          uid: fallbackUid,
+          type: 'local',
+          name: '空白默认配置',
+          desc: '未检测到 Clash 配置，请在订阅页导入',
+          file: `${fallbackUid}.yaml`,
+          updated: Math.floor(Date.now() / 1000),
+          proxy_chains: {},
+        },
+      ],
+    }
+    fs.writeFileSync(
+      registryFile,
+      JSON.stringify(profilesRegistry, null, 2),
+      'utf8',
+    )
+  }
+
+  const vergeFile = path.join(stateDir, 'verge.json')
+  let savedVerge = {}
+  if (fs.existsSync(vergeFile)) {
+    try {
+      savedVerge = JSON.parse(fs.readFileSync(vergeFile, 'utf8'))
+    } catch {}
+  }
+
+  const initialSysProxySnapshot = opts.noSysProxy ? null : getSystemProxy()
+  let weTouchedSysProxy = false
+
+  const mixedPort = await freePort([
+    savedVerge.mixed_port || preferredMixedPort,
+    7897,
+    7898,
+    17897,
+  ])
+  const apiPort = await freePort()
+  const uiPort = await freePort()
+  const secret = crypto.randomUUID()
+  const configPath = path.join(coreHome, 'runtime-config.yaml')
+
+  const state = {
+    vergeConfig: {
+      language: savedVerge.language || 'zh',
+      theme_mode: savedVerge.theme_mode || 'light',
+      enable_system_proxy: false,
+      enable_tun_mode: false,
+      traffic_graph: false,
+      enable_memory_usage: false,
+      home_cards: { mode: true, network: true, profile: true, traffic: true },
+      mixed_port: mixedPort,
+    },
+    profiles: profilesRegistry,
+    startedAt: Date.now(),
+    mode: savedVerge.mode || 'rule',
+    coreLogs: [],
+    latestTraffic: { up: 0, down: 0, upTotal: 0, downTotal: 0 },
+    activeConfigObj: null,
+  }
+
+  function persistRegistry() {
+    fs.writeFileSync(
+      registryFile,
+      JSON.stringify(state.profiles, null, 2),
+      'utf8',
+    )
+  }
+
+  function persistVerge() {
+    fs.writeFileSync(
+      vergeFile,
+      JSON.stringify(
+        {
+          language: state.vergeConfig.language,
+          theme_mode: state.vergeConfig.theme_mode,
+          mixed_port: mixedPort,
+          mode: state.mode,
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+  }
+
+  function readProfileYamlByUid(uid) {
+    const item = state.profiles.items.find((i) => i.uid === uid)
+    if (!item || !item.file) {
+      throw new Error(`找不到订阅: ${uid}`)
+    }
+    const p = path.join(profilesDir, item.file)
+    if (!fs.existsSync(p)) {
+      throw new Error(`找不到订阅文件: ${item.file}`)
+    }
+    return fs.readFileSync(p, 'utf8')
+  }
+
+  function writeActiveConfig() {
+    const uid = state.profiles.current || state.profiles.items[0]?.uid
+    const profileItem = state.profiles.items.find((i) => i.uid === uid)
+    const rawYaml = readProfileYamlByUid(uid)
+    const parsed = composerLib.parseProfileYaml(rawYaml)
+    const rendered = applyRuntimeOverrides(parsed, {
+      apiPort,
+      mixedPort,
+      secret,
+      mode: state.mode,
+      proxyChains: profileItem?.proxy_chains || {},
+    })
+    const renderedYaml = yamlLib.dump(rendered, { lineWidth: -1, noRefs: true })
+    fs.writeFileSync(configPath, renderedYaml, 'utf8')
+    state.activeConfigObj = rendered
+    return rendered
+  }
+
+  writeActiveConfig()
+  execFileSync(opts.mihomo, ['-t', '-d', coreHome, '-f', configPath], {
+    windowsHide: true,
+    stdio: 'pipe',
+  })
+
+  const core = spawn(opts.mihomo, ['-d', coreHome, '-f', configPath], {
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+
+  const pushLog = (line) => {
+    const trimmed = line.trim()
+    if (!trimmed) return
+    state.coreLogs.push(trimmed)
+    if (state.coreLogs.length > 300) state.coreLogs.shift()
+  }
+  core.stdout.on('data', (chunk) => {
+    chunk.toString('utf8').split(/\r?\n/).forEach(pushLog)
+  })
+  core.stderr.on('data', (chunk) => {
+    chunk.toString('utf8').split(/\r?\n/).forEach(pushLog)
+  })
+
+  let ready = false
+  for (let i = 0; i < 80; i++) {
+    try {
+      await mihomoRequest(apiPort, secret, 'GET', '/version')
+      ready = true
+      break
+    } catch {
+      await sleep(100)
+    }
+  }
+  if (!ready) {
+    core.kill()
+    throw new Error('独立 Mihomo 内核启动超时。')
+  }
+
+  const versionInfo = await mihomoRequest(apiPort, secret, 'GET', '/version')
+
+  // Restore saved group selections / active chains on startup
+  async function restoreActiveSelections() {
+    const currentItem = state.profiles.items.find(
+      (i) => i.uid === state.profiles.current,
+    )
+    if (!currentItem) return
+    if (Array.isArray(currentItem.selected)) {
+      for (const sel of currentItem.selected) {
+        if (sel?.name && sel?.now) {
+          await mihomoRequest(
+            apiPort,
+            secret,
+            'PUT',
+            `/proxies/${encodeURIComponent(sel.name)}`,
+            { name: sel.now },
+          ).catch(() => {})
+        }
+      }
+    }
+    for (const [groupName, chain] of Object.entries(
+      currentItem.proxy_chains || {},
+    )) {
+      if (chain?.name) {
+        await mihomoRequest(
+          apiPort,
+          secret,
+          'PUT',
+          `/proxies/${encodeURIComponent(groupName)}`,
+          { name: chain.name },
+        ).catch(() => {})
+      }
+    }
+  }
+  await restoreActiveSelections()
+
+  // Live streaming /traffic reader from real Mihomo
+  let trafficStreamReq = null
+  function startTrafficStream() {
+    trafficStreamReq = http.request(
+      {
+        host: '127.0.0.1',
+        port: apiPort,
+        path: '/traffic',
+        headers: { Authorization: `Bearer ${secret}` },
+      },
+      (res) => {
+        let buf = ''
+        res.setEncoding('utf8')
+        res.on('data', (chunk) => {
+          buf += chunk
+          let idx
+          while ((idx = buf.indexOf('\n')) !== -1) {
+            const line = buf.slice(0, idx).trim()
+            buf = buf.slice(idx + 1)
+            if (!line) continue
+            try {
+              const parsed = JSON.parse(line)
+              state.latestTraffic.up = Number(parsed.up || 0)
+              state.latestTraffic.down = Number(parsed.down || 0)
+            } catch {}
+          }
+        })
+      },
+    )
+    trafficStreamReq.on('error', () => {})
+    trafficStreamReq.end()
+  }
+  startTrafficStream()
+
+  async function reloadCoreConfig() {
+    writeActiveConfig()
+    execFileSync(opts.mihomo, ['-t', '-d', coreHome, '-f', configPath], {
+      windowsHide: true,
+      stdio: 'pipe',
+    })
+    await mihomoRequest(apiPort, secret, 'PUT', '/configs?force=true', {
+      path: configPath,
+    })
+    await restoreActiveSelections()
+  }
+
+  // Real dual-hop exit IP probing with generation cancellation
+  let probeGeneration = 0
+  let activeProbeChild = null
+
+  async function runRealDualHopProbe(nodes) {
+    if (!Array.isArray(nodes) || nodes.length === 0) return []
+    const gen = ++probeGeneration
+    if (activeProbeChild && activeProbeChild.exitCode === null) {
+      try {
+        activeProbeChild.kill()
+      } catch {}
+    }
+
+    const activeCfg = state.activeConfigObj || {}
+    const byName = new Map((activeCfg.proxies || []).map((p) => [p.name, p]))
+    const selected = nodes.slice(0, 2)
+    const ports = []
+    for (let i = 0; i < selected.length; i++) ports.push(await freePort())
+
+    const password = crypto.randomUUID()
+    const authHeader =
+      'Basic ' + Buffer.from(`probe:${password}`).toString('base64')
+    const probeProxies = []
+    const listeners = []
+
+    const firstNode = byName.get(selected[0])
+    let useProviders = false
+
+    if (firstNode) {
+      probeProxies.push({
+        ...structuredClone(firstNode),
+        name: 'hop-0',
+      })
+      listeners.push({
+        name: 'input-0',
+        type: 'mixed',
+        listen: '127.0.0.1',
+        port: ports[0],
+        proxy: 'hop-0',
+      })
+    } else {
+      // Node comes from proxy-providers in active config
+      useProviders = true
+      listeners.push({
+        name: 'input-0',
+        type: 'mixed',
+        listen: '127.0.0.1',
+        port: ports[0],
+        proxy: selected[0],
+      })
+    }
+
+    if (selected.length > 1) {
+      const secondNode = byName.get(selected[1])
+      if (secondNode) {
+        probeProxies.push({
+          ...structuredClone(secondNode),
+          name: 'hop-1',
+          'dialer-proxy': firstNode ? 'hop-0' : selected[0],
+        })
+        listeners.push({
+          name: 'input-1',
+          type: 'mixed',
+          listen: '127.0.0.1',
+          port: ports[1],
+          proxy: 'hop-1',
+        })
+      } else {
+        useProviders = true
+        listeners.push({
+          name: 'input-1',
+          type: 'mixed',
+          listen: '127.0.0.1',
+          port: ports[1],
+          proxy: selected[1],
+        })
+      }
+    }
+
+    const entryDns = composerLib.extractEntryDns(activeCfg)
+    const probeCfg = {
+      'allow-lan': false,
+      mode: 'rule',
+      'log-level': 'error',
+      authentication: [`probe:${password}`],
+      ...(entryDns ? { dns: entryDns } : {}),
+      ...(useProviders && activeCfg['proxy-providers']
+        ? { 'proxy-providers': structuredClone(activeCfg['proxy-providers']) }
+        : {}),
+      listeners,
+      proxies: probeProxies,
+      rules: ['MATCH,REJECT'],
+    }
+
+    const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-probe-'))
+    // Copy provider/geo files if needed for provider-backed probes
+    for (const f of ['ASN.mmdb', 'Country.mmdb', 'geoip.dat', 'geosite.dat']) {
+      const s = path.join(coreHome, f)
+      if (fs.existsSync(s)) fs.copyFileSync(s, path.join(probeDir, f))
+    }
+
+    const child = spawn(opts.mihomo, ['-d', probeDir, '-f', '-'], {
+      windowsHide: true,
+      stdio: ['pipe', 'ignore', 'pipe'],
+    })
+    activeProbeChild = child
+    child.stdin.end(JSON.stringify(probeCfg))
+
+    try {
+      for (let i = 0; i < 45; i++) {
+        if (gen !== probeGeneration) return []
+        const sock = net.connect(ports[0], '127.0.0.1')
+        try {
+          await once(sock, 'connect')
+          sock.destroy()
+          break
+        } catch {
+          sock.destroy()
+          await sleep(80)
+        }
+      }
+      if (gen !== probeGeneration) return []
+      const results = await Promise.all(
+        ports.map((p) => queryPublicIpThroughProbe(p, authHeader)),
+      )
+      return gen === probeGeneration ? results : []
+    } finally {
+      if (child.exitCode === null) {
+        child.kill()
+        await once(child, 'close').catch(() => {})
+      }
+      if (activeProbeChild === child) activeProbeChild = null
+      fs.rmSync(probeDir, { recursive: true, force: true, maxRetries: 3 })
+    }
+  }
+
+  function applySysProxyToggle(enable) {
+    if (opts.noSysProxy) {
+      state.vergeConfig.enable_system_proxy = Boolean(enable)
+      return
+    }
+    setSystemProxy(Boolean(enable), `127.0.0.1:${mixedPort}`)
+    weTouchedSysProxy = true
+    state.vergeConfig.enable_system_proxy = Boolean(enable)
+  }
+
+  if (opts.autoEnableSysProxy && !opts.noSysProxy) {
+    applySysProxyToggle(true)
+  }
+
+  async function handleIpc(cmd, args) {
+    switch (cmd) {
+      case '__live_metrics': {
+        if (args.kind === 'logs') return null
+        const conns = await mihomoRequest(
+          apiPort,
+          secret,
+          'GET',
+          '/connections',
+        )
+        if (args.kind === 'connections_count') {
+          return {
+            count: Array.isArray(conns?.connections)
+              ? conns.connections.length
+              : 0,
+          }
+        }
+        if (args.kind === 'connections') {
+          return conns || { downloadTotal: 0, uploadTotal: 0, connections: [] }
+        }
+        return {
+          up: state.latestTraffic.up,
+          down: state.latestTraffic.down,
+          upTotal: Number(conns?.uploadTotal || 0),
+          downTotal: Number(conns?.downloadTotal || 0),
+        }
+      }
+      case 'get_verge_config':
+        return structuredClone(state.vergeConfig)
+      case 'patch_verge_config': {
+        const payload = args?.payload || {}
+        if ('enable_system_proxy' in payload) {
+          applySysProxyToggle(Boolean(payload.enable_system_proxy))
+        }
+        if ('theme_mode' in payload) {
+          state.vergeConfig.theme_mode = payload.theme_mode
+        }
+        if ('language' in payload) {
+          state.vergeConfig.language = payload.language
+        }
+        if ('enable_tun_mode' in payload) {
+          // Keep TUN off in non-service standalone mode to avoid broken elevated errors
+          state.vergeConfig.enable_tun_mode = false
+        }
+        Object.assign(state.vergeConfig, {
+          ...payload,
+          enable_tun_mode: false,
+          mixed_port: mixedPort,
+        })
+        persistVerge()
+        return null
+      }
+      case 'get_runtime_state':
+        return {
+          mode: 'Sidecar',
+          service: 'running',
+          isAdmin: false,
+          sidecarAllowed: true,
+          serviceUsable: true,
+          tunCapable: false,
+        }
+      case 'get_pending_failures':
+      case 'list_local_backup':
+      case 'get_unlock_items':
+        return []
+      case 'get_profiles':
+        return structuredClone(state.profiles)
+      case 'read_profile_file':
+        return readProfileYamlByUid(args.index)
+      case 'create_profile': {
+        const item = args.item || {}
+        const yamlText =
+          typeof args.fileData === 'string' && args.fileData.trim()
+            ? args.fileData
+            : readProfileYamlByUid(state.profiles.current)
+        validateYamlWithRealMihomo(yamlText)
+        const uid = `local-${crypto.randomBytes(4).toString('hex')}`
+        const fileName = `${uid}.yaml`
+        fs.writeFileSync(path.join(profilesDir, fileName), yamlText, 'utf8')
+        state.profiles.items.push({
+          uid,
+          type: item.type || 'local',
+          name: item.name || '本地订阅',
+          desc: item.desc || '',
+          file: fileName,
+          updated: Math.floor(Date.now() / 1000),
+          proxy_chains: {},
+        })
+        persistRegistry()
+        return null
+      }
+      case 'save_profile_file': {
+        const yamlText = typeof args.fileData === 'string' ? args.fileData : ''
+        validateYamlWithRealMihomo(yamlText)
+        const target = state.profiles.items.find((i) => i.uid === args.index)
+        if (!target) throw new Error(`找不到订阅: ${args.index}`)
+        fs.writeFileSync(path.join(profilesDir, target.file), yamlText, 'utf8')
+        target.updated = Math.floor(Date.now() / 1000)
+        persistRegistry()
+        if (state.profiles.current === args.index) {
+          await reloadCoreConfig()
+        }
+        return { status: 'valid' }
+      }
+      case 'patch_profiles_config': {
+        const nextUid = args.profiles?.current
+        if (nextUid && state.profiles.items.some((i) => i.uid === nextUid)) {
+          state.profiles.current = nextUid
+          persistRegistry()
+          await reloadCoreConfig()
+        }
+        return { status: 'valid' }
+      }
+      case 'delete_profile': {
+        const target = state.profiles.items.find((i) => i.uid === args.index)
+        state.profiles.items = state.profiles.items.filter(
+          (i) => i.uid !== args.index,
+        )
+        if (target?.file) {
+          fs.rmSync(path.join(profilesDir, target.file), { force: true })
+        }
+        if (state.profiles.current === args.index && state.profiles.items[0]) {
+          state.profiles.current = state.profiles.items[0].uid
+          await reloadCoreConfig()
+        }
+        persistRegistry()
+        return null
+      }
+      case 'enhance_profiles':
+        await reloadCoreConfig()
+        return { status: 'valid' }
+      case 'get_runtime_yaml':
+        return fs.readFileSync(configPath, 'utf8')
+      case 'get_sys_proxy':
+      case 'get_system_proxy':
+        return {
+          enable: Boolean(state.vergeConfig.enable_system_proxy),
+          server: `127.0.0.1:${mixedPort}`,
+        }
+      case 'get_auto_proxy':
+        return { enable: false, url: '' }
+      case 'get_traffic_data':
+        return []
+      case 'get_proxy_view': {
+        const raw = await mihomoRequest(apiPort, secret, 'GET', '/proxies')
+        return transformProxiesToView(raw)
+      }
+      case 'switch_proxy_node': {
+        await mihomoRequest(
+          apiPort,
+          secret,
+          'PUT',
+          `/proxies/${encodeURIComponent(args.groupName)}`,
+          { name: args.proxyName },
+        )
+        const currentItem = state.profiles.items.find(
+          (i) => i.uid === state.profiles.current,
+        )
+        if (currentItem) {
+          const sel = Array.isArray(currentItem.selected)
+            ? currentItem.selected.filter((s) => s.name !== args.groupName)
+            : []
+          sel.push({ name: args.groupName, now: args.proxyName })
+          currentItem.selected = sel
+          persistRegistry()
+        }
+        return null
+      }
+      case 'set_proxy_chain': {
+        const groupName = (args.groupNames && args.groupNames[0]) || 'Proxies'
+        const currentItem = state.profiles.items.find(
+          (i) => i.uid === state.profiles.current,
+        )
+        const chains = (currentItem.proxy_chains ||= {})
+        if (args.action === 'delete') {
+          const prev = chains[groupName]?.previous
+          delete chains[groupName]
+          persistRegistry()
+          await reloadCoreConfig()
+          if (prev) {
+            await mihomoRequest(
+              apiPort,
+              secret,
+              'PUT',
+              `/proxies/${encodeURIComponent(groupName)}`,
+              { name: prev },
+            ).catch(() => {})
+          }
+          return args.groupNames || [groupName]
+        }
+        if (args.action?.connect) {
+          const nodes = args.action.connect
+          const rawBefore = await mihomoRequest(
+            apiPort,
+            secret,
+            'GET',
+            '/proxies',
+          )
+          const currentNow = rawBefore?.proxies?.[groupName]?.now || null
+          const routeName = `🔗 ${nodes.join(' → ')} 〔${groupName}〕`
+          chains[groupName] = {
+            name: routeName,
+            nodes,
+            previous: currentNow,
+          }
+          persistRegistry()
+          await reloadCoreConfig()
+          await mihomoRequest(
+            apiPort,
+            secret,
+            'PUT',
+            `/proxies/${encodeURIComponent(groupName)}`,
+            { name: routeName },
+          )
+          return []
+        }
+        return []
+      }
+      case 'plugin:mihomo|delay_proxy_by_name': {
+        const testUrl =
+          typeof args.url === 'string' && args.url
+            ? args.url
+            : 'https://cp.cloudflare.com/generate_204'
+        const timeout = Math.min(Number(args.timeout || 12000), 15000)
+        return mihomoRequest(
+          apiPort,
+          secret,
+          'GET',
+          `/proxies/${encodeURIComponent(args.proxyName)}/delay?url=${encodeURIComponent(testUrl)}&timeout=${timeout}`,
+        )
+      }
+      case 'measure_line_exits':
+        return runRealDualHopProbe(args.nodes)
+      case 'plugin:mihomo|get_rules':
+        return mihomoRequest(apiPort, secret, 'GET', '/rules')
+      case 'plugin:mihomo|get_connections':
+        return mihomoRequest(apiPort, secret, 'GET', '/connections')
+      case 'plugin:mihomo|close_all_connections':
+        return mihomoRequest(apiPort, secret, 'DELETE', '/connections')
+      case 'plugin:mihomo|close_connection':
+        return mihomoRequest(
+          apiPort,
+          secret,
+          'DELETE',
+          `/connections/${encodeURIComponent(args.id)}`,
+        )
+      case 'plugin:mihomo|get_base_config':
+        return mihomoRequest(apiPort, secret, 'GET', '/configs')
+      case 'get_runtime_config':
+        return state.activeConfigObj
+      case 'get_clash_mode': {
+        const cfg = await mihomoRequest(apiPort, secret, 'GET', '/configs')
+        return cfg?.mode || state.mode
+      }
+      case 'patch_clash_mode': {
+        const mode = typeof args?.payload === 'string' ? args.payload : 'rule'
+        state.mode = mode
+        persistVerge()
+        await mihomoRequest(apiPort, secret, 'PATCH', '/configs', { mode })
+        return null
+      }
+      case 'get_clash_info':
+        return {
+          mixed_port: mixedPort,
+          socks_port: 0,
+          port: 0,
+          server: `127.0.0.1:${apiPort}`,
+          secret: null,
+        }
+      case 'get_system_info':
+        return {
+          os: 'Windows',
+          arch: process.arch,
+          kernel: versionInfo?.version || 'mihomo',
+        }
+      case 'get_network_interfaces_info':
+        return []
+      case 'get_app_uptime':
+        return Date.now() - state.startedAt
+      case 'get_clash_logs':
+        return [...state.coreLogs]
+      case 'get_runtime_logs':
+        return {}
+      case 'plugin:window|is_visible':
+        return true
+      case 'plugin:window|is_decorated':
+      case 'plugin:window|is_maximized':
+        return false
+      case 'plugin:window|theme':
+        return state.vergeConfig.theme_mode
+      case 'plugin:window|scale_factor':
+        return 1
+      case 'plugin:app|version':
+        return '2.6.1-standalone'
+      default:
+        return null
+    }
+  }
+
+  const clientScript = buildDesktopClientScript()
+  let activeWindows = 0
+  let windowEverOpened = false
+  let closeTimer = null
+  let closed = false
+
+  async function shutdown() {
+    if (closed) return
+    closed = true
+    if (closeTimer) clearTimeout(closeTimer)
+    if (weTouchedSysProxy && !opts.noSysProxy) {
+      restoreSystemProxy(initialSysProxySnapshot)
+      weTouchedSysProxy = false
+    }
+    try {
+      trafficStreamReq?.destroy()
+    } catch {}
+    if (activeProbeChild && activeProbeChild.exitCode === null) {
+      try {
+        activeProbeChild.kill()
+      } catch {}
+    }
+    try {
+      server.close()
+    } catch {}
+    if (core.exitCode === null) {
+      core.kill()
+      await once(core, 'close').catch(() => {})
+    }
+  }
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const urlObj = new URL(req.url || '/', `http://127.0.0.1:${uiPort}`)
+      if (urlObj.pathname === '/__window_alive') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        })
+        res.write(': connected\n\n')
+        activeWindows++
+        windowEverOpened = true
+        if (closeTimer) {
+          clearTimeout(closeTimer)
+          closeTimer = null
+        }
+        const hb = setInterval(() => {
+          try {
+            res.write(': ping\n\n')
+          } catch {}
+        }, 15000)
+        req.on('close', () => {
+          clearInterval(hb)
+          activeWindows = Math.max(0, activeWindows - 1)
+          if (activeWindows === 0 && windowEverOpened && !opts.noWindow) {
+            closeTimer = setTimeout(async () => {
+              if (activeWindows === 0) {
+                console.log('窗口已关闭，正在恢复系统代理并停止 Mihomo 内核...')
+                await shutdown()
+                process.exit(0)
+              }
+            }, 2500)
+          }
+        })
+        return
+      }
+      if (urlObj.pathname === '/__health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            ok: true,
+            mihomoVersion: versionInfo?.version,
+            mixedPort,
+            apiPort,
+            profileCount: state.profiles.items.length,
+            currentProfile: state.profiles.current,
+          }),
+        )
+        return
+      }
+      if (urlObj.pathname === '/__desktop_bridge.js') {
+        res.writeHead(200, {
+          'Content-Type': 'application/javascript; charset=utf-8',
+        })
+        res.end(clientScript)
+        return
+      }
+      if (urlObj.pathname === '/__ipc' && req.method === 'POST') {
+        let raw = ''
+        for await (const chunk of req) raw += chunk
+        const body = JSON.parse(raw || '{}')
+        const result = await handleIpc(body.cmd, body.args)
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ result }))
+        return
+      }
+
+      let relPath = decodeURIComponent(urlObj.pathname)
+      if (relPath === '/' || !path.extname(relPath)) relPath = '/index.html'
+      const filePath = path.resolve(opts.distDir, '.' + relPath)
+      if (!filePath.startsWith(path.resolve(opts.distDir))) {
+        res.writeHead(403)
+        res.end('Forbidden')
+        return
+      }
+      if (!fs.existsSync(filePath)) {
+        res.writeHead(404)
+        res.end('Not found')
+        return
+      }
+      const ext = path.extname(filePath).toLowerCase()
+      if (relPath === '/index.html') {
+        let html = fs.readFileSync(filePath, 'utf8')
+        html = html.replace(
+          '<head>',
+          '<head><script src="/__desktop_bridge.js"></script>',
+        )
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end(html)
+        return
+      }
+      res.writeHead(200, {
+        'Content-Type': MIME[ext] || 'application/octet-stream',
+      })
+      fs.createReadStream(filePath).pipe(res)
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: err?.message || String(err) }))
+    }
+  })
+
+  server.listen(uiPort, '127.0.0.1')
+  await once(server, 'listening')
+
+  const uiUrl = `http://127.0.0.1:${uiPort}`
+  let appWindowProc = null
+
+  if (!opts.noWindow) {
+    const hostExe = findDesktopAppHost()
+    if (!hostExe) {
+      throw new Error('未找到 Microsoft Edge 或 Chrome，无法呼出独立应用窗口。')
+    }
+    const windowProfileDir = path.join(stateDir, 'window-profile')
+    fs.mkdirSync(windowProfileDir, { recursive: true })
+    appWindowProc = spawn(
+      hostExe,
+      [
+        `--app=${uiUrl}`,
+        `--user-data-dir=${windowProfileDir}`,
+        '--window-size=1280,760',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-features=msEdgeSidebarV2',
+      ],
+      { detached: false, stdio: 'ignore', windowsHide: false },
+    )
+    appWindowProc.on('exit', async () => {
+      if (!closed && activeWindows === 0) {
+        await sleep(500)
+        if (!closed && activeWindows === 0) {
+          console.log('桌面窗口已退出，正在清理系统代理与 Mihomo 内核...')
+          await shutdown()
+          process.exit(0)
+        }
+      }
+    })
+  }
+
+  return {
+    url: uiUrl,
+    mixedPort,
+    apiPort,
+    mihomoVersion: versionInfo?.version || 'unknown',
+    profileCount: state.profiles.items.length,
+    currentProfile: state.profiles.current,
+    importedInfo,
+    shutdown,
+  }
+}
+
+if (require.main === module) {
+  const opts = parseArgs(process.argv.slice(2))
+  startDesktopClient(opts)
+    .then((app) => {
+      console.log('==========================================================')
+      console.log(' 代理管理 · 独立客户端已启动')
+      console.log(` Mihomo 内核 : ${app.mihomoVersion}`)
+      console.log(
+        ` 本地代理端口 : 127.0.0.1:${app.mixedPort} (Mixed HTTP/SOCKS5)`,
+      )
+      console.log(
+        ` 已载入订阅数 : ${app.profileCount} 份 (当前: ${app.currentProfile})`,
+      )
+      console.log(
+        ' 隔离保护     : 使用独立 state 目录，绝不修改原 Clash Verge 文件',
+      )
+      console.log(
+        ' 自动清理     : 关闭独立窗口或按 Ctrl+C 将自动恢复系统代理并退出内核',
+      )
+      console.log('==========================================================')
+      const onStop = async () => {
+        console.log('\n正在恢复系统代理并停止 Mihomo 内核...')
+        await app.shutdown()
+        process.exit(0)
+      }
+      process.on('SIGINT', onStop)
+      process.on('SIGTERM', onStop)
+    })
+    .catch((err) => {
+      console.error('启动失败:', err?.message || err)
+      process.exit(1)
+    })
+}
+
+module.exports = { startDesktopClient }
