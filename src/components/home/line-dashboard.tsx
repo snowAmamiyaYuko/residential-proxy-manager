@@ -439,7 +439,7 @@ export function LineDashboard({ text: t, runtime }: Props) {
             )}
           </div>
         </section>
-        <section className="line-board" data-tab={tab}>
+        <section className="line-board">
           <div className="line-tabs">
             {tabs.map((key) => (
               <button
