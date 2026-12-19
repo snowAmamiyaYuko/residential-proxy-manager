@@ -24,7 +24,7 @@
     background:linear-gradient(90deg,color-mix(in srgb,var(--surface) 65%,transparent),color-mix(in srgb,var(--surface) 40%,transparent));
     font-size:clamp(12.5px,1.64cqw,25px);color:var(--muted);
     b{font-weight:500;color:var(--ink)}
-    b[data-on=true]{color:var(--on-pink);font-weight:650}
+    b[data-on=true]{color:var(--on-pink);font-weight:650;text-shadow:var(--on-pink-shadow)}
     b[data-on=false]{color:inherit;font-weight:inherit}
     border-bottom:1px solid var(--stroke);
     >span:last-child,>button.bar-action:last-child{margin-left:auto}
