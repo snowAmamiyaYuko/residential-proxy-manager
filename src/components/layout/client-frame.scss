@@ -10,6 +10,8 @@
   --on-pink:rgb(244 234 235);
   --on-pink-shadow:0 1px 2px #36507880,0 0 1px #36507866;
   --blossom-shadow:drop-shadow(0 0 1.5px #36507888);
+  --dot-rim:0 0 0 1px #fbfcffcc,0 1px 2px #182f5440;
+  --current-dot-ring:0 0 0 1px #435b7a78,0 0 0 3.5px #f4eaebaa;
   --delay-orange:#d97706;
   --down:#b1324f;
   --warn:#855007;
@@ -29,6 +31,8 @@
     --on-pink:rgb(244 234 235);
     --on-pink-shadow:none;
     --blossom-shadow:drop-shadow(0 0 2px #f4eaeb44);
+    --dot-rim:0 0 0 1px #0b1b3599,0 0 4px color-mix(in srgb,currentColor 45%,transparent);
+    --current-dot-ring:0 0 0 1px #0b1b3588,0 0 0 3.5px #f4eaeb40,0 0 8px #f4eaeb66;
     --delay-orange:#ffad60;
     --down:#ffa4b2;
     --warn:#ffce82;
