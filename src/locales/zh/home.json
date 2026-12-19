@@ -118,7 +118,8 @@
     "noMembers": "当前代理组没有可选节点。",
     "delaySort": "延迟优先",
     "favoriteSort": "收藏优先",
-    "rechecked": "复筛通过"
+    "rechecked": "复筛通过",
+    "subpageShade": "二级页面浓度"
   },
   "page": {
     "tooltips": {

@@ -61,6 +61,10 @@ export function ClientFrame({
     'line-home-card-opacity',
     58,
   )
+  const [subpageOpacity, setSubpageOpacity] = useLocalStorage(
+    'line-home-subpage-opacity',
+    62,
+  )
   const session = useLineArchive()
   const dialogRef = useRef<HTMLDialogElement>(null)
   const [open, setOpen] = useState(false)
@@ -76,6 +80,9 @@ export function ClientFrame({
   const cardShade = Number.isFinite(cardOpacity)
     ? Math.min(100, Math.max(0, cardOpacity))
     : 58
+  const subpageShade = Number.isFinite(subpageOpacity)
+    ? Math.min(100, Math.max(0, subpageOpacity))
+    : 62
   const closeTools = () => dialogRef.current?.close()
   const mark = (
     <>
@@ -94,6 +101,8 @@ export function ClientFrame({
           '--shade': shade / 100,
           '--card-alpha': cardShade + '%',
           '--card-blur': (cardShade / 100) * 10 + 'px',
+          '--sub-alpha': subpageShade + '%',
+          '--sub-blur': (subpageShade / 100) * 12 + 'px',
         } as CSSProperties
       }
     >
@@ -220,6 +229,20 @@ export function ClientFrame({
                       step={1}
                       value={cardShade}
                       onChange={(e) => setCardOpacity(e.target.valueAsNumber)}
+                    />
+                  </label>
+                  <label>
+                    {text.subpageShade}
+                    <output>{subpageShade}%</output>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={subpageShade}
+                      onChange={(e) =>
+                        setSubpageOpacity(e.target.valueAsNumber)
+                      }
                     />
                   </label>
                 </section>

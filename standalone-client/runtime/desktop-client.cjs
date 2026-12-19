@@ -599,7 +599,8 @@ async function startDesktopClient(options = {}) {
     17897,
   ])
   const apiPort = await freePort()
-  const uiPort = await freePort()
+  // Keep UI origin port stable so browser localStorage (skin, opacity sliders, etc.) persists across restarts
+  const uiPort = await freePort([17899, 17900, 17901])
   const secret = crypto.randomUUID()
   const configPath = path.join(coreHome, 'runtime-config.yaml')
 

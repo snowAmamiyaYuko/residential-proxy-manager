@@ -21,9 +21,9 @@
   --warn:#855007;
   --photo-x:47%;
   --side:65%;
-  --sub-card:color-mix(in srgb,var(--surface) max(54%,var(--card-alpha,58%)),transparent);
-  --sub-hover:color-mix(in srgb,var(--hover) max(48%,var(--card-alpha,58%)),transparent);
-  --sub-veil:color-mix(in srgb,var(--paper) clamp(26%,calc(var(--shade,0) * 100% + 36%),82%),transparent);
+  --sub-card:color-mix(in srgb,var(--surface) var(--sub-alpha,62%),transparent);
+  --sub-hover:color-mix(in srgb,var(--hover) calc(var(--sub-alpha,62%) * .85),transparent);
+  --sub-veil:color-mix(in srgb,var(--paper) calc(var(--sub-alpha,62%) * .65),transparent);
   --font-soft:"Noto Sans SC","Noto Sans JP","DengXian","PingFang SC","Segoe UI","Microsoft YaHei UI",sans-serif;
   color-scheme:light;
   &[data-skin=moon]{
@@ -133,8 +133,8 @@
     background:var(--sub-veil);
     >header{
       flex-basis:48px;
-      background:color-mix(in srgb,var(--surface) max(42%,var(--card-alpha,58%)),transparent);
-      backdrop-filter:blur(8px);
+      background:color-mix(in srgb,var(--surface) calc(var(--sub-alpha,62%) * .9),transparent);
+      backdrop-filter:blur(var(--sub-blur,8px));
       border-bottom:0;
       color:var(--ink);
       gap:10px;
@@ -145,7 +145,7 @@
     .MuiPaper-root,.MuiCard-root{
       border-radius:12px;
       background-color:var(--sub-card);
-      backdrop-filter:blur(8px);
+      backdrop-filter:blur(var(--sub-blur,8px));
       border:0!important;
       box-shadow:0 4px 16px #1b41650c;
     }

@@ -311,6 +311,7 @@ export interface TranslationResources {
         sleepFace: string
         speed: string
         status: string
+        subpageShade: string
         sun: string
         switchFailed: string
         switching: string

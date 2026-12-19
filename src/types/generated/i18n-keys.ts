@@ -175,6 +175,7 @@ export const translationKeys = [
   'home.lines.delaySort',
   'home.lines.favoriteSort',
   'home.lines.rechecked',
+  'home.lines.subpageShade',
   'home.page.tooltips.lightweightMode',
   'home.page.tooltips.manual',
   'home.page.tooltips.settings',

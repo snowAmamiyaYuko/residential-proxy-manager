@@ -118,7 +118,8 @@
     "noMembers": "No eligible nodes in this group.",
     "delaySort": "Sort by latency",
     "favoriteSort": "Favorites first",
-    "rechecked": "Recheck passed"
+    "rechecked": "Recheck passed",
+    "subpageShade": "二級頁面濃度"
   },
   "page": {
     "tooltips": {
