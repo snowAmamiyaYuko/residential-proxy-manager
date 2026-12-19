@@ -165,6 +165,76 @@ async function httpsDownloadViaProxy({
   }
 }
 
+async function httpGetViaProxy({
+  host,
+  reqPath,
+  proxyPort,
+  timeout = 6000,
+  maxBytes = 65536,
+  signal,
+}) {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let req = null
+    let timer = null
+    const cleanup = () => {
+      if (timer) clearTimeout(timer)
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+    }
+    const finish = (err, val) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if (err) {
+        try {
+          req?.destroy()
+        } catch {}
+        reject(err)
+      } else {
+        resolve(val)
+      }
+    }
+    const onAbort = () => finish(signal.reason || new Error('Aborted'))
+    if (signal?.aborted) return finish(signal.reason)
+    if (signal) signal.addEventListener('abort', onAbort, { once: true })
+
+    timer = setTimeout(() => finish(new Error(`${host} timed out`)), timeout)
+    req = http.get(
+      {
+        host: '127.0.0.1',
+        port: proxyPort,
+        path: `http://${host}${reqPath}`,
+        headers: {
+          Host: host,
+          'User-Agent': 'ProxyManager/2.6',
+          Connection: 'close',
+        },
+        agent: false,
+      },
+      (res) => {
+        if (res.statusCode !== 200) {
+          res.resume()
+          return finish(new Error(`${host} HTTP ${res.statusCode}`))
+        }
+        const chunks = []
+        let bytes = 0
+        res.on('data', (chunk) => {
+          bytes += chunk.length
+          if (bytes > maxBytes) {
+            return finish(new Error(`${host} response too large`))
+          }
+          chunks.push(chunk)
+        })
+        res.on('error', (err) => finish(err))
+        res.on('end', () =>
+          finish(null, Buffer.concat(chunks).toString('utf8')),
+        )
+      },
+    )
+    req.on('error', (err) => finish(err))
+  })
+}
+
 function normalizeOvpnText(text, advertisedIp = '', advertisedName = '') {
   if (typeof text !== 'string' || text.length > 262144 || text.includes('\0')) {
     throw new Error('Invalid OpenVPN profile size or encoding.')
@@ -479,6 +549,7 @@ function loadCachedOvpnCandidates(profilesDir) {
 
 module.exports = {
   atomicWrite,
+  httpGetViaProxy,
   httpsDownloadViaProxy,
   normalizeOvpnText,
   parseOvpnToMihomoNode,

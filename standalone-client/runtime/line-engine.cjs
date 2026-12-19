@@ -12,6 +12,7 @@ const { performance } = require('node:perf_hooks')
 const {
   atomicWrite,
   fetchVpnGateCandidates,
+  httpGetViaProxy,
   httpsDownloadViaProxy,
   loadCachedOvpnCandidates,
 } = require('./ovpn-feed.cjs')
@@ -813,11 +814,52 @@ function createLineEngine({
     return getStatus()
   }
 
+  const ipGeoCache = new Map()
+
+  /**
+   * Resolves Chinese regionName + city via ip-api.com (HTTP free endpoint with lang=zh-CN).
+   * Falls back cleanly to null on timeout or rate-limit so screening never fails.
+   */
+  async function lookupIpApiGeo(exitIp, proxyPort, signal) {
+    if (!net.isIP(exitIp)) return null
+    if (ipGeoCache.has(exitIp)) return ipGeoCache.get(exitIp)
+    try {
+      const text = await httpGetViaProxy({
+        host: 'ip-api.com',
+        reqPath: `/json/${encodeURIComponent(exitIp)}?lang=zh-CN&fields=status,countryCode,regionName,city`,
+        proxyPort,
+        timeout: 6500,
+        maxBytes: 32768,
+        signal,
+      })
+      const parsed = JSON.parse(text)
+      if (parsed?.status === 'success') {
+        const geo = {
+          countryCode:
+            typeof parsed.countryCode === 'string'
+              ? parsed.countryCode.trim()
+              : '',
+          regionName:
+            typeof parsed.regionName === 'string'
+              ? parsed.regionName.trim()
+              : '',
+          city: typeof parsed.city === 'string' ? parsed.city.trim() : '',
+        }
+        ipGeoCache.set(exitIp, geo)
+        return geo
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err
+    }
+    return null
+  }
+
   async function testOneScreeningCandidate(
     bench,
     slot,
     node,
     frontName,
+    entryPort,
     cond,
     signal,
   ) {
@@ -884,6 +926,14 @@ function createLineEngine({
         row.Detail = coreCheck.reasons.join(', ')
         row._pruneEligible = coreCheck.pruneEligible
         return row
+      }
+
+      // Enrich passed node location with ip-api.com lang=zh-CN (regionName + city)
+      const ipApiGeo = await lookupIpApiGeo(row.ExitIP, entryPort, signal)
+      if (ipApiGeo) {
+        if (ipApiGeo.countryCode) row.Country = ipApiGeo.countryCode
+        if (ipApiGeo.regionName) row.Region = ipApiGeo.regionName
+        if (ipApiGeo.city) row.City = ipApiGeo.city
       }
 
       const speedBytes =
@@ -1021,6 +1071,7 @@ function createLineEngine({
                 slot,
                 node,
                 entry.front.name,
+                entry.port,
                 cond,
                 signal,
               )

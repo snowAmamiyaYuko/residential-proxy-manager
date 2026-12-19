@@ -71,30 +71,67 @@ const districts: Record<string, Record<string, string>> = {
     bunkyo: '文京区',
     chuo: '中央区',
     edogawa: '江户川区',
+    fuchu: '府中市',
     itabashi: '板桥区',
     katsushika: '葛饰区',
     kita: '北区',
     koto: '江东区',
+    machida: '町田市',
     meguro: '目黑区',
+    mitaka: '三鹰市',
+    musashino: '武藏野市',
     nerima: '练马区',
     suginami: '杉并区',
     sumida: '墨田区',
+    tachikawa: '立川市',
     taito: '台东区',
   },
   osaka: {
     osaka: '大阪市',
+    higashiosaka: '东大阪市',
     matsubara: '松原市',
-    toyonaka: '丰中市',
+    minoh: '箕面市',
     sakai: '堺市',
+    suita: '吹田市',
+    takatsuki: '高槻市',
+    toyonaka: '丰中市',
   },
-  kanagawa: { yokohama: '横滨市', kawasaki: '川崎市', yokosuka: '横须贺市' },
+  kanagawa: {
+    fujisawa: '藤泽市',
+    kawasaki: '川崎市',
+    sagamihara: '相模原市',
+    yokohama: '横滨市',
+    yokosuka: '横须贺市',
+  },
   hokkaido: { sapporo: '札幌市', hakodate: '函馆市' },
   miyagi: { sendai: '仙台市' },
   fukushima: { aizuwakamatsu: '会津若松市' },
-  gunma: { ota: '太田市', tatsuiwa: '立岩' },
-  ibaraki: { ishioka: '石冈市', moriya: '守谷市' },
-  chiba: { chiba: '千叶市', matsudo: '松户市', narashino: '习志野市' },
-  saitama: { saitama: '埼玉市', koshigaya: '越谷市' },
+  gunma: {
+    maebashi: '前桥市',
+    ota: '太田市',
+    takasaki: '高崎市',
+    tatsuiwa: '立岩',
+  },
+  ibaraki: {
+    ishioka: '石冈市',
+    mito: '水户市',
+    moriya: '守谷市',
+    tsukuba: '筑波市',
+  },
+  tochigi: { utsunomiya: '宇都宫市' },
+  chiba: {
+    chiba: '千叶市',
+    funabashi: '船桥市',
+    ichikawa: '市川市',
+    kashiwa: '柏市',
+    matsudo: '松户市',
+    narashino: '习志野市',
+  },
+  saitama: {
+    kawaguchi: '川口市',
+    koshigaya: '越谷市',
+    saitama: '埼玉市',
+  },
   aichi: {
     nagoya: '名古屋市',
     kasugai: '春日井市',
@@ -105,7 +142,7 @@ const districts: Record<string, Record<string, string>> = {
     toyokawa: '丰川市',
     toyota: '丰田市',
   },
-  fukuoka: { fukuoka: '福冈市', kitakyushu: '北九州市' },
+  fukuoka: { fukuoka: '福冈市', kitakyushu: '北九州市', kurume: '久留米市' },
   ishikawa: { kanazawa: '金泽市', tsubata: '津幡町' },
   kyoto: { kyoto: '京都市' },
   nara: { nara: '奈良市' },
@@ -119,9 +156,23 @@ const districts: Record<string, Record<string, string>> = {
     gotemba: '御殿场市',
     hamamatsu: '滨松市',
   },
-  hyogo: { kobe: '神户市' },
+  hyogo: {
+    amagasaki: '尼崎市',
+    himeji: '姬路市',
+    kobe: '神户市',
+    nishinomiya: '西宫市',
+  },
   okinawa: { naha: '那霸市' },
 }
+
+const prefectureKeyByZh = new Map<string, string>()
+for (const [key, zh] of Object.entries(prefectures)) {
+  prefectureKeyByZh.set(zh, key)
+  const stem = zh.replace(/[都府县]$/u, '')
+  if (stem && stem !== zh) prefectureKeyByZh.set(stem, key)
+}
+
+const isCjkOnly = (value: string) => /^[\u3400-\u9fff]+$/u.test(value)
 
 const normalize = (value: string) =>
   value
@@ -131,6 +182,12 @@ const normalize = (value: string) =>
     .replace(/[\s-]+(?:city|shi|ku|prefecture|ken|fu|to)$/, '')
     .replace(/[\s-]/g, '')
 
+function resolvePrefectureKey(region: string) {
+  const normalized = normalize(region)
+  if (Object.hasOwn(prefectures, normalized)) return normalized
+  return prefectureKeyByZh.get(region.trim())
+}
+
 export function lineLocation(
   country: string,
   regionName: string,
@@ -138,14 +195,28 @@ export function lineLocation(
 ) {
   const region = regionName.trim()
   const locality = city.trim()
-  const key = normalize(region)
-  if (country.toUpperCase() === 'JP' && Object.hasOwn(prefectures, key)) {
+  const key = resolvePrefectureKey(region)
+  if (country.toUpperCase() === 'JP' && key) {
     const area = prefectures[key]
+    const areaStem = area.replace(/[都府县]$/u, '')
     const town = normalize(locality)
     const names = districts[key]
     if (names && Object.hasOwn(names, town)) return area + names[town]
-    if (!town || town === key || locality === area) return area
-    return area + (/^[\u3400-\u9fff]+$/u.test(locality) ? '' : ' · ') + locality
+    if (
+      !locality ||
+      town === key ||
+      locality === area ||
+      locality === areaStem
+    ) {
+      return area
+    }
+    if (locality.startsWith(area)) return locality
+    return area + (isCjkOnly(locality) ? '' : ' · ') + locality
+  }
+  if (region && locality) {
+    if (region === locality) return region
+    if (locality.startsWith(region)) return locality
+    if (isCjkOnly(region) && isCjkOnly(locality)) return region + locality
   }
   return (
     [...new Set([region, locality].filter(Boolean))].join(' · ') ||
