@@ -127,6 +127,7 @@ const { combinePatrolObservation } = require('./runtime/line-engine.cjs')
     '  - <<: *b',
     '    name: HK-01',
     '    port: 18080',
+    '    password: SYNTHETIC_NODE_SECRET',
     '  - <<: *b',
     '    name: JP-Exit',
     '    port: 18081',
@@ -190,24 +191,136 @@ const { combinePatrolObservation } = require('./runtime/line-engine.cjs')
     )
     assert.equal(app.profileCount, 2)
     assert.equal(app.currentProfile, 'p1')
-    const html = await (await fetch(app.url + '/')).text()
+    assert.ok(app.bootstrapUrl, 'bootstrapUrl should be exposed in noWindow mode')
+
+    // P0-02: Unauthenticated requests must be rejected across every endpoint
+    assert.equal((await fetch(app.url + '/')).status, 401)
+    assert.equal((await fetch(app.url + '/__desktop_bridge.js')).status, 401)
+    assert.equal((await fetch(app.url + '/__health')).status, 401)
+    assert.equal((await fetch(app.url + '/__engine/status')).status, 401)
+    assert.equal((await fetch(app.url + '/__archive_snapshot')).status, 401)
+    assert.equal(
+      (
+        await fetch(app.url + '/__ipc', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cmd: 'get_proxy_view', args: {} }),
+        })
+      ).status,
+      401,
+    )
+
+    // Redeem single-use bootstrap token -> sets HttpOnly session cookie + 302 to '/'
+    const bootRes = await fetch(app.bootstrapUrl, { redirect: 'manual' })
+    assert.equal(bootRes.status, 302)
+    assert.equal(bootRes.headers.get('location'), '/')
+    const rawCookie = bootRes.headers.get('set-cookie') || ''
+    assert.ok(rawCookie.includes('vfc_session='))
+    assert.ok(rawCookie.includes('HttpOnly'))
+    assert.ok(rawCookie.includes('SameSite=Strict'))
+    const sessionCookie = rawCookie.split(';')[0]
+
+    // Replaying single-use bootstrap URL must fail
+    const replayRes = await fetch(app.bootstrapUrl, { redirect: 'manual' })
+    assert.equal(replayRes.status, 403)
+
+    // Authenticated HTML + desktop bridge script
+    const htmlRes = await fetch(app.url + '/', {
+      headers: { Cookie: sessionCookie },
+    })
+    assert.equal(htmlRes.status, 200)
+    const html = await htmlRes.text()
     assert.ok(html.includes('/__desktop_bridge.js'))
+
+    const bridgeJsRes = await fetch(app.url + '/__desktop_bridge.js', {
+      headers: { Cookie: sessionCookie },
+    })
+    assert.equal(bridgeJsRes.status, 200)
+    const bridgeJs = await bridgeJsRes.text()
+    assert.ok(bridgeJs.includes('__VFC_ARCHIVE_MOUNT__'))
+    assert.ok(bridgeJs.includes('__VFC_LINE_ENGINE__'))
+    const csrfMatch = bridgeJs.match(/const SESSION_CSRF = "([0-9a-f]+)"/)
+    assert.ok(csrfMatch, 'bridge script must carry per-session CSRF token')
+    const csrfToken = csrfMatch[1]
+
+    const authedHeaders = (extra = {}) => ({
+      Cookie: sessionCookie,
+      'X-Vfc-Session': csrfToken,
+      ...extra,
+    })
+
+    // Missing CSRF header or forged Origin must be rejected even with valid cookie
+    assert.equal(
+      (
+        await fetch(app.url + '/__ipc', {
+          method: 'POST',
+          headers: { Cookie: sessionCookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cmd: 'get_proxy_view', args: {} }),
+        })
+      ).status,
+      403,
+    )
+    assert.equal(
+      (
+        await fetch(app.url + '/__ipc', {
+          method: 'POST',
+          headers: authedHeaders({
+            'Content-Type': 'application/json',
+            Origin: 'https://evil.example',
+          }),
+          body: JSON.stringify({ cmd: 'get_proxy_view', args: {} }),
+        })
+      ).status,
+      403,
+    )
+
+    // Oversized body on engine endpoint must be rejected with 413
+    assert.equal(
+      (
+        await fetch(app.url + '/__engine/conditions', {
+          method: 'POST',
+          headers: authedHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ pad: 'x'.repeat(600 * 1024) }),
+        })
+      ).status,
+      413,
+    )
+
+    // P1-03: Unsupported IPC command must return 501 error instead of fake null success
+    const unsupportedRes = await fetch(app.url + '/__ipc', {
+      method: 'POST',
+      headers: authedHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ cmd: 'import_profile', args: { url: 'https://example.invalid' } }),
+    })
+    assert.equal(unsupportedRes.status, 501)
+    const unsupportedJson = await unsupportedRes.json()
+    assert.ok(String(unsupportedJson.error || '').includes('Unsupported command'))
+
+    // P0-02 D: get_runtime_config must strip proxy credentials and controller secrets
+    const runtimeCfgRes = await (
+      await fetch(app.url + '/__ipc', {
+        method: 'POST',
+        headers: authedHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ cmd: 'get_runtime_config', args: {} }),
+      })
+    ).json()
+    assert.ok(!JSON.stringify(runtimeCfgRes).includes('SYNTHETIC_NODE_SECRET'))
+    assert.equal(runtimeCfgRes.result.secret, undefined)
+    console.log(
+      '[PASS] P0-02 session auth, single-use bootstrap, CSRF/Origin checks, body limit, IPC allowlist, and runtime sanitization verified.',
+    )
+
     const viewRes = await (
       await fetch(app.url + '/__ipc', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authedHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ cmd: 'get_proxy_view', args: {} }),
       })
     ).json()
     const proxiesGroup = viewRes.result.groups.find((g) => g.name === 'Proxies')
     assert.equal(proxiesGroup.now, '🔗\u2009HK-01 → JP-Exit 〔Proxies〕')
-    const bridgeJs = await (
-      await fetch(app.url + '/__desktop_bridge.js')
-    ).text()
-    assert.ok(bridgeJs.includes('__VFC_ARCHIVE_MOUNT__'))
-    assert.ok(bridgeJs.includes('__VFC_LINE_ENGINE__'))
     const engineStatus = await (
-      await fetch(app.url + '/__engine/status')
+      await fetch(app.url + '/__engine/status', { headers: authedHeaders() })
     ).json()
     assert.equal(engineStatus.patrol.running, false)
     assert.equal(engineStatus.screen.running, false)
@@ -216,7 +329,7 @@ const { combinePatrolObservation } = require('./runtime/line-engine.cjs')
     const updatedStatus = await (
       await fetch(app.url + '/__engine/conditions', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authedHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           maxFraudScore: 5,
           patrolIntervalMinutes: 30,
@@ -227,19 +340,23 @@ const { combinePatrolObservation } = require('./runtime/line-engine.cjs')
     assert.equal(updatedStatus.conditions.maxFraudScore, 5)
     assert.equal(updatedStatus.conditions.patrolIntervalMinutes, 30)
     assert.equal(updatedStatus.conditions.favoriteMode, 'auto')
-    const snap = await (await fetch(app.url + '/__archive_snapshot')).json()
+    const snap = await (
+      await fetch(app.url + '/__archive_snapshot', { headers: authedHeaders() })
+    ).json()
     assert.ok(snap.files['stable-labels.json'])
     assert.equal(snap.files[`favorites/${favHash}.json`], '')
     assert.equal(snap.files['settings.json'], undefined)
     assert.ok(!JSON.stringify(snap).includes('MUST_NOT_LEAK'))
     const stampBefore = (
-      await (await fetch(app.url + '/__archive_stamp')).json()
+      await (
+        await fetch(app.url + '/__archive_stamp', { headers: authedHeaders() })
+      ).json()
     ).stamp
     assert.ok(typeof stampBefore === 'string' && stampBefore.length > 0)
     const rmFav = await (
       await fetch(app.url + '/__engine/favorite', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authedHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           key: favHash,
           label: 'OVPN TCP | JP Tokyo | 203.0.113.20 | 00000000',
@@ -250,11 +367,13 @@ const { combinePatrolObservation } = require('./runtime/line-engine.cjs')
     assert.equal(rmFav.ok, true)
     assert.equal(rmFav.favorite, false)
     const snapAfter = await (
-      await fetch(app.url + '/__archive_snapshot')
+      await fetch(app.url + '/__archive_snapshot', { headers: authedHeaders() })
     ).json()
     assert.equal(snapAfter.files[`favorites/${favHash}.json`], undefined)
     const stampAfter = (
-      await (await fetch(app.url + '/__archive_stamp')).json()
+      await (
+        await fetch(app.url + '/__archive_stamp', { headers: authedHeaders() })
+      ).json()
     ).stamp
     assert.notEqual(stampAfter, stampBefore)
     console.log(

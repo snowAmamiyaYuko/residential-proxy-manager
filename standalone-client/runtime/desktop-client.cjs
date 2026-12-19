@@ -20,6 +20,13 @@ const {
   importClashVergeProfiles,
 } = require('./import-clash.cjs')
 const { createLineEngine } = require('./line-engine.cjs')
+const {
+  DEFAULT_MAX_BODY_BYTES,
+  LARGE_BODY_MAX_BYTES,
+  createSessionAuth,
+  readJsonBody,
+  sanitizeRuntimeConfigForClient,
+} = require('./session-auth.cjs')
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..')
 const DEFAULT_MIHOMO =
@@ -509,18 +516,17 @@ function readArchiveSnapshot(archiveDir) {
   return files
 }
 
-function buildDesktopClientScript(hasArchiveMount) {
-  const archiveMountSnippet = hasArchiveMount
-    ? `
+function buildDesktopClientScript(csrfToken, sessionHeaderName) {
+  const archiveMountSnippet = `
   window.__VFC_ARCHIVE_MOUNT__ = {
     async stamp() {
-      const res = await fetch('/__archive_stamp');
+      const res = await fetch('/__archive_stamp', { headers: authHeaders() });
       if (!res.ok) throw new Error('Archive stamp unavailable');
       const data = await res.json();
       return String(data.stamp || '');
     },
     async read() {
-      const res = await fetch('/__archive_snapshot');
+      const res = await fetch('/__archive_snapshot', { headers: authHeaders() });
       if (!res.ok) throw new Error('Archive snapshot unavailable');
       const data = await res.json();
       const map = new Map();
@@ -530,19 +536,29 @@ function buildDesktopClientScript(hasArchiveMount) {
       return map;
     },
   };`
-    : ''
   return `(() => {
   const view = { label: 'main' };
+  const SESSION_HEADER = ${JSON.stringify(sessionHeaderName)};
+  const SESSION_CSRF = ${JSON.stringify(csrfToken)};
   let cbIndex = 0;
+  let wsSeq = 0;
+  const wsTimers = new Map();
+  function authHeaders(extra) {
+    return Object.assign({ [SESSION_HEADER]: SESSION_CSRF }, extra || {});
+  }
   document.title = '代理管理';${archiveMountSnippet}
   try {
     const es = new EventSource('/__window_alive');
-    window.addEventListener('beforeunload', () => es.close());
+    window.addEventListener('beforeunload', () => {
+      es.close();
+      for (const timer of wsTimers.values()) clearInterval(timer);
+      wsTimers.clear();
+    });
   } catch {}
   async function callBridge(cmd, args) {
     const res = await fetch('/__ipc', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ cmd, args: args ?? {} }),
     });
     const data = await res.json();
@@ -553,19 +569,25 @@ function buildDesktopClientScript(hasArchiveMount) {
   }
   window.__VFC_LINE_ENGINE__ = {
     async status() {
-      const res = await fetch('/__engine/status');
+      const res = await fetch('/__engine/status', { headers: authHeaders() });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Engine status failed');
       return data;
     },
     async startPatrol() {
-      const res = await fetch('/__engine/patrol/start', { method: 'POST' });
+      const res = await fetch('/__engine/patrol/start', {
+        method: 'POST',
+        headers: authHeaders(),
+      });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Start patrol failed');
       return data;
     },
     async stopPatrol() {
-      const res = await fetch('/__engine/patrol/stop', { method: 'POST' });
+      const res = await fetch('/__engine/patrol/stop', {
+        method: 'POST',
+        headers: authHeaders(),
+      });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Stop patrol failed');
       return data;
@@ -573,7 +595,7 @@ function buildDesktopClientScript(hasArchiveMount) {
     async startScreen(opts = {}) {
       const res = await fetch('/__engine/screen/start', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(opts),
       });
       const data = await res.json();
@@ -581,7 +603,10 @@ function buildDesktopClientScript(hasArchiveMount) {
       return data;
     },
     async stopScreen() {
-      const res = await fetch('/__engine/screen/stop', { method: 'POST' });
+      const res = await fetch('/__engine/screen/stop', {
+        method: 'POST',
+        headers: authHeaders(),
+      });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Stop screen failed');
       return data;
@@ -589,7 +614,7 @@ function buildDesktopClientScript(hasArchiveMount) {
     async updateConditions(patch) {
       const res = await fetch('/__engine/conditions', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(patch || {}),
       });
       const data = await res.json();
@@ -599,7 +624,7 @@ function buildDesktopClientScript(hasArchiveMount) {
     async toggleFavorite(payload) {
       const res = await fetch('/__engine/favorite', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload || {}),
       });
       const data = await res.json();
@@ -616,6 +641,14 @@ function buildDesktopClientScript(hasArchiveMount) {
     invoke: async (cmd, args) => {
       if (cmd === 'plugin:event|listen') return ++cbIndex;
       if (cmd === 'plugin:event|unlisten') return null;
+      if (cmd === 'plugin:mihomo|ws_disconnect') {
+        const id = args?.id;
+        if (id != null && wsTimers.has(id)) {
+          clearInterval(wsTimers.get(id));
+          wsTimers.delete(id);
+        }
+        return null;
+      }
       if (
         cmd === 'plugin:mihomo|ws_traffic' ||
         cmd === 'plugin:mihomo|ws_connections_count' ||
@@ -636,8 +669,10 @@ function buildDesktopClientScript(hasArchiveMount) {
           } catch {}
         };
         poll();
+        const id = ++wsSeq;
         const timer = setInterval(poll, 1200);
-        return timer;
+        wsTimers.set(id, timer);
+        return id;
       }
       return callBridge(cmd, args);
     },
@@ -787,7 +822,6 @@ async function startDesktopClient(options = {}) {
 
   let initialSysProxySnapshot = opts.noSysProxy ? null : getSystemProxy()
   let weTouchedSysProxy = false
-  const ownedSysProxyServer = `127.0.0.1:${mixedPort}`
 
   const mixedPort = await freePort([
     savedVerge.mixed_port || preferredMixedPort,
@@ -795,6 +829,7 @@ async function startDesktopClient(options = {}) {
     7898,
     17897,
   ])
+  const ownedSysProxyServer = `127.0.0.1:${mixedPort}`
   const apiPort = await freePort()
   // Keep UI origin port stable so browser localStorage (skin, opacity sliders, etc.) persists across restarts
   const uiPort = await freePort([17899, 17900, 17901])
@@ -1397,10 +1432,11 @@ async function startDesktopClient(options = {}) {
         return []
       }
       case 'plugin:mihomo|delay_proxy_by_name': {
-        const testUrl =
-          typeof args.url === 'string' && args.url
-            ? args.url
-            : 'https://cp.cloudflare.com/generate_204'
+        const rawUrl =
+          (typeof args.testUrl === 'string' && args.testUrl) ||
+          (typeof args.url === 'string' && args.url) ||
+          ''
+        const testUrl = rawUrl || 'https://cp.cloudflare.com/generate_204'
         const timeout = Math.min(Number(args.timeout || 12000), 15000)
         return mihomoRequest(
           apiPort,
@@ -1427,7 +1463,7 @@ async function startDesktopClient(options = {}) {
       case 'plugin:mihomo|get_base_config':
         return mihomoRequest(apiPort, secret, 'GET', '/configs')
       case 'get_runtime_config':
-        return state.activeConfigObj
+        return sanitizeRuntimeConfigForClient(state.activeConfigObj)
       case 'get_clash_mode': {
         const cfg = await mihomoRequest(apiPort, secret, 'GET', '/configs')
         return cfg?.mode || state.mode
@@ -1472,8 +1508,28 @@ async function startDesktopClient(options = {}) {
         return 1
       case 'plugin:app|version':
         return '2.6.1-standalone'
-      default:
+      case 'plugin:mihomo|get_version':
+      case 'get_clash_version':
+        return versionInfo || { version: 'mihomo' }
+      case 'is_admin':
+      case 'get_auto_launch_status':
+      case 'get_service_repair_notice':
+        return false
+      case 'get_service_fallback_notice':
+      case 'get_service_owner_notice':
+      case 'notify_ui_ready':
+      case 'plugin:window|set_title':
+      case 'plugin:window|show':
+      case 'plugin:window|set_focus':
+      case 'plugin:event|emit':
         return null
+      case 'plugin:window|is_focused':
+        return true
+      default: {
+        const err = new Error(`Unsupported command in standalone client: ${cmd}`)
+        err.statusCode = 501
+        throw err
+      }
     }
   }
 
@@ -1558,21 +1614,16 @@ async function startDesktopClient(options = {}) {
     writeLog: writeLauncherLog,
   })
 
-  const archiveSourceDir = fs.existsSync(
-    path.join(engineDir, 'stable-labels.json'),
+  const sessionAuth = createSessionAuth(uiPort)
+  const resolveArchiveSourceDir = () =>
+    fs.existsSync(path.join(engineDir, 'stable-labels.json'))
+      ? engineDir
+      : opts.archiveDir
+  writeLauncherLog('INFO', 'Mounted authenticated line archive endpoint.')
+  const clientScript = buildDesktopClientScript(
+    sessionAuth.getCsrfToken(),
+    sessionAuth.sessionHeaderName,
   )
-    ? engineDir
-    : opts.archiveDir
-  const archiveDirAvailable = Boolean(
-    archiveSourceDir &&
-      fs.existsSync(
-        path.join(path.resolve(archiveSourceDir), 'stable-labels.json'),
-      ),
-  )
-  if (archiveDirAvailable) {
-    writeLauncherLog('INFO', 'Mounted read-only line archive state.')
-  }
-  const clientScript = buildDesktopClientScript(archiveDirAvailable)
   let activeWindows = 0
   let windowEverOpened = false
   let closeTimer = null
@@ -1581,6 +1632,7 @@ async function startDesktopClient(options = {}) {
   async function shutdown() {
     if (closed) return
     closed = true
+    sessionAuth.revoke()
     lineEngine.dispose()
     if (closeTimer) clearTimeout(closeTimer)
     if (weTouchedSysProxy && !opts.noSysProxy) {
@@ -1610,7 +1662,23 @@ async function startDesktopClient(options = {}) {
   const server = http.createServer(async (req, res) => {
     try {
       const urlObj = new URL(req.url || '/', `http://127.0.0.1:${uiPort}`)
+
+      // Enforce strict Host header on every request to defeat DNS rebinding.
+      if (!sessionAuth.isValidHost(req)) {
+        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' })
+        res.end('Forbidden Host')
+        return
+      }
+
+      // Single-use session bootstrap endpoint (redirects immediately to '/' with HttpOnly cookie)
+      if (urlObj.pathname.startsWith('/__bootstrap/') && req.method === 'GET') {
+        const candidateNonce = urlObj.pathname.slice('/__bootstrap/'.length)
+        sessionAuth.redeemBootstrap(req, res, candidateNonce)
+        return
+      }
+
       if (urlObj.pathname === '/__window_alive') {
+        sessionAuth.assertAuthorized(req, { requireCsrf: false })
         res.writeHead(200, {
           'Content-Type': 'text/event-stream',
           'Cache-Control': 'no-cache',
@@ -1643,7 +1711,8 @@ async function startDesktopClient(options = {}) {
         })
         return
       }
-      if (urlObj.pathname === '/__health') {
+      if (urlObj.pathname === '/__health' && req.method === 'GET') {
+        sessionAuth.assertAuthorized(req, { requireCsrf: true })
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
           JSON.stringify({
@@ -1657,14 +1726,17 @@ async function startDesktopClient(options = {}) {
         )
         return
       }
-      if (urlObj.pathname === '/__desktop_bridge.js') {
+      if (urlObj.pathname === '/__desktop_bridge.js' && req.method === 'GET') {
+        sessionAuth.assertAuthorized(req, { requireCsrf: false })
         res.writeHead(200, {
           'Content-Type': 'application/javascript; charset=utf-8',
+          'Cache-Control': 'no-store',
         })
         res.end(clientScript)
         return
       }
-      if (urlObj.pathname === '/__engine/status') {
+      if (urlObj.pathname === '/__engine/status' && req.method === 'GET') {
+        sessionAuth.assertAuthorized(req, { requireCsrf: true })
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(lineEngine.getStatus()))
         return
@@ -1673,6 +1745,7 @@ async function startDesktopClient(options = {}) {
         urlObj.pathname === '/__engine/patrol/start' &&
         req.method === 'POST'
       ) {
+        sessionAuth.assertAuthorized(req, { requireCsrf: true })
         const status = await lineEngine.startPatrol()
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(status))
@@ -1682,6 +1755,7 @@ async function startDesktopClient(options = {}) {
         urlObj.pathname === '/__engine/patrol/stop' &&
         req.method === 'POST'
       ) {
+        sessionAuth.assertAuthorized(req, { requireCsrf: true })
         const status = lineEngine.stopPatrol()
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(status))
@@ -1691,9 +1765,8 @@ async function startDesktopClient(options = {}) {
         urlObj.pathname === '/__engine/screen/start' &&
         req.method === 'POST'
       ) {
-        let raw = ''
-        for await (const chunk of req) raw += chunk
-        const body = raw ? JSON.parse(raw) : {}
+        sessionAuth.assertAuthorized(req, { requireCsrf: true })
+        const body = await readJsonBody(req, DEFAULT_MAX_BODY_BYTES)
         const status = await lineEngine.startScreen(body)
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(status))
@@ -1703,71 +1776,78 @@ async function startDesktopClient(options = {}) {
         urlObj.pathname === '/__engine/screen/stop' &&
         req.method === 'POST'
       ) {
+        sessionAuth.assertAuthorized(req, { requireCsrf: true })
         const status = lineEngine.stopScreen()
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(status))
         return
       }
       if (urlObj.pathname === '/__engine/conditions' && req.method === 'POST') {
-        let raw = ''
-        for await (const chunk of req) raw += chunk
-        const body = raw ? JSON.parse(raw) : {}
+        sessionAuth.assertAuthorized(req, { requireCsrf: true })
+        const body = await readJsonBody(req, DEFAULT_MAX_BODY_BYTES)
         const status = lineEngine.updateConditions(body)
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(status))
         return
       }
       if (urlObj.pathname === '/__engine/favorite' && req.method === 'POST') {
-        let raw = ''
-        for await (const chunk of req) raw += chunk
-        const body = raw ? JSON.parse(raw) : {}
+        sessionAuth.assertAuthorized(req, { requireCsrf: true })
+        const body = await readJsonBody(req, DEFAULT_MAX_BODY_BYTES)
         const result = await lineEngine.toggleFavorite(body)
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(result))
         return
       }
-      if (urlObj.pathname === '/__archive_stamp') {
-        if (!archiveDirAvailable) {
-          res.writeHead(404, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ error: 'Archive not mounted' }))
-          return
-        }
+      if (urlObj.pathname === '/__archive_stamp' && req.method === 'GET') {
+        sessionAuth.assertAuthorized(req, { requireCsrf: true })
+        const dir = resolveArchiveSourceDir()
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
           JSON.stringify({
-            stamp: readArchiveStamp(archiveSourceDir),
+            stamp: dir ? readArchiveStamp(dir) : '',
           }),
         )
         return
       }
-      if (urlObj.pathname === '/__archive_snapshot') {
-        if (!archiveDirAvailable) {
-          res.writeHead(404, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ error: 'Archive not mounted' }))
-          return
-        }
+      if (urlObj.pathname === '/__archive_snapshot' && req.method === 'GET') {
+        sessionAuth.assertAuthorized(req, { requireCsrf: true })
+        const dir = resolveArchiveSourceDir()
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
           JSON.stringify({
-            files: readArchiveSnapshot(archiveSourceDir),
+            files: dir ? readArchiveSnapshot(dir) : {},
           }),
         )
         return
       }
       if (urlObj.pathname === '/__ipc' && req.method === 'POST') {
-        let raw = ''
-        for await (const chunk of req) raw += chunk
-        const body = JSON.parse(raw || '{}')
-        const result = await handleIpc(body.cmd, body.args)
+        sessionAuth.assertAuthorized(req, { requireCsrf: true })
+        const body = await readJsonBody(req, LARGE_BODY_MAX_BYTES)
+        if (typeof body.cmd !== 'string' || !body.cmd) {
+          const bad = new Error('Missing IPC cmd')
+          bad.statusCode = 400
+          throw bad
+        }
+        const result = await handleIpc(body.cmd, body.args ?? {})
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ result }))
+        return
+      }
+      if (urlObj.pathname.startsWith('/__')) {
+        res.writeHead(404, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Unknown control endpoint' }))
         return
       }
 
       let relPath = decodeURIComponent(urlObj.pathname)
       if (relPath === '/' || !path.extname(relPath)) relPath = '/index.html'
-      const filePath = path.resolve(opts.distDir, '.' + relPath)
-      if (!filePath.startsWith(path.resolve(opts.distDir))) {
+      const distRoot = path.resolve(opts.distDir)
+      const filePath = path.resolve(distRoot, '.' + relPath)
+      const relativeToDist = path.relative(distRoot, filePath)
+      if (
+        relativeToDist.startsWith('..') ||
+        path.isAbsolute(relativeToDist)
+      ) {
         res.writeHead(403)
         res.end('Forbidden')
         return
@@ -1779,12 +1859,20 @@ async function startDesktopClient(options = {}) {
       }
       const ext = path.extname(filePath).toLowerCase()
       if (relPath === '/index.html') {
+        if (!sessionAuth.hasValidSessionCookie(req)) {
+          res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' })
+          res.end('Unauthorized: launch Proxy Manager from its desktop launcher.')
+          return
+        }
         let html = fs.readFileSync(filePath, 'utf8')
         html = html.replace(
           '<head>',
           '<head><script src="/__desktop_bridge.js"></script>',
         )
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        })
         res.end(html)
         return
       }
@@ -1793,7 +1881,8 @@ async function startDesktopClient(options = {}) {
       })
       fs.createReadStream(filePath).pipe(res)
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' })
+      const status = Number(err?.statusCode) || 500
+      res.writeHead(status, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ error: err?.message || String(err) }))
     }
   })
@@ -1802,6 +1891,7 @@ async function startDesktopClient(options = {}) {
   await once(server, 'listening')
 
   const uiUrl = `http://127.0.0.1:${uiPort}`
+  const bootstrapUrl = `${uiUrl}${sessionAuth.bootstrapPath}`
   let appWindowProc = null
 
   if (!opts.noWindow) {
@@ -1814,7 +1904,7 @@ async function startDesktopClient(options = {}) {
     appWindowProc = spawn(
       hostExe,
       [
-        `--app=${uiUrl}`,
+        `--app=${bootstrapUrl}`,
         `--user-data-dir=${windowProfileDir}`,
         '--window-size=1280,760',
         '--no-first-run',
@@ -1841,6 +1931,7 @@ async function startDesktopClient(options = {}) {
 
   return {
     url: uiUrl,
+    bootstrapUrl: opts.noWindow ? bootstrapUrl : undefined,
     mixedPort,
     apiPort,
     mihomoVersion: versionInfo?.version || 'unknown',
