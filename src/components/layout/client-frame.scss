@@ -160,12 +160,12 @@
   .client-toolbox{
     margin:auto;padding:0;box-sizing:border-box;border:0;border-radius:16px;
     color:var(--ink);
-    background:color-mix(in srgb,var(--surface) max(78%,var(--card-alpha,58%)),transparent);
-    backdrop-filter:blur(14px);
-    box-shadow:0 12px 36px #0d203d22;
+    background:color-mix(in srgb,var(--surface) var(--sub-alpha,62%),transparent);
+    backdrop-filter:blur(var(--sub-blur,8px));
+    box-shadow:0 12px 36px color-mix(in srgb,#0d203d calc(var(--sub-alpha,62%) * .28),transparent);
     font:400 13.5px/1.55 var(--font-soft);
     width:min(580px,94vw);max-height:90vh;
-    &::backdrop{background:#091c3844;backdrop-filter:blur(6px)}
+    &::backdrop{background:color-mix(in srgb,#091c38 calc(var(--sub-alpha,62%) * .35),transparent);backdrop-filter:blur(calc(var(--sub-blur,8px) * .5))}
     .tools-content{padding:18px 22px}
     button,a{color:var(--ink);background:transparent;text-decoration:none;border:0;border-radius:8px;font:inherit;padding:6px 10px;cursor:pointer;transition:background-color .15s ease,color .15s ease}
     button:hover:not(:disabled),a:hover,a.active{background:var(--sub-hover);color:var(--accent)}
@@ -175,12 +175,12 @@
     .tools-close{margin-left:auto;font-size:20px;line-height:1;color:var(--muted)}
     .tools-pages{
       padding:0;margin:0;list-style:none;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;
-      a,button{height:100%;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;width:100%;padding:12px 5px;background:color-mix(in srgb,var(--hover) 44%,transparent);border-radius:10px;font-weight:400;overflow-wrap:anywhere;text-align:center}
+      a,button{height:100%;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;width:100%;padding:12px 5px;background:color-mix(in srgb,var(--hover) calc(var(--sub-alpha,62%) * .65),transparent);border-radius:10px;font-weight:400;overflow-wrap:anywhere;text-align:center}
       svg{width:22px;height:22px;color:var(--accent)}
       button{cursor:grab;touch-action:none}
     }
     .tools-commands,.tools-archive>div{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
-    .tools-commands button,.tools-commands a,.tools-archive button{background:color-mix(in srgb,var(--hover) 48%,transparent);font-size:13px}
+    .tools-commands button,.tools-commands a,.tools-archive button{background:color-mix(in srgb,var(--hover) calc(var(--sub-alpha,62%) * .72),transparent);font-size:13px}
     .tools-archive,.tools-appearance{margin-top:18px;padding-top:4px}
     .tools-archive p{color:var(--muted);margin:4px 0}
     .tools-appearance label{display:grid;grid-template-columns:1fr auto;gap:8px}
