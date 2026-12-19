@@ -7,7 +7,6 @@ use std::{
     time::Duration,
 };
 use tokio::{io::AsyncWriteExt as _, net::TcpStream, process::Command, sync::Mutex, time};
-use tristr::alias::String;
 
 static PROBE: Mutex<()> = Mutex::const_new(());
 const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -34,7 +33,7 @@ async fn public_ip(port: u16, auth: &str) -> Option<String> {
     if ip.is_unspecified() || ip.is_loopback() {
         return None;
     }
-    Some(ip.to_string().into())
+    Some(ip.to_string())
 }
 
 async fn selected_nodes(uid: &str, names: &[String]) -> Result<Vec<Value>> {

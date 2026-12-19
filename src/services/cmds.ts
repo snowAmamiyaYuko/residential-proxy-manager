@@ -162,7 +162,7 @@ export async function getProxyView(): Promise<ProxyViewV1> {
 }
 
 export function measureLineExits(profileUid: string, nodes: string[]) {
-  return commands.measureLineExits(profileUid,nodes)
+  return commands.measureLineExits(profileUid, nodes)
 }
 
 // getClashLogs matches both patterns against every log line.

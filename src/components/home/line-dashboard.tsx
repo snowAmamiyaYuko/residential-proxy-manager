@@ -1,13 +1,13 @@
-import { use, useState,useEffect,useRef } from 'react'
+import { use, useState, useEffect, useRef } from 'react'
 
-import type {useHomeChain} from '@/hooks/use-home-chain'
+import type { useHomeChain } from '@/hooks/use-home-chain'
 import { LineArchiveContext } from '@/hooks/use-line-archive'
 import type { lines as LineStrings } from '@/locales/en/home.json'
 import type { Check } from '@/services/line-archive'
-import { timeOf } from '@/utils/line-location'
+import { hopName, timeOf } from '@/utils/line-location'
 
 import { LineDetails } from './line-details'
-import { LinePicker,hopName } from './line-picker'
+import { LinePicker } from './line-picker'
 
 import './line-dashboard.scss'
 
@@ -23,7 +23,7 @@ const poses = [
 interface Props {
   text: Labels
   runtime?: {
-    chain:ReturnType<typeof useHomeChain>
+    chain: ReturnType<typeof useHomeChain>
     running: boolean | undefined
     mode: string
     proxy: boolean
@@ -49,10 +49,12 @@ function tone(state: Check['state'] | undefined) {
 }
 
 export function LineDashboard({ text: t, runtime }: Props) {
-  const [tab,setTab]=useState<'favorites'|'patrol'>('favorites')
-  const [picker,setPicker]=useState<'front'|'exit'>()
-  const detailTimerRef=useRef<ReturnType<typeof setTimeout>|undefined>(undefined)
-  useEffect(()=>()=>clearTimeout(detailTimerRef.current),[])
+  const [tab, setTab] = useState<'favorites' | 'patrol'>('favorites')
+  const [picker, setPicker] = useState<'front' | 'exit'>()
+  const detailTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  )
+  useEffect(() => () => clearTimeout(detailTimerRef.current), [])
   const [focusKey, setFocusKey] = useState('')
   const [preview, setPreview] = useState<number | null>(null)
   const { archive, reading, failed } = use(LineArchiveContext)!
@@ -65,23 +67,39 @@ export function LineDashboard({ text: t, runtime }: Props) {
   for (const check of checks)
     if (!latest.has(check.key)) latest.set(check.key, check)
   const selected = byKey.get(focusKey)
-  const chain=runtime?.chain
-  const front=chain?.front
-  const exit=chain?.exit
-  const active=exit?byName.get(exit):undefined
-  const activeCheck=active?latest.get(active.key):undefined
-  const current=activeCheck?.at===archive?.checkedAt?activeCheck:undefined
-  const checking=!!archive?.checking
-  const checkingKeys=new Set(archive?.progress?.active??[])
-  const checkedNames=[...checkingKeys].map(key=>byKey.get(key)?.location).filter(Boolean).join('、')
-  const frontName=front?hopName(front,byName.get(front)?.location):t.pickFront
-  const exitName=exit?hopName(exit,active?.location):front?t.noExit:t.pickExit
-  const where=exit?exitName:frontName
-  const lastIp=current?.ip??active?.ip
-  const observedIp=chain?.ips[exit?1:0]
-  const change=!!observedIp&&!!lastIp&&observedIp!==lastIp
-  const delay=chain?.latency??(!change&&current?.state!=='failed'?active?.delay:undefined)
-  const recentPass=lines.reduce<typeof active>((winner,item)=>item.measured>(winner?.measured??'')?item:winner,undefined)
+  const chain = runtime?.chain
+  const front = chain?.front
+  const exit = chain?.exit
+  const active = exit ? byName.get(exit) : undefined
+  const activeCheck = active ? latest.get(active.key) : undefined
+  const current =
+    activeCheck?.at === archive?.checkedAt ? activeCheck : undefined
+  const checking = !!archive?.checking
+  const checkingKeys = new Set(archive?.progress?.active ?? [])
+  const checkedNames = [...checkingKeys]
+    .map((key) => byKey.get(key)?.location)
+    .filter(Boolean)
+    .join('、')
+  const frontName = front
+    ? hopName(front, byName.get(front)?.location)
+    : t.pickFront
+  const exitName = exit
+    ? hopName(exit, active?.location)
+    : front
+      ? t.noExit
+      : t.pickExit
+  const where = exit ? exitName : frontName
+  const lastIp = current?.ip ?? active?.ip
+  const observedIp = chain?.ips[exit ? 1 : 0]
+  const change = !!observedIp && !!lastIp && observedIp !== lastIp
+  const delay =
+    chain?.latency ??
+    (!change && current?.state !== 'failed' ? active?.delay : undefined)
+  const recentPass = lines.reduce<typeof active>(
+    (winner, item) =>
+      item.measured > (winner?.measured ?? '') ? item : winner,
+    undefined,
+  )
   const visible = favorites
   const recent = checks
   const state = !runtime
@@ -91,52 +109,117 @@ export function LineDashboard({ text: t, runtime }: Props) {
       : runtime.running
         ? t.coreRunning
         : t.coreStopped
-  const broken=runtime?.running===false || (current?.state==='failed'&&!observedIp)
-  function autoPose(){
-    if(broken)return 3
-    if(checking||chain?.pending)return 1
-    if(current?.state==='recovered')return 4
-    if(front)return 0
-    if(recentPass)return 2
+  const [restingIp, setRestingIp] = useState<string>()
+  const resting = !!observedIp && restingIp === observedIp
+  useEffect(() => {
+    if (!observedIp) return
+    const sleep = () => setRestingIp(observedIp)
+    let timeout = setTimeout(sleep, 900000)
+    const wake = () => {
+      clearTimeout(timeout)
+      setRestingIp(undefined)
+      timeout = setTimeout(sleep, 900000)
+    }
+    document.addEventListener('pointerdown', wake)
+    document.addEventListener('keydown', wake)
+    return () => {
+      clearTimeout(timeout)
+      document.removeEventListener('pointerdown', wake)
+      document.removeEventListener('keydown', wake)
+    }
+  }, [observedIp])
+  const broken =
+    runtime?.running === false || (current?.state === 'failed' && !observedIp)
+  function autoPose() {
+    if (broken) return 3
+    if (checking || chain?.pending || reading) return 1
+    if (resting && observedIp) return 5
+    if (current?.state === 'recovered') return 4
+    if (front) return 0
     return 5
   }
-  const activity=autoPose()
-  const face=preview??activity
-  const status=chain?.pending?t.switching:runtime?.running===false?t.coreStopped:broken?t.lost:checking?t.checking:current?.state==='recovered'?t.restoredStatus:front?t.active:archive?t.history:t.idle
-  const tip=(message:string,place:string)=>message.replace('{location}',()=>place)
-  function message(){
+  const activity = autoPose()
+  const face = preview ?? activity
+  const status = chain?.pending
+    ? t.switching
+    : runtime?.running === false
+      ? t.coreStopped
+      : broken
+        ? t.lost
+        : checking
+          ? t.checking
+          : current?.state === 'recovered'
+            ? t.restoredStatus
+            : front
+              ? t.active
+              : archive
+                ? t.history
+                : t.idle
+  const tip = (message: string, place: string) =>
+    message.replace('{location}', () => place)
+  function message() {
     if (failed) return t.failedRead
     if (reading) return t.loading
-    if (chain?.pending)return t.switching
-    if(chain?.result && chain.result!=='applied'&&chain.result!=='unchanged')return t[chain.result]
-    if (runtime?.running===false)return t.coreStopped
-    if (activity===3)return tip(t.warning,where)
-    if (checking) {
-      if(!checkedNames)return t.checkingNote
-      return tip(observedIp?t.inspectHealthy:t.inspect,checkedNames)
+    if (chain?.pending) return t.switching
+    if (chain?.result && chain.result !== 'unchanged') return t[chain.result]
+    if (chain?.blocked === 'direct') return t.direct
+    if (preview !== null) {
+      const sampleName = exit ? exitName : (recentPass?.location ?? t.line)
+      switch (preview) {
+        case 0:
+          return tip(t.connected, sampleName)
+        case 1:
+          return tip(t.inspectHealthy, checkedNames || sampleName)
+        case 2:
+          return recentPass?.speed != null
+            ? tip(t.found, recentPass.location).replace(
+                '{speed}',
+                recentPass.speed.toFixed(1),
+              )
+            : t.foundFace
+        case 3:
+          return tip(t.warning, sampleName)
+        case 4:
+          return tip(t.back, sampleName)
+        case 5:
+          return t.resting
+      }
     }
-    if(change)return t.changed
-    if(activity===4)return tip(observedIp&&observedIp===active?.ip?t.back:t.backUnknown,where)
-    if(activity===2&&recentPass?.speed!=null)return tip(t.found,recentPass.location).replace('{speed}',recentPass.speed.toFixed(1))
-    if(front&&observedIp)return tip(t.connected,where)
+    if (runtime?.running === false) return t.coreStopped
+    if (activity === 3) return tip(t.warning, where)
+    if (checking) {
+      if (!checkedNames) return t.checkingNote
+      return tip(observedIp ? t.inspectHealthy : t.inspect, checkedNames)
+    }
+    if (change) return t.changed
+    if (activity === 4)
+      return tip(
+        observedIp && observedIp === active?.ip ? t.back : t.backUnknown,
+        where,
+      )
+    if (resting && observedIp) return t.resting
+    if (front && observedIp) return tip(t.connected, where)
     if (!archive) return t.welcome
-    if(front)return t.measuring
-    if(!runtime)return t.pastNote
+    if (front) return t.measuring
+    if (!runtime) return t.pastNote
     return t.rest
   }
-  const tabs=['favorites','patrol'] as const
-  const itemCount=tab==='patrol'?recent.length:visible.length
+  const tabs = ['favorites', 'patrol'] as const
+  const itemCount = tab === 'patrol' ? recent.length : visible.length
   const offline = visible.filter(
     (line) => latest.get(line.key)?.state === 'failed',
   ).length
-  function openPicker(side:'front'|'exit'){
-    if(!chain||chain.pending)return
-    if(chain.advanced){runtime?.onManage();return}
+  function openPicker(side: 'front' | 'exit') {
+    if (!chain || chain.pending) return
+    if (chain.advanced) {
+      runtime?.onManage()
+      return
+    }
     chain.clearResult()
     setPreview(null)
     setPicker(side)
   }
-  function resetView(){
+  function resetView() {
     clearTimeout(detailTimerRef.current)
     setFocusKey('')
 
@@ -186,29 +269,74 @@ export function LineDashboard({ text: t, runtime }: Props) {
                 broken ? 'down' : checking ? 'checking' : front ? 'up' : ''
               }
             >
-              {status}
-              {checking && archive?.progress && (
+              {preview !== null
+                ? t.previewing + ' · ' + t[poses[preview]]
+                : status}
+              {activity === 5 && observedIp && preview === null && (
+                <span className="line-progress">{t.idleMinutes}</span>
+              )}
+              {preview === null && checking && archive?.progress && (
                 <span className="line-progress">
                   {t.completed} {archive.progress.done} /{' '}
                   {archive.progress.total}
                 </span>
               )}
             </div>
-            {chain?<div className="hop-path" aria-label={t.chains}>
-              <button className="hop-select" type="button" aria-label={t.pickFront+' · '+frontName} disabled={chain.pending} onClick={()=>openPicker('front')}>
-                <strong>{frontName}</strong><small>{front?chain.ips[0]||'—':'—'}</small>
-              </button>
-              <span className="hop-arrow" aria-hidden="true">→</span>
-              <button className="hop-select" type="button" aria-label={t.pickExit+' · '+exitName} disabled={chain.pending} onClick={()=>openPicker('exit')}>
-                <strong>{exitName}</strong><small>{exit?chain.ips[1]||'—':'—'}</small>
-              </button>
-              <span className="hop-delay">{delay!=null?delay+' ms':'—'}</span>
-            </div>:<><h2>{t.archive}</h2><div className="line-meta">{archive?t.favorites+' '+favorites.length+' · '+t.tested+' '+lines.length:t.safe}</div></>}
-            {picker && chain && <LinePicker chain={chain} text={t} side={picker} close={()=>setPicker(undefined)}/>}
+            {chain ? (
+              <div className="hop-path" aria-label={t.chains}>
+                <button
+                  className="hop-select"
+                  type="button"
+                  aria-label={t.pickFront + ' · ' + frontName}
+                  disabled={chain.pending}
+                  onClick={() => openPicker('front')}
+                >
+                  <strong>{frontName}</strong>
+                  <small>{front ? chain.ips[0] || '—' : '—'}</small>
+                </button>
+                <span className="hop-arrow" aria-hidden="true">
+                  →
+                </span>
+                <button
+                  className="hop-select"
+                  type="button"
+                  aria-label={t.pickExit + ' · ' + exitName}
+                  disabled={chain.pending}
+                  onClick={() => openPicker('exit')}
+                >
+                  <strong>{exitName}</strong>
+                  <small>{exit ? chain.ips[1] || '—' : '—'}</small>
+                </button>
+                <span className="hop-delay">
+                  {delay != null ? delay + ' ms' : '—'}
+                </span>
+              </div>
+            ) : (
+              <>
+                <h2>{t.archive}</h2>
+                <div className="line-meta">
+                  {archive
+                    ? t.favorites +
+                      ' ' +
+                      favorites.length +
+                      ' · ' +
+                      t.tested +
+                      ' ' +
+                      lines.length
+                    : t.safe}
+                </div>
+              </>
+            )}
+            {picker && chain && (
+              <LinePicker
+                chain={chain}
+                text={t}
+                side={picker}
+                close={() => setPicker(undefined)}
+              />
+            )}
 
-            <div className="line-speech">
-              {message()}
-            </div>
+            <div className="line-speech">{message()}</div>
             {preview !== null && (
               <button
                 className="line-reset"
@@ -312,8 +440,6 @@ export function LineDashboard({ text: t, runtime }: Props) {
                           <th>{t.status}</th>
                           <th>{t.area}</th>
 
-
-
                           <th>{t.speed} Mbps</th>
                           <th>{t.delay}</th>
                         </tr>
@@ -323,24 +449,40 @@ export function LineDashboard({ text: t, runtime }: Props) {
                           const check = latest.get(line.key)
                           const changed =
                             check?.ip && line.ip && check.ip !== line.ip
-                          const inspecting=checkingKeys.has(line.key)
-                          const label = inspecting?t.checking:changed
-                            ? t.changed
-                            : check?.state === 'failed'
-                              ? t.offline
-                              : line === active
-                                ? t.enabled
-                                : check
-                                  ? t[check.state]
-                                  : t.untested
+                          const inspecting = checkingKeys.has(line.key)
+                          const label = inspecting
+                            ? t.checking
+                            : changed
+                              ? t.changed
+                              : check?.state === 'failed'
+                                ? t.offline
+                                : line === active
+                                  ? t.enabled
+                                  : check
+                                    ? t[check.state]
+                                    : t.untested
                           return (
-                            <tr key={line.key} data-active={line === active}
-                            onDoubleClick={chain?()=>{resetView();void chain.choose('exit',line.label)}:undefined}>
+                            <tr
+                              key={line.key}
+                              data-active={line === active}
+                              onDoubleClick={
+                                chain
+                                  ? () => {
+                                      resetView()
+                                      void chain.choose('exit', line.label)
+                                    }
+                                  : undefined
+                              }
+                            >
                               <td>
                                 <span
                                   className="line-state"
                                   data-tone={
-                                    inspecting?'checking':changed ? 'uncertain' : tone(check?.state)
+                                    inspecting
+                                      ? 'checking'
+                                      : changed
+                                        ? 'uncertain'
+                                        : tone(check?.state)
                                   }
                                 >
                                   {label}
@@ -349,17 +491,20 @@ export function LineDashboard({ text: t, runtime }: Props) {
                               <td>
                                 <button
                                   type="button"
-                                  onClick={event=>{
-    clearTimeout(detailTimerRef.current)
-    if(!chain||event.detail===0)setFocusKey(line.key)
-    else if(event.detail===1)detailTimerRef.current=setTimeout(()=>setFocusKey(line.key),360)
-  }}
+                                  onClick={(event) => {
+                                    clearTimeout(detailTimerRef.current)
+                                    if (!chain || event.detail === 0)
+                                      setFocusKey(line.key)
+                                    else if (event.detail === 1)
+                                      detailTimerRef.current = setTimeout(
+                                        () => setFocusKey(line.key),
+                                        360,
+                                      )
+                                  }}
                                 >
                                   {line.location}
                                 </button>
                               </td>
-
-
 
                               <td>
                                 {changed || check?.state === 'failed'

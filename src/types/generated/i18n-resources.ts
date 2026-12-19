@@ -206,11 +206,13 @@ export interface TranslationResources {
       }
       lines: {
         active: string
+        advanced: string
         archive: string
         area: string
         auto: string
         back: string
         backFace: string
+        backUnknown: string
         badFiles: string
         cachedIp: string
         chains: string
@@ -223,28 +225,39 @@ export interface TranslationResources {
         choose: string
         close: string
         completed: string
+        connected: string
         coreRunning: string
         coreStopped: string
         currentCheck: string
         delay: string
+        delaySort: string
         detail: string
+        direct: string
         disconnect: string
         elapsed: string
         enabled: string
         failed: string
         failedRead: string
         favorites: string
+        favoriteSort: string
         followTheme: string
+        found: string
         foundFace: string
         history: string
         idle: string
+        idleMinutes: string
+        inspect: string
+        inspectHealthy: string
         ip: string
+        kept: string
         line: string
         linesCount: string
         loading: string
         locate: string
+        lost: string
         lostFace: string
         measured: string
+        measuring: string
         menu: string
         modeDirect: string
         modeGlobal: string
@@ -252,8 +265,12 @@ export interface TranslationResources {
         moon: string
         networkTools: string
         noChain: string
+        noExit: string
+        noFront: string
         noIp: string
         noLines: string
+        noMatches: string
+        noMembers: string
         noPatrol: string
         off: string
         offline: string
@@ -266,18 +283,27 @@ export interface TranslationResources {
         pastNote: string
         patrol: string
         pending: string
+        pickExit: string
+        pickFront: string
         preview: string
+        previewing: string
         protocol: string
         proxies: string
         readOnly: string
         ready: string
+        rechecked: string
         recovered: string
         refresh: string
         rest: string
+        resting: string
+        restored: string
+        restoredStatus: string
         risk: string
+        routeChanged: string
         safe: string
         saved: string
         scanFace: string
+        searchHop: string
         selectState: string
         shade: string
         skin: string
@@ -285,11 +311,14 @@ export interface TranslationResources {
         speed: string
         status: string
         sun: string
+        switchFailed: string
+        switching: string
         system: string
         tested: string
         time: string
         title: string
         tools: string
+        unavailable: string
         unknown: string
         untested: string
         warning: string

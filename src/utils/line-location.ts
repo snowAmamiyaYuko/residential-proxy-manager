@@ -159,3 +159,11 @@ export const timeOf = (stamp: string | number | undefined) => {
   const date = new Date(stamp)
   return Number.isFinite(date.valueOf()) ? date.toLocaleString() : '—'
 }
+
+export function hopName(name: string, location?: string) {
+  if (location && location !== '—') return location
+  const region = name.startsWith('OVPN ')
+    ? name.split(' | ').find((value) => value.startsWith('JP '))
+    : undefined
+  return region ? lineLocation('JP', region.slice(3), '') : name
+}

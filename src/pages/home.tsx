@@ -36,8 +36,8 @@ import { LineDashboard } from '@/components/home/line-dashboard'
 import { ProxyTunCard } from '@/components/home/proxy-tun-card'
 import { TrafficDetails } from '@/components/layout/layout-traffic'
 import { UpdateButton } from '@/components/layout/update-button'
-import { useProfiles } from '@/hooks/use-profiles'
 import { useHomeChain } from '@/hooks/use-home-chain'
+import { useProfiles } from '@/hooks/use-profiles'
 import { useSystemProxyState } from '@/hooks/use-system-proxy-state'
 import { useSystemState } from '@/hooks/use-system-state'
 import { useVerge } from '@/hooks/use-verge'
@@ -255,10 +255,10 @@ function HomePage() {
   const navigate = useNavigate()
   const mode = clashConfig?.mode?.toLowerCase()
   const running = isLoading ? undefined : runningMode !== 'NotRunning'
-  const chain=useHomeChain(current,proxyView,mode,running)
+  const chain = useHomeChain(current, proxyView, mode, running)
   return (
     <LineDashboard
-      key={location.key+(current?.uid??'')}
+      key={location.key + (current?.uid ?? '')}
       text={text}
       runtime={{
         chain,

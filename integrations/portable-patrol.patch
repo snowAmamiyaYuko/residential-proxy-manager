@@ -1,0 +1,39 @@
+diff --git a/patrol.cjs b/patrol.cjs
+--- a/patrol.cjs
++++ b/patrol.cjs
+@@ -54,17 +54,23 @@
+       parallel: Math.min(2, options.parallel || 2) }, nodes, signal);
+     const results = new Map();
++    const checking = new Set();
++    const report = () => progress(stage, results.size, nodes.length, [...checking]);
+     let index = 0;
+     const workers = bench.slots.map(async slot => {
+       while (index < nodes.length) {
+         signal.throwIfAborted();
+         const node = nodes[index++];
++        const key = keyOf(node);
++        checking.add(key);
++        report();
+         let value;
+         try { value = await inspect(bench, slot, node, signal); }
+         catch { signal.throwIfAborted(); value = { unknown: true }; }
+         results.set(node.name, value);
+-        progress(stage, results.size, nodes.length);
++        checking.delete(key);
++        report();
+       }
+     });
+     await Promise.all(workers);
+     signal.throwIfAborted();
+     if ([...results.values()].some(result => result.missed)) {
+diff --git a/patrol-schedule.cjs b/patrol-schedule.cjs
+--- a/patrol-schedule.cjs
++++ b/patrol-schedule.cjs
+@@ -30,5 +30,5 @@
+-  function status(stage, completed = 0, total = 0) {
+-    const value = JSON.stringify({ pid: process.pid, stage, completed, total, handled });
++  function status(stage, completed = 0, total = 0, active = []) {
++    const value = JSON.stringify({ pid: process.pid, stage, completed, total, handled, active });
+     if (lastStatus === value) return;
+     try {
+       atomic(statusFile, value);
