@@ -20,6 +20,7 @@
     "sun": "Sunny meadow",
     "moon": "Starry sea",
     "shade": "Background opacity",
+    "cardShade": "Card & table opacity",
     "favorites": "Favorites",
     "tested": "Past passes",
     "patrol": "Checks",

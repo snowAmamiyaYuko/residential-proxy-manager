@@ -76,6 +76,7 @@ export const translationKeys = [
   'home.lines.sun',
   'home.lines.moon',
   'home.lines.shade',
+  'home.lines.cardShade',
   'home.lines.favorites',
   'home.lines.tested',
   'home.lines.patrol',

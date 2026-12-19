@@ -143,6 +143,7 @@
     .tools-archive,.tools-appearance{border-top:1px solid var(--stroke);margin-top:16px;padding-top:14px}
     .tools-archive p{color:var(--muted);margin:4px 0}
     .tools-appearance label{display:grid;grid-template-columns:1fr auto;gap:8px}
+    .tools-appearance label+label{margin-top:12px}
     .tools-appearance input{grid-column:1/-1;accent-color:var(--accent);width:100%;margin:0;cursor:pointer}
     .tool-history{height:auto;font-size:13px}
     .tool-history .line-scroll{max-height:60vh}

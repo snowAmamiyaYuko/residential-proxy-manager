@@ -57,6 +57,10 @@ export function ClientFrame({
 }: FrameProps) {
   const [skinId, setSkin] = useLocalStorage<string>(SKIN_STORAGE_KEY, 'auto')
   const [opacity, setOpacity] = useLocalStorage('line-home-opacity', 0)
+  const [cardOpacity, setCardOpacity] = useLocalStorage(
+    'line-home-card-opacity',
+    58,
+  )
   const session = useLineArchive()
   const dialogRef = useRef<HTMLDialogElement>(null)
   const [open, setOpen] = useState(false)
@@ -69,6 +73,9 @@ export function ClientFrame({
   const shade = Number.isFinite(opacity)
     ? Math.min(100, Math.max(0, opacity))
     : 0
+  const cardShade = Number.isFinite(cardOpacity)
+    ? Math.min(100, Math.max(0, cardOpacity))
+    : 58
   const closeTools = () => dialogRef.current?.close()
   const mark = (
     <>
@@ -85,6 +92,8 @@ export function ClientFrame({
           '--portrait': 'url(' + skin.art + ')',
           '--faces': 'url(' + skin.faces + ')',
           '--shade': shade / 100,
+          '--card-alpha': cardShade + '%',
+          '--card-blur': (cardShade / 100) * 10 + 'px',
         } as CSSProperties
       }
     >
@@ -196,6 +205,18 @@ export function ClientFrame({
                       step={1}
                       value={shade}
                       onChange={(e) => setOpacity(e.target.valueAsNumber)}
+                    />
+                  </label>
+                  <label>
+                    {text.cardShade}
+                    <output>{cardShade}%</output>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={cardShade}
+                      onChange={(e) => setCardOpacity(e.target.valueAsNumber)}
                     />
                   </label>
                 </section>

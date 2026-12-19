@@ -20,6 +20,7 @@
     "sun": "晴れの花畑",
     "moon": "星空の航海",
     "shade": "背景の濃さ",
+    "cardShade": "パネルの不透明度",
     "favorites": "お気に入り",
     "tested": "合格履歴",
     "patrol": "監視履歴",

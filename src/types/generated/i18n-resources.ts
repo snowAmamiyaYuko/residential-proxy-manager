@@ -215,6 +215,7 @@ export interface TranslationResources {
         backUnknown: string
         badFiles: string
         cachedIp: string
+        cardShade: string
         chains: string
         change: string
         changed: string
