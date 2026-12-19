@@ -1,15 +1,39 @@
 use crate::{config::Config, utils::dirs};
 use anyhow::{Context as _, Result, ensure};
+use clash_verge_logging::{Type, logging};
 use serde_json::{Value, json};
 use std::{
     net::{IpAddr, Ipv4Addr, TcpListener},
+    path::Path,
     process::Stdio,
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
-use tokio::{io::AsyncWriteExt as _, net::TcpStream, process::Command, sync::Mutex, time};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpStream,
+    process::{Child, Command},
+    sync::{Mutex, Notify},
+    time,
+};
 
 static PROBE: Mutex<()> = Mutex::const_new(());
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+static CANCEL: Notify = Notify::const_new();
 const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
+const STDERR_LIMIT: u64 = 512;
+
+async fn wait_cancelled(generation: u64) {
+    loop {
+        let notified = CANCEL.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if GENERATION.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        notified.await;
+    }
+}
 
 async fn public_ip(port: u16, auth: &str) -> Option<String> {
     let proxy = reqwest::Proxy::all(format!("http://{LOOPBACK}:{port}")).ok()?.basic_auth("probe", auth);
@@ -57,11 +81,84 @@ async fn selected_nodes(uid: &str, names: &[String]) -> Result<Vec<Value>> {
     Ok(nodes)
 }
 
+async fn wait_ports(child: &mut Child, ports: &[u16]) -> Result<()> {
+    for &port in ports {
+        time::timeout(Duration::from_secs(4), async {
+            loop {
+                ensure!(child.try_wait()?.is_none(), "Probe core stopped");
+                if TcpStream::connect((LOOPBACK, port)).await.is_ok() {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                time::sleep(Duration::from_millis(80)).await;
+            }
+        })
+        .await??;
+    }
+    Ok(())
+}
+
+async fn probe_ports(child: &mut Child, bytes: &[u8], ports: &[u16], password: &str) -> Result<Vec<String>> {
+    let mut stdin = child.stdin.take().context("Probe input unavailable")?;
+    stdin.write_all(bytes).await?;
+    drop(stdin);
+    wait_ports(child, ports).await?;
+    let ips = futures::future::join_all(ports.iter().map(|&port| public_ip(port, password))).await;
+    Ok(ips.into_iter().map(Option::unwrap_or_default).collect())
+}
+
+async fn run_probe(
+    binary: &Path,
+    directory: &Path,
+    bytes: &[u8],
+    ports: &[u16],
+    password: &str,
+    generation: u64,
+) -> Result<Vec<String>> {
+    let mut command = Command::new(binary);
+    command.arg("-d").arg(directory).args(["-f", "-"])
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    let mut child = command.spawn()?;
+    let stderr = child.stderr.take();
+    let outcome = tokio::select! {
+        biased;
+        () = wait_cancelled(generation) => Err(anyhow::anyhow!("Probe superseded")),
+        result = time::timeout(Duration::from_secs(21), probe_ports(&mut child, bytes, ports, password)) => {
+            result.context("Probe timeout")?
+        }
+    };
+    let _ = child.kill().await;
+    // Drain stderr only after child exit so a live process cannot block and failures retain diagnostics.
+    if outcome.is_err()
+        && GENERATION.load(Ordering::SeqCst) == generation
+        && let Some(pipe) = stderr
+    {
+        let mut buf = Vec::new();
+        if let Ok(Ok(_)) = time::timeout(
+            Duration::from_millis(200),
+            pipe.take(STDERR_LIMIT).read_to_end(&mut buf),
+        )
+        .await
+        {
+            let text = String::from_utf8_lossy(&buf).replace(password, "[redacted]");
+            let snippet = text.trim();
+            if !snippet.is_empty() {
+                logging!(warn, Type::Core, "Line probe stderr: {snippet}");
+            }
+        }
+    }
+    outcome
+}
+
 // Independent inbound listeners force A and A→B respectively, without changing live routes.
 // Feed the config over stdin; proxy credentials must not appear in files, logs or arguments.
 pub(crate) async fn measure(uid: &str, names: &[String]) -> Result<Vec<String>> {
     ensure!((1..=2).contains(&names.len()) && names.first() != names.get(1), "Invalid path");
+    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    CANCEL.notify_waiters();
     let _guard = PROBE.lock().await;
+    ensure!(GENERATION.load(Ordering::SeqCst) == generation, "Probe superseded");
     let nodes = selected_nodes(uid, names).await?;
     let core = Config::verge().await.latest_arc().get_valid_clash_core();
     let binary = dirs::clash_core_path(core.as_str())?;
@@ -79,36 +176,8 @@ pub(crate) async fn measure(uid: &str, names: &[String]) -> Result<Vec<String>> 
     }))?;
     let directory = std::env::temp_dir().join(format!("verge-probe-{}", nanoid::nanoid!()));
     tokio::fs::create_dir(&directory).await?;
-    let mut command = Command::new(binary);
-    command.arg("-d").arg(&directory).args(["-f", "-"])
-        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(0x08000000);
     drop(reserved);
-    let outcome = async {
-        let mut child = command.spawn()?;
-        let run = async {
-            let mut stdin = child.stdin.take().context("Probe input unavailable")?;
-            stdin.write_all(&bytes).await?;
-            drop(stdin);
-            for &port in &ports {
-                time::timeout(Duration::from_secs(4), async {
-                    loop {
-                        ensure!(child.try_wait()?.is_none(), "Probe core stopped");
-                        if TcpStream::connect((LOOPBACK, port)).await.is_ok() {
-                            return Ok::<_, anyhow::Error>(());
-                        }
-                        time::sleep(Duration::from_millis(80)).await;
-                    }
-                }).await??;
-            }
-            let ips = futures::future::join_all(ports.iter().map(|&port| public_ip(port, &password))).await;
-            Ok::<_, anyhow::Error>(ips.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>())
-        };
-        let result = time::timeout(Duration::from_secs(21), run).await;
-        let _ = child.kill().await;
-        result.context("Probe timeout")?
-    }.await;
+    let outcome = Box::pin(run_probe(&binary, &directory, &bytes, &ports, &password, generation)).await;
     let _ = tokio::fs::remove_dir_all(&directory).await;
     outcome
 }

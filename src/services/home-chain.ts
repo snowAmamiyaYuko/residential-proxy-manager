@@ -21,6 +21,7 @@ interface RouteSelection {
   fixed?: string
   kind: string
   nodes: string[]
+  hadSaved: boolean
 }
 
 export function readRoute(
@@ -36,6 +37,7 @@ export function readRoute(
     now: group.now,
     fixed: group.fixed,
     nodes: active ? saved.nodes : group.now ? [group.now] : [],
+    hadSaved: Boolean(saved),
   }
 }
 
@@ -51,8 +53,8 @@ async function routeDelay(target: string) {
     'https://www.gstatic.com/generate_204',
   ]) {
     try {
-      const { delay } = await delayProxyByName(target, url, 16000)
-      if (Number.isFinite(delay) && delay > 0 && delay < 16000) return delay
+      const { delay } = await delayProxyByName(target, url, 12000)
+      if (Number.isFinite(delay) && delay > 0 && delay < 12000) return delay
     } catch {
       // A single test site may be unavailable.
     }
@@ -109,6 +111,18 @@ export async function changeRoute(original: RouteSelection, nodes: string[]) {
       original.kind === 'URLTest' &&
       !original.fixed &&
       original.nodes.length === 1
+    // Delete a newly created broken chain instead of leaving it behind in proxy_chains.
+    if (nodes.length > 1 && original.nodes.length === 1 && !original.hadSaved) {
+      await setProxyChain(uid, [group], 'delete')
+      const cleaned = await snapshot()
+      if (
+        cleaned &&
+        (automatic
+          ? !cleaned.route.fixed
+          : same(cleaned.route.nodes, original.nodes))
+      )
+        return 'restored' as const
+    }
     await apply(original.nodes, automatic)
     const restored = await snapshot()
     return restored &&

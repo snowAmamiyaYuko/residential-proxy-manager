@@ -1,12 +1,14 @@
-import { createContext, useEffect, useState } from 'react'
+import { createContext, useCallback, useEffect, useState } from 'react'
 
 import {
+  findDiscoveredLine,
   loadArchive,
   patrolStamp,
   selectDirectory,
   selectedFiles,
   sourceForDirectory,
   type Archive,
+  type LineRecord,
 } from '@/services/line-archive'
 import { useQuery } from '@/services/query-client'
 
@@ -16,7 +18,12 @@ interface Session {
   archive: Archive
   folder?: FileSystemDirectoryHandle
   stamp?: string
+  discovered?: LineRecord
 }
+
+const isPermissionError = (error: unknown) =>
+  error instanceof DOMException &&
+  (error.name === 'NotAllowedError' || error.name === 'SecurityError')
 
 export function useLineArchive() {
   const [reading, setReading] = useState(false)
@@ -33,26 +40,40 @@ export function useLineArchive() {
     const folder = data?.folder
     if (!folder || reading) return
     let cancelled = false
+    let failures = 0
     let timer: ReturnType<typeof setTimeout>
     const check = async () => {
       if (cancelled) return
       try {
         if (!document.hidden) {
           const stamp = await patrolStamp(folder)
+          failures = 0
+          if (!cancelled) setFailed(false)
           if (!cancelled && stamp !== data.stamp) {
             const archive = await loadArchive(sourceForDirectory(folder))
             if (cancelled) return
             await mutate(
-              (previous) =>
-                previous === data ? { archive, folder, stamp } : previous,
+              (previous) => {
+                if (previous !== data) return previous
+                const discovered =
+                  findDiscoveredLine(previous.archive, archive) ??
+                  previous.discovered
+                return { archive, folder, stamp, discovered }
+              },
               { revalidate: false },
             )
             return
           }
         }
-      } catch {
-        if (!cancelled) setFailed(true)
-        return
+      } catch (error) {
+        if (cancelled) return
+        if (isPermissionError(error)) {
+          setFailed(true)
+          return
+        }
+        // Windows atomic file replacement can briefly fail reads; keep polling instead of stopping permanently.
+        failures += 1
+        if (failures >= 3) setFailed(true)
       }
       if (!cancelled) timer = setTimeout(check, 5000)
     }
@@ -66,11 +87,16 @@ export function useLineArchive() {
   const read = async (source: Source, folder?: FileSystemDirectoryHandle) => {
     setReading(true)
     try {
+      const stamp = folder ? await patrolStamp(folder) : undefined
+      const archive = await loadArchive(source)
       await mutate(
-        async () => {
-          const stamp = folder ? await patrolStamp(folder) : undefined
-          const archive = await loadArchive(source)
-          return { archive, folder, stamp }
+        (previous) => {
+          const sameFolder = Boolean(folder && previous?.folder === folder)
+          const discovered = sameFolder
+            ? (findDiscoveredLine(previous?.archive, archive) ??
+              previous?.discovered)
+            : undefined
+          return { archive, folder, stamp, discovered }
         },
         { revalidate: false },
       )
@@ -97,9 +123,21 @@ export function useLineArchive() {
     }
   }
 
+  const clearDiscovered = useCallback(() => {
+    void mutate(
+      (previous) =>
+        previous?.discovered
+          ? { ...previous, discovered: undefined }
+          : previous,
+      { revalidate: false },
+    )
+  }, [mutate])
+
   const folder = data?.folder
   return {
     archive: data?.archive,
+    discovered: data?.discovered,
+    clearDiscovered,
     reading,
     failed,
     choose,

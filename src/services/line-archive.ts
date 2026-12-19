@@ -115,7 +115,63 @@ export async function patrolStamp(folder: FileSystemDirectoryHandle) {
       },
     ),
   )
-  return JSON.stringify(stamps)
+  let latestReport: [string, number, number] | [string, null] | null = null
+  try {
+    const reports = await folder.getDirectoryHandle('reports')
+    let newest = ''
+    let newestDir: FileSystemDirectoryHandle | undefined
+    for await (const [name, entry] of reports.entries()) {
+      if (
+        entry.kind === 'directory' &&
+        report.test(`reports/${name}/results.csv`) &&
+        name > newest
+      ) {
+        newest = name
+        newestDir = entry as FileSystemDirectoryHandle
+      }
+    }
+    if (newestDir) {
+      try {
+        const csv = await (
+          await newestDir.getFileHandle('results.csv')
+        ).getFile()
+        latestReport = [newest, csv.lastModified, csv.size]
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'NotFoundError')
+          latestReport = [newest, null]
+        else throw error
+      }
+    }
+  } catch (error) {
+    if (!(error instanceof DOMException && error.name === 'NotFoundError'))
+      throw error
+  }
+  return JSON.stringify([...stamps, latestReport])
+}
+
+export function findDiscoveredLine(
+  previous: Archive | undefined,
+  next: Archive,
+): LineRecord | undefined {
+  if (!previous) return undefined
+  const prior = new Map(previous.lines.map((line) => [line.key, line.measured]))
+  let best: LineRecord | undefined
+  for (const line of next.lines) {
+    if (!line.measured) continue
+    const before = prior.get(line.key)
+    const isNew = before === undefined || line.measured > before
+    if (!isNew) continue
+    if (
+      !best ||
+      line.measured > best.measured ||
+      (line.measured === best.measured &&
+        ((line.speed ?? -1) > (best.speed ?? -1) ||
+          ((line.speed ?? -1) === (best.speed ?? -1) &&
+            (line.risk ?? 101) < (best.risk ?? 101))))
+    )
+      best = line
+  }
+  return best
 }
 
 async function labelKey(label: string) {

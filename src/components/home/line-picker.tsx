@@ -116,7 +116,7 @@ export function LinePicker({ chain, text: t, side, close }: Props) {
                           ? t.risk + ' ' + item.line.risk
                           : '',
                         item.line?.speed != null
-                          ? item.line.speed + ' Mbps'
+                          ? item.line.speed.toFixed(1) + ' Mbps'
                           : '',
                       ]
                         .filter(Boolean)

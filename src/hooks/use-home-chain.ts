@@ -127,21 +127,32 @@ export function useHomeChain(
   }, [archive, config, groupName, profile, view])
   const path = current?.nodes ?? []
   const advanced = path.length > 2
+  const singleChoice =
+    path.length === 1
+      ? choices.find((node) => node.name === path[0])
+      : undefined
   const front =
     path.length > 1
       ? path[0]
-      : choices.find((node) => !node.exit && node.name === path[0])?.name
-  const exit = path.length > 1 ? path.at(-1) : undefined
+      : singleChoice && !singleChoice.exit
+        ? singleChoice.name
+        : undefined
+  const exit =
+    path.length > 1
+      ? path.at(-1)
+      : singleChoice?.exit
+        ? singleChoice.name
+        : undefined
   const uid = current?.uid
   const key = JSON.stringify([uid, groupName, front, exit, revision])
   useEffect(() => {
-    if (!uid || !front || !running || advanced || pending) return
+    const targets =
+      front && exit ? [front, exit] : front ? [front] : exit ? [exit] : []
+    if (!uid || !targets.length || !running || advanced || pending) return
     let stale = false
     const poll = async () => {
-      const ips = await measureLineExits(
-        uid,
-        exit ? [front, exit] : [front],
-      ).catch(() => [])
+      const measured = await measureLineExits(uid, targets).catch(() => [])
+      const ips = !front && exit ? ['', measured[0] ?? ''] : measured
       if (!stale) setMeasurement({ key, ips })
     }
     const timer = setTimeout(() => void poll(), 250)
@@ -175,10 +186,14 @@ export function useHomeChain(
       setResult('noFront')
       return
     }
-    if (
-      !choices.some((c) => c.name === nextFront && !c.exit) ||
-      (nextExit && !choices.some((c) => c.name === nextExit && c.exit))
-    ) {
+    const validFront =
+      nextFront === front ||
+      choices.some((c) => c.name === nextFront && !c.exit)
+    const validExit =
+      !nextExit ||
+      nextExit === exit ||
+      choices.some((c) => c.name === nextExit && c.exit)
+    if (!validFront || !validExit) {
       setResult('unavailable')
       return
     }

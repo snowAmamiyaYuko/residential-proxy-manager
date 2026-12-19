@@ -57,7 +57,13 @@ export function LineDashboard({ text: t, runtime }: Props) {
   useEffect(() => () => clearTimeout(detailTimerRef.current), [])
   const [focusKey, setFocusKey] = useState('')
   const [preview, setPreview] = useState<number | null>(null)
-  const { archive, reading, failed } = use(LineArchiveContext)!
+  const { archive, discovered, clearDiscovered, reading, failed } =
+    use(LineArchiveContext)!
+  useEffect(() => {
+    if (!discovered) return
+    const timer = setTimeout(clearDiscovered, 60000)
+    return () => clearTimeout(timer)
+  }, [discovered, clearDiscovered])
   const lines = archive?.lines ?? []
   const byKey = new Map(lines.map((line) => [line.key, line]))
   const byName = new Map(lines.map((line) => [line.label, line]))
@@ -128,14 +134,16 @@ export function LineDashboard({ text: t, runtime }: Props) {
       document.removeEventListener('keydown', wake)
     }
   }, [observedIp])
+  const connected = Boolean(front || exit)
   const broken =
     runtime?.running === false || (current?.state === 'failed' && !observedIp)
   function autoPose() {
     if (broken) return 3
     if (checking || chain?.pending || reading) return 1
-    if (resting && observedIp) return 5
     if (current?.state === 'recovered') return 4
-    if (front) return 0
+    if (discovered) return 2
+    if (resting && observedIp) return 5
+    if (connected) return 0
     return 5
   }
   const activity = autoPose()
@@ -150,11 +158,13 @@ export function LineDashboard({ text: t, runtime }: Props) {
           ? t.checking
           : current?.state === 'recovered'
             ? t.restoredStatus
-            : front
-              ? t.active
-              : archive
-                ? t.history
-                : t.idle
+            : discovered
+              ? t.foundFace
+              : connected
+                ? t.active
+                : archive
+                  ? t.history
+                  : t.idle
   const tip = (message: string, place: string) =>
     message.replace('{location}', () => place)
   function message() {
@@ -197,10 +207,17 @@ export function LineDashboard({ text: t, runtime }: Props) {
         observedIp && observedIp === active?.ip ? t.back : t.backUnknown,
         where,
       )
+    if (activity === 2 && discovered)
+      return discovered.speed != null
+        ? tip(t.found, discovered.location).replace(
+            '{speed}',
+            discovered.speed.toFixed(1),
+          )
+        : t.foundFace
     if (resting && observedIp) return t.resting
-    if (front && observedIp) return tip(t.connected, where)
+    if (connected && observedIp) return tip(t.connected, where)
     if (!archive) return t.welcome
-    if (front) return t.measuring
+    if (connected) return t.measuring
     if (!runtime) return t.pastNote
     return t.rest
   }
@@ -216,11 +233,13 @@ export function LineDashboard({ text: t, runtime }: Props) {
       return
     }
     chain.clearResult()
+    clearDiscovered()
     setPreview(null)
     setPicker(side)
   }
   function resetView() {
     clearTimeout(detailTimerRef.current)
+    clearDiscovered()
     setFocusKey('')
 
     setPreview(null)
@@ -266,12 +285,23 @@ export function LineDashboard({ text: t, runtime }: Props) {
             <div
               className="line-state"
               data-tone={
-                broken ? 'down' : checking ? 'checking' : front ? 'up' : ''
+                broken
+                  ? 'down'
+                  : checking
+                    ? 'checking'
+                    : activity === 2
+                      ? 'uncertain'
+                      : connected
+                        ? 'up'
+                        : ''
               }
             >
               {preview !== null
                 ? t.previewing + ' · ' + t[poses[preview]]
                 : status}
+              {preview === null && (activity === 2 || activity === 4) && (
+                <span className="line-progress">{t.rechecked}</span>
+              )}
               {activity === 5 && observedIp && preview === null && (
                 <span className="line-progress">{t.idleMinutes}</span>
               )}
@@ -468,6 +498,7 @@ export function LineDashboard({ text: t, runtime }: Props) {
                               onDoubleClick={
                                 chain
                                   ? () => {
+                                      if (chain.pending) return
                                       resetView()
                                       void chain.choose('exit', line.label)
                                     }
@@ -482,7 +513,11 @@ export function LineDashboard({ text: t, runtime }: Props) {
                                       ? 'checking'
                                       : changed
                                         ? 'uncertain'
-                                        : tone(check?.state)
+                                        : check?.state === 'failed'
+                                          ? 'down'
+                                          : line === active
+                                            ? 'up'
+                                            : tone(check?.state)
                                   }
                                 >
                                   {label}

@@ -20,7 +20,7 @@ export function LineDetails({
     [text.protocol, 'OpenVPN · ' + line.protocol],
     [text.measured, timeOf(line.measured)],
     [text.risk, line.risk ?? '—'],
-    [text.speed, line.speed === null ? '—' : line.speed + ' Mbps'],
+    [text.speed, line.speed === null ? '—' : line.speed.toFixed(1) + ' Mbps'],
     [text.delay, line.delay === null ? '—' : line.delay + ' ms'],
     [text.currentCheck, timeOf(check?.at)],
     [text.checkedIp, check?.ip || '—'],
