@@ -27,7 +27,6 @@
     b{font-weight:400;color:var(--ink)}
     b[data-on=true]{color:var(--on-pink);font-weight:500;text-shadow:var(--on-pink-shadow)}
     b[data-on=false]{color:inherit;font-weight:inherit}
-    >span:last-child,>button.bar-action:last-child{margin-left:auto}
     button.bar-action{
       padding:2px 4px;margin:-2px -4px;border:0;border-radius:5px;background:transparent;
       color:inherit;font:inherit;display:inline-flex;align-items:center;gap:.35em;
