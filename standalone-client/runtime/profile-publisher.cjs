@@ -275,6 +275,17 @@ function createProfilePublisher({
     return { valid: true, reason: null }
   }
 
+  function markStateUncertain(reason) {
+    autoPublishPaused = true
+    autoPublishPauseReason = String(
+      reason || '运行时配置恢复失败，状态不确定，已暂停自动发布',
+    )
+    writeLog?.(
+      'ERROR',
+      `CRITICAL: Runtime state marked uncertain; pausing auto-publish: ${autoPublishPauseReason}`,
+    )
+  }
+
   async function commitOverlayUnlocked({
     targetUid,
     currentFingerprint,
@@ -289,12 +300,36 @@ function createProfilePublisher({
       )
     }
 
+    // R-P0-05 + R-P1-06: Protect ALL active single-hop/fixed/chain exits inside
+    // commitOverlayUnlocked itself so NO caller (publish, addFavorite, retire,
+    // cleanup) can ever silently drop an active exit whose backing file is missing.
+    const prevManifest = structuredClone(manifest)
+    const prevEntry = prevManifest.byProfile[targetUid]
+    const protectedNodes = await collectProtectedNodeNames(targetUid)
+    const mergedRefs = []
+    const mergedNames = new Set()
+    const mergedRequired = new Set(requiredRefNames)
+    for (const ref of nextRefs || []) {
+      if (!ref?.name || mergedNames.has(ref.name)) continue
+      mergedNames.add(ref.name)
+      mergedRefs.push(ref)
+    }
+    for (const prevRef of prevEntry?.refs || []) {
+      if (prevRef?.name && protectedNodes.has(prevRef.name)) {
+        if (!mergedNames.has(prevRef.name)) {
+          mergedNames.add(prevRef.name)
+          mergedRefs.push(prevRef)
+        }
+        mergedRequired.add(prevRef.name)
+      }
+    }
+
     // R-P1-06: Verify every ref resolves from persisted disk storage before reload;
-    // fail explicitly when a required ref is missing or all requested refs are missing.
+    // fail explicitly when a required/protected ref is missing or all requested refs are missing.
     const validRefs = []
     const missingNames = []
     const seen = new Set()
-    for (const ref of nextRefs) {
+    for (const ref of mergedRefs) {
       if (!ref?.name || seen.has(ref.name)) continue
       const resolved = resolveSingleExitRef(engineDir, ref)
       if (!resolved) {
@@ -309,21 +344,19 @@ function createProfilePublisher({
       validRefs.push(ref)
     }
 
-    for (const reqName of requiredRefNames) {
+    for (const reqName of mergedRequired) {
       if (!seen.has(reqName)) {
         throw new Error(
           `无法发布出口 "${reqName}"：磁盘持久化源文件不存在。`,
         )
       }
     }
-    if (!allowEmptyReplace && nextRefs.length > 0 && validRefs.length === 0) {
+    if (!allowEmptyReplace && mergedRefs.length > 0 && validRefs.length === 0) {
       throw new Error(
-        `中止发布：请求的 ${nextRefs.length} 条出口引用均无法从磁盘解析（${missingNames.slice(0, 3).join(', ')}），保留旧清单。`,
+        `中止发布：请求的 ${mergedRefs.length} 条出口引用均无法从磁盘解析（${missingNames.slice(0, 3).join(', ')}），保留旧清单。`,
       )
     }
 
-    const prevManifest = structuredClone(manifest)
-    const prevEntry = prevManifest.byProfile[targetUid]
     const nextManifest = {
       version: 1,
       byProfile: {
@@ -463,9 +496,11 @@ function createProfilePublisher({
   /**
    * Atomically writes the favorite JSON file AND updates the overlay inside
    * the SAME `runSerialized` boundary so rapid unfavorite -> re-favorite calls
-   * can never interleave (R-P0-04).
+   * can never interleave (R-P0-04). When `targetUid` is supplied and the active
+   * profile switched while queued, persists the shared favorite file without
+   * mutating the newly switched profile's overlay.
    */
-  async function addFavoriteAtomic({ refKey, node, ref }) {
+  async function addFavoriteAtomic({ refKey, node, ref, targetUid }) {
     return runSerialized(async () => {
       const safeKey = path.basename(String(refKey || ''))
       if (!safeKey || !node || !ref?.name) {
@@ -483,6 +518,13 @@ function createProfilePublisher({
       const uid = getCurrentUid()
       if (!uid) {
         return { ok: true, synced: false, skipped: 'no_active_profile' }
+      }
+      if (targetUid && uid !== targetUid) {
+        writeLog?.(
+          'INFO',
+          `Saved shared favorite "${ref.name}" without mutating newly switched profile ${uid} (intent was ${targetUid}).`,
+        )
+        return { ok: true, synced: false, skipped: 'profile_switched' }
       }
       const existingRefs = getRefsForProfile(uid)
       if (existingRefs.some((r) => r.name === ref.name)) {
@@ -510,11 +552,14 @@ function createProfilePublisher({
     })
   }
 
-  async function ensureFavoriteInOverlay({ ref }) {
+  async function ensureFavoriteInOverlay({ ref, targetUid }) {
     return runSerialized(async () => {
       const uid = getCurrentUid()
       if (!uid || !ref?.name) {
         return { ok: false, skipped: 'no_active_profile' }
+      }
+      if (targetUid && uid !== targetUid) {
+        return { ok: false, skipped: 'profile_switched' }
       }
       const existingRefs = getRefsForProfile(uid)
       if (existingRefs.some((r) => r.name === ref.name)) {
@@ -537,9 +582,11 @@ function createProfilePublisher({
    * - Protects active single-hop selected, fixed, AND multi-hop chain exits.
    * - Moves backing file to `retired-favorites/` immediately so `favorites/`
    *   reflects unfavorited state while disk resolution stays intact if active.
+   * - If `targetUid` changed while queued, retires shared favorite without
+   *   mutating the newly switched profile's overlay.
    * - If not currently active, removes overlay ref and GCs `retired-favorites/`.
    */
-  async function retireFavoriteFromOverlay({ refKey }) {
+  async function retireFavoriteFromOverlay({ refKey, targetUid }) {
     return runSerialized(async () => {
       const safeKey = path.basename(String(refKey || ''))
       if (!safeKey) return { ok: true, removedFromOverlay: false }
@@ -556,6 +603,18 @@ function createProfilePublisher({
       if (!uid) {
         gcRetiredFavorites()
         return { ok: true, removedFromOverlay: false }
+      }
+      if (targetUid && uid !== targetUid) {
+        gcRetiredFavorites()
+        writeLog?.(
+          'INFO',
+          `Retired shared favorite (${safeKey.slice(0, 8)}) without mutating newly switched profile ${uid} (intent was ${targetUid}).`,
+        )
+        return {
+          ok: true,
+          removedFromOverlay: false,
+          skipped: 'profile_switched',
+        }
       }
 
       const existingRefs = getRefsForProfile(uid)
@@ -646,6 +705,7 @@ function createProfilePublisher({
       paused: autoPublishPaused,
       reason: autoPublishPauseReason,
     }),
+    markStateUncertain,
     applyOverlayToParsedBase,
     publishOverlay,
     addFavoriteAtomic,

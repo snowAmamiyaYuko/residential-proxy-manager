@@ -352,6 +352,7 @@ function createLineEngine({
   composerLib,
   qualityLib,
   getActiveConfig,
+  getCurrentUid,
   capturePublishBaseline,
   verifyPublishBaseline,
   getReferencedCandidateFiles,
@@ -1359,16 +1360,23 @@ function createLineEngine({
           ? sha256(cleanLabel)
           : ''
     if (!hash) throw new Error('无效的线路标识。')
+    // R-P0-04: Capture intent profile UID at entry so queued favorite operations
+    // never mutate a newly switched profile's overlay.
+    const targetUid =
+      typeof getCurrentUid === 'function' ? getCurrentUid() || '' : ''
 
     const favFile = path.join(engineDir, 'favorites', `${hash}.json`)
     if (!favorite) {
       let synced = true
       let syncError = ''
       let keptForActiveChain = false
+      let skipped = ''
       if (typeof onRetireFavorite === 'function') {
         try {
-          const outcome = await onRetireFavorite({ refKey: hash })
+          const outcome = await onRetireFavorite({ refKey: hash, targetUid })
           keptForActiveChain = Boolean(outcome?.keptForActiveChain)
+          skipped = outcome?.skipped || ''
+          if (skipped) synced = false
         } catch (err) {
           synced = false
           syncError = err?.message || String(err)
@@ -1382,7 +1390,7 @@ function createLineEngine({
       }
       writeLog(
         'INFO',
-        `Removed favorite line (${hash.slice(0, 8)}, synced=${synced}, keptForActiveChain=${keptForActiveChain}).`,
+        `Removed favorite line (${hash.slice(0, 8)}, synced=${synced}, keptForActiveChain=${keptForActiveChain}${skipped ? `, skipped=${skipped}` : ''}).`,
       )
       return {
         ok: true,
@@ -1390,6 +1398,7 @@ function createLineEngine({
         key: hash,
         synced,
         keptForActiveChain,
+        ...(skipped ? { skipped } : {}),
         ...(syncError ? { syncError } : {}),
       }
     }
@@ -1457,6 +1466,7 @@ function createLineEngine({
 
     let synced = true
     let syncError = ''
+    let skipped = ''
     if (typeof onAddFavoriteAtomic === 'function') {
       // R-P0-04: Write favorite JSON + sync overlay inside the SAME serialized lock
       const res = await onAddFavoriteAtomic({
@@ -1467,9 +1477,11 @@ function createLineEngine({
           sourceKind: 'favorite',
           refKey: finalHash,
         },
+        targetUid,
       })
       synced = res?.synced !== false
       syncError = res?.syncError || ''
+      skipped = res?.skipped || ''
     } else {
       atomicWrite(
         path.join(engineDir, 'favorites', `${finalHash}.json`),
@@ -1477,14 +1489,19 @@ function createLineEngine({
       )
       if (typeof onEnsureExitInProfile === 'function') {
         try {
-          await onEnsureExitInProfile({
+          const res = await onEnsureExitInProfile({
             ref: {
               name: cleanLabel,
               sourceKind: 'favorite',
               refKey: finalHash,
             },
             node: savedNode,
+            targetUid,
           })
+          if (res?.skipped) {
+            synced = false
+            skipped = res.skipped
+          }
         } catch (err) {
           synced = false
           syncError = err?.message || String(err)
@@ -1498,13 +1515,14 @@ function createLineEngine({
 
     writeLog(
       'INFO',
-      `Added favorite line (${finalHash.slice(0, 8)}, synced=${synced}).`,
+      `Added favorite line (${finalHash.slice(0, 8)}, synced=${synced}${skipped ? `, skipped=${skipped}` : ''}).`,
     )
     return {
       ok: true,
       favorite: true,
       key: finalHash,
       synced,
+      ...(skipped ? { skipped } : {}),
       ...(syncError ? { syncError } : {}),
     }
   }

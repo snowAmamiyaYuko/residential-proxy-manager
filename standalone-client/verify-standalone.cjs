@@ -1139,6 +1139,223 @@ const yaml = require('js-yaml')
       'Failed registry write must roll back written YAML files to v1',
     )
 
+    // R-P0-02 Round 4: Double failure (registry write + rollback restore) must surface rollbackErrors
+    let doubleRollbackErr = null
+    try {
+      importClashVergeProfiles({
+        sourceDir: fakeClash,
+        stateDir: clearedDir,
+        yamlLib: yaml,
+        validateYaml: () => {},
+        writeRegistryFile: () => {
+          throw new Error('INJECTED_REGISTRY_WRITE_FAIL')
+        },
+        rollbackWriter: () => {
+          throw new Error('INJECTED_ROLLBACK_IO_FAIL')
+        },
+      })
+    } catch (err) {
+      doubleRollbackErr = err
+    }
+    assert.ok(doubleRollbackErr, 'Double failure must throw')
+    assert.equal(doubleRollbackErr.rollbackFailed, true)
+    assert.ok(
+      Array.isArray(doubleRollbackErr.rollbackErrors) &&
+        doubleRollbackErr.rollbackErrors.length >= 1,
+      'rollbackErrors must list failed restore paths',
+    )
+    assert.ok(String(doubleRollbackErr.message).includes('rollback failed'))
+
+    // R-P0-04 Round 4: targetUid mismatch on addFavoriteAtomic & retireFavoriteFromOverlay
+    // persists/retires shared favorite on disk without mutating newly switched profile overlay
+    const key4 = sha256Text('Synthetic-Overlay-Exit-StaleUid')
+    const engineNode4 = {
+      name: 'Synthetic-Overlay-Exit-StaleUid',
+      type: 'http',
+      server: '198.51.100.44',
+      port: 8443,
+      tls: true,
+    }
+    const prevRefsP1 = app.profilePublisher.getRefsForProfile('p1').map((r) => r.name)
+    const staleAddRes = await app.profilePublisher.addFavoriteAtomic({
+      refKey: key4,
+      node: engineNode4,
+      ref: { name: engineNode4.name, sourceKind: 'favorite', refKey: key4 },
+      targetUid: 'old-profile-uid',
+    })
+    assert.equal(staleAddRes.ok, true)
+    assert.equal(staleAddRes.synced, false)
+    assert.equal(staleAddRes.skipped, 'profile_switched')
+    assert.equal(
+      fs.existsSync(path.join(engineFavDir, `${key4}.json`)),
+      true,
+      'Shared favorite file must still be written on disk',
+    )
+    assert.deepEqual(
+      app.profilePublisher.getRefsForProfile('p1').map((r) => r.name),
+      prevRefsP1,
+      'Stale targetUid addFavoriteAtomic must NOT mutate newly switched profile overlay',
+    )
+    const staleRetireRes = await app.profilePublisher.retireFavoriteFromOverlay({
+      refKey: key4,
+      targetUid: 'old-profile-uid',
+    })
+    assert.equal(staleRetireRes.ok, true)
+    assert.equal(staleRetireRes.removedFromOverlay, false)
+    assert.equal(staleRetireRes.skipped, 'profile_switched')
+    assert.equal(
+      fs.existsSync(path.join(engineFavDir, `${key4}.json`)),
+      false,
+      'Stale targetUid retire must still retire shared favorite on disk',
+    )
+    assert.deepEqual(
+      app.profilePublisher.getRefsForProfile('p1').map((r) => r.name),
+      prevRefsP1,
+      'Stale targetUid retire must NOT mutate newly switched profile overlay',
+    )
+
+    // R-P1-06 + R-P0-05 Round 4: Active protected exit missing disk file must reject manual addFavoriteAtomic
+    const protTestDir = path.join(tmpRoot, 'protected-missing-test')
+    fs.mkdirSync(path.join(protTestDir, 'favorites'), { recursive: true })
+    fs.writeFileSync(
+      path.join(protTestDir, 'favorites', `${key1}.json`),
+      JSON.stringify(engineNode1),
+      'utf8',
+    )
+    const protPub = createProfilePublisher({
+      engineDir: protTestDir,
+      composerLib: {
+        composeChainProfile: (b) => ({ yaml: yaml.dump(b) }),
+        parseProfileYaml: (t) => yaml.load(t),
+      },
+      getCurrentUid: () => 'p1',
+      readBaseProfileYaml: () => 'proxies: []\n',
+      getProtectedActiveNodeNames: async () => [engineNode1.name],
+      reloadCoreConfig: async () => {},
+    })
+    await protPub.publishOverlay({
+      baseline: protPub.captureBaseline(),
+      refs: [{ name: engineNode1.name, sourceKind: 'favorite', refKey: key1 }],
+      mergeLatestFavorites: false,
+    })
+    // Simulate backing file of active exit disappearing on disk
+    fs.rmSync(path.join(protTestDir, 'favorites', `${key1}.json`), { force: true })
+    const addWhileActiveMissing = await protPub.addFavoriteAtomic({
+      refKey: key2,
+      node: engineNode2,
+      ref: { name: engineNode2.name, sourceKind: 'favorite', refKey: key2 },
+      targetUid: 'p1',
+    })
+    assert.equal(addWhileActiveMissing.ok, true)
+    assert.equal(addWhileActiveMissing.synced, false)
+    assert.ok(
+      String(addWhileActiveMissing.syncError || '').includes(engineNode1.name),
+      'Manual addFavoriteAtomic must reject instead of silently dropping missing active exit',
+    )
+    assert.deepEqual(
+      protPub.getRefsForProfile('p1').map((r) => r.name),
+      [engineNode1.name],
+      'Previous overlay manifest must remain intact when active exit source file is missing',
+    )
+
+    // R-P0-03 + R-P0-05 Round 4: markStateUncertain pauses auto-publish immediately
+    protPub.markStateUncertain('injected_compensation_failure')
+    assert.equal(protPub.isAutoPublishPaused().paused, true)
+    let pausedRejected = false
+    try {
+      await protPub.publishOverlay({
+        baseline: protPub.captureBaseline(),
+        refs: [{ name: engineNode2.name, sourceKind: 'favorite', refKey: key2 }],
+        isAutoPublish: true,
+      })
+    } catch (err) {
+      pausedRejected = String(err.message).includes('自动发布已暂停')
+    }
+    assert.equal(pausedRejected, true, 'Auto-publish must reject after markStateUncertain')
+
+    // R-P0-05 Round 4: save_profile_file & enhance_profiles preserve selections; delete_profile rejects last profile
+    await ipc('switch_proxy_node', {
+      groupName: 'Proxies',
+      proxyName: 'Relay-01',
+      unfix: false,
+    })
+    const saveRes = await ipc('save_profile_file', {
+      index: 'p1',
+      fileData: fs.readFileSync(baseProfilePath, 'utf8') + '\n# round4 save check\n',
+    })
+    assert.equal(saveRes.status, 'valid')
+    const enhRes = await ipc('enhance_profiles', {})
+    assert.equal(enhRes.status, 'valid')
+    const viewAfterEnh = await ipc('get_proxy_view', {})
+    assert.equal(
+      viewAfterEnh.groups.find((g) => g.name === 'Proxies')?.now,
+      'Relay-01',
+      'save_profile_file and enhance_profiles must preserve active selection',
+    )
+
+    const allProfiles = await ipc('get_profiles', {})
+    for (const item of allProfiles.items) {
+      if (item.uid !== allProfiles.current) {
+        await ipc('delete_profile', { index: item.uid })
+      }
+    }
+    let lastDeleteRejected = false
+    try {
+      await ipc('delete_profile', { index: allProfiles.current })
+    } catch (err) {
+      lastDeleteRejected = String(err.message).includes('最后一份')
+    }
+    assert.equal(lastDeleteRejected, true, 'delete_profile must forbid deleting the last profile')
+
+    // R-P0-03 + R-P1-02 Round 4: Candidate cleanup failure inside finally must NOT fail reload
+    const lockStateDir = path.join(tmpRoot, 'candidate-lock-state')
+    let lockCleanupInvoked = 0
+    const lockApp = await startDesktopClient({
+      clashDir: fakeClash,
+      stateDir: lockStateDir,
+      archiveDir: path.join(tmpRoot, 'empty-archive-lock'),
+      reimport: true,
+      noWindow: true,
+      noSysProxy: true,
+      _removeCandidateFile: () => {
+        lockCleanupInvoked++
+        throw new Error('EACCES_SIMULATED_CANDIDATE_LOCK')
+      },
+    })
+    try {
+      const lockBoot = await fetch(lockApp.bootstrapUrl, { redirect: 'manual' })
+      const lockCookie = (lockBoot.headers.get('set-cookie') || '').split(';')[0]
+      const lockBridge = await (
+        await fetch(lockApp.url + '/__desktop_bridge.js', {
+          headers: { Cookie: lockCookie },
+        })
+      ).text()
+      const lockCsrf = lockBridge.match(/const SESSION_CSRF = "([0-9a-f]+)"/)[1]
+      const lockEnh = await fetch(`${lockApp.url}/__ipc`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: lockCookie,
+          'X-Vfc-Session': lockCsrf,
+        },
+        body: JSON.stringify({ cmd: 'enhance_profiles', args: {} }),
+      })
+      assert.equal(
+        lockEnh.status,
+        200,
+        'Candidate cleanup error in finally must NOT turn succeeded reload into failure',
+      )
+      assert.ok(
+        lockCleanupInvoked >= 1,
+        'Injected cleanup error must have been exercised',
+      )
+    } finally {
+      await lockApp.shutdown()
+    }
+
+    console.log(
+      '[PASS] Round 4 regression matrix (rollbackErrors reporting, stale targetUid isolation, active-exit-missing rejection, markStateUncertain pause, save/enhance strictExistingSelections, last-profile delete guard, finally candidate cleanup isolation) verified.',
+    )
     console.log(
       '[PASS] Round 2 regression matrix (single-hop unfavorite + auto-GC, rapid unfavorite->refavorite, tested-only mode, stale UID reject, inner rollback pause, missing-ref throw, unregistered YAML & explicit-empty preservation, registry rollback) verified.',
     )

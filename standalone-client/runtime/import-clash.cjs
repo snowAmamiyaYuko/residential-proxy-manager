@@ -86,6 +86,7 @@ function importClashVergeProfiles({
   yamlLib,
   validateYaml,
   writeRegistryFile = atomicWriteFile,
+  rollbackWriter = atomicWriteFile,
 }) {
   const profilesDir = path.join(stateDir, 'profiles')
   const coreHome = path.join(stateDir, 'core-home')
@@ -111,15 +112,22 @@ function importClashVergeProfiles({
   }
 
   function rollbackWrittenProfiles() {
+    const rollbackErrors = []
     for (const [dstPath, prevContent] of writtenBackups.entries()) {
       try {
         if (prevContent === null) {
           fs.rmSync(dstPath, { force: true })
         } else {
-          atomicWriteFile(dstPath, prevContent)
+          rollbackWriter(dstPath, prevContent)
         }
-      } catch {}
+      } catch (rollbackErr) {
+        rollbackErrors.push({
+          path: dstPath,
+          error: rollbackErr?.message || String(rollbackErr),
+        })
+      }
     }
+    return rollbackErrors
   }
 
   // 1. Copy Geo databases (from Clash Verge dir first, fallback to predecessor geo dir)
@@ -411,7 +419,12 @@ function importClashVergeProfiles({
       JSON.stringify(registry, null, 2),
     )
   } catch (err) {
-    rollbackWrittenProfiles()
+    const rollbackErrors = rollbackWrittenProfiles()
+    if (rollbackErrors.length > 0) {
+      err.rollbackFailed = true
+      err.rollbackErrors = rollbackErrors
+      err.message = `${err.message} (rollback failed for ${rollbackErrors.length} file(s): ${rollbackErrors.map((e) => path.basename(e.path)).join(', ')})`
+    }
     throw err
   }
 

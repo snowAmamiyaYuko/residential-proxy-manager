@@ -166,7 +166,12 @@ export function useLineArchive() {
     failed,
     choose,
     importFiles: (files: FileList) => read(selectedFiles(files)),
-    refresh: mount ? () => read(mount.read, mount) : undefined,
+    refresh: mount
+      ? () =>
+          read(mount.read, mount, {
+            allowEmpty: mount === getMountedArchive(),
+          })
+      : undefined,
     forget: () => {
       autoMountedRef.current = true
       setFailed(false)

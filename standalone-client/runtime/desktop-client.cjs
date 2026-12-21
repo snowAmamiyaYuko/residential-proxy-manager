@@ -1053,6 +1053,21 @@ async function startDesktopClient(options = {}) {
   }
   startTrafficStream()
 
+  const removeCandidateFile =
+    typeof opts._removeCandidateFile === 'function'
+      ? opts._removeCandidateFile
+      : (p) => fs.rmSync(p, { force: true })
+
+  function markRollbackFailure(err, rollbackErr, context) {
+    const msg = rollbackErr?.message || String(rollbackErr)
+    if (err && typeof err === 'object') {
+      err.rollbackFailed = true
+      err.rollbackError = msg
+    }
+    writeLauncherLog('ERROR', `CRITICAL: ${context} rollback failed: ${msg}`)
+    profilePublisher?.markStateUncertain(`${context}: ${msg}`)
+  }
+
   async function reloadCoreConfig({
     uidOverride,
     profileItemOverride,
@@ -1116,18 +1131,22 @@ async function startDesktopClient(options = {}) {
           })
           state.activeConfigObj = prevObj
         } catch (rollbackErr) {
-          // Do NOT swallow inner rollback failure; propagate marker so publisher pauses (R-P0-03)
-          err.rollbackFailed = true
-          err.rollbackError = rollbackErr?.message || String(rollbackErr)
-          writeLauncherLog(
-            'ERROR',
-            `CRITICAL: Failed to roll back Mihomo runtime config after reload error: ${err.rollbackError}`,
-          )
+          // Do NOT swallow inner rollback failure; propagate marker & pause auto-publish (R-P0-03)
+          markRollbackFailure(err, rollbackErr, 'reloadCoreConfig')
         }
       }
       throw err
     } finally {
-      fs.rmSync(candidatePath, { force: true })
+      // R-P0-03 + R-P1-02: Never let temporary candidate cleanup turn a succeeded
+      // reload into a failure or mask an earlier error / rollbackFailed marker.
+      try {
+        removeCandidateFile(candidatePath)
+      } catch (cleanErr) {
+        writeLauncherLog(
+          'WARN',
+          `Failed to remove temporary candidate config ${path.basename(candidatePath)}: ${cleanErr?.message || cleanErr}`,
+        )
+      }
     }
   }
 
@@ -1305,22 +1324,6 @@ async function startDesktopClient(options = {}) {
     state.vergeConfig.enable_system_proxy = want
   }
 
-  if (opts.autoEnableSysProxy && !opts.noSysProxy) {
-    try {
-      applySysProxyToggle(true)
-    } catch (err) {
-      writeLauncherLog(
-        'ERROR',
-        `Failed to auto-enable system proxy during startup: ${err?.message || err}`,
-      )
-      try {
-        trafficStreamReq?.destroy()
-      } catch {}
-      if (core.exitCode === null) core.kill()
-      throw err
-    }
-  }
-
   async function handleIpc(cmd, args) {
     switch (cmd) {
       case '__live_metrics': {
@@ -1400,7 +1403,8 @@ async function startDesktopClient(options = {}) {
           validateYamlWithRealMihomo(yamlText)
           const uid = `local-${crypto.randomBytes(4).toString('hex')}`
           const fileName = `${uid}.yaml`
-          fs.writeFileSync(path.join(profilesDir, fileName), yamlText, 'utf8')
+          const filePath = path.join(profilesDir, fileName)
+          fs.writeFileSync(filePath, yamlText, 'utf8')
           state.profiles.items.push({
             uid,
             type: item.type || 'local',
@@ -1411,7 +1415,19 @@ async function startDesktopClient(options = {}) {
             updated: Math.floor(Date.now() / 1000),
             proxy_chains: {},
           })
-          persistRegistry()
+          try {
+            persistRegistry()
+          } catch (err) {
+            state.profiles.items = state.profiles.items.filter(
+              (i) => i.uid !== uid,
+            )
+            try {
+              fs.rmSync(filePath, { force: true })
+            } catch (cleanErr) {
+              markRollbackFailure(err, cleanErr, 'create_profile')
+            }
+            throw err
+          }
           return null
         })
       }
@@ -1431,6 +1447,7 @@ async function startDesktopClient(options = {}) {
               uidOverride: args.index,
               profileItemOverride: target,
               rawYamlOverride: yamlText,
+              strictExistingSelections: true,
             })
           }
           try {
@@ -1439,12 +1456,16 @@ async function startDesktopClient(options = {}) {
             persistRegistry()
             return { status: 'valid' }
           } catch (err) {
-            if (prevFileText !== null) {
-              fs.writeFileSync(filePath, prevFileText, 'utf8')
-            }
-            target.updated = prevUpdated
-            if (state.profiles.current === args.index) {
-              await reloadCoreConfig().catch(() => {})
+            try {
+              if (prevFileText !== null) {
+                fs.writeFileSync(filePath, prevFileText, 'utf8')
+              }
+              target.updated = prevUpdated
+              if (state.profiles.current === args.index) {
+                await reloadCoreConfig({ strictExistingSelections: true })
+              }
+            } catch (rollbackErr) {
+              markRollbackFailure(err, rollbackErr, 'save_profile_file')
             }
             throw err
           }
@@ -1476,11 +1497,15 @@ async function startDesktopClient(options = {}) {
             persistRegistry()
           } catch (err) {
             state.profiles.current = prevUid
-            await reloadCoreConfig({
-              uidOverride: prevUid,
-              profileItemOverride: prevItemSnapshot,
-              strictExistingSelections: true,
-            }).catch(() => {})
+            try {
+              await reloadCoreConfig({
+                uidOverride: prevUid,
+                profileItemOverride: prevItemSnapshot,
+                strictExistingSelections: true,
+              })
+            } catch (rollbackErr) {
+              markRollbackFailure(err, rollbackErr, 'patch_profiles_config')
+            }
             throw err
           }
           return { status: 'valid' }
@@ -1490,6 +1515,9 @@ async function startDesktopClient(options = {}) {
         return runConfigMutation(async () => {
           const target = state.profiles.items.find((i) => i.uid === args.index)
           if (!target) return null
+          if (state.profiles.items.length <= 1) {
+            throw new Error('不能删除最后一份订阅配置')
+          }
           const prevItems = [...state.profiles.items]
           const prevCurrent = state.profiles.current
           const remaining = state.profiles.items.filter(
@@ -1517,11 +1545,15 @@ async function startDesktopClient(options = {}) {
             state.profiles.items = prevItems
             state.profiles.current = prevCurrent
             if (wasCurrent && nextCurrent) {
-              await reloadCoreConfig({
-                uidOverride: prevCurrent,
-                profileItemOverride: prevItemSnapshot,
-                strictExistingSelections: true,
-              }).catch(() => {})
+              try {
+                await reloadCoreConfig({
+                  uidOverride: prevCurrent,
+                  profileItemOverride: prevItemSnapshot,
+                  strictExistingSelections: true,
+                })
+              } catch (rollbackErr) {
+                markRollbackFailure(err, rollbackErr, 'delete_profile')
+              }
             }
             throw err
           }
@@ -1533,7 +1565,7 @@ async function startDesktopClient(options = {}) {
       }
       case 'enhance_profiles':
         return runConfigMutation(async () => {
-          await reloadCoreConfig()
+          await reloadCoreConfig({ strictExistingSelections: true })
           return { status: 'valid' }
         })
       case 'get_runtime_yaml': {
@@ -1619,11 +1651,19 @@ async function startDesktopClient(options = {}) {
                   `/proxies/${encodeURIComponent(groupName)}/fixed`,
                 )
               } catch (err) {
-                await reloadCoreConfig({
-                  uidOverride: currentItem.uid,
-                  profileItemOverride: prevSnapshot,
-                  strictExistingSelections: true,
-                }).catch(() => {})
+                try {
+                  await reloadCoreConfig({
+                    uidOverride: currentItem.uid,
+                    profileItemOverride: prevSnapshot,
+                    strictExistingSelections: true,
+                  })
+                } catch (rollbackErr) {
+                  markRollbackFailure(
+                    err,
+                    rollbackErr,
+                    `switch_proxy_node(unfix-chain:${groupName})`,
+                  )
+                }
                 throw err
               }
             }
@@ -1633,11 +1673,19 @@ async function startDesktopClient(options = {}) {
               persistRegistry()
             } catch (err) {
               currentItem.selected = prevSelected
-              await reloadCoreConfig({
-                uidOverride: currentItem.uid,
-                profileItemOverride: prevSnapshot,
-                strictExistingSelections: true,
-              }).catch(() => {})
+              try {
+                await reloadCoreConfig({
+                  uidOverride: currentItem.uid,
+                  profileItemOverride: prevSnapshot,
+                  strictExistingSelections: true,
+                })
+              } catch (rollbackErr) {
+                markRollbackFailure(
+                  err,
+                  rollbackErr,
+                  `switch_proxy_node(leave-chain:${groupName})`,
+                )
+              }
               throw err
             }
             // R-P1-05: Automatically clean up any retired favorite left behind
@@ -1650,13 +1698,13 @@ async function startDesktopClient(options = {}) {
           if (unfix) {
             const prevSelected = structuredClone(currentItem.selected || [])
             const prevNow = prevSelected.find((s) => s?.name === groupName)?.now
-            await mihomoRequest(
-              apiPort,
-              secret,
-              'DELETE',
-              `/proxies/${encodeURIComponent(groupName)}/fixed`,
-            )
             try {
+              await mihomoRequest(
+                apiPort,
+                secret,
+                'DELETE',
+                `/proxies/${encodeURIComponent(groupName)}/fixed`,
+              )
               const live = await mihomoRequest(apiPort, secret, 'GET', '/proxies')
               const group = live?.proxies?.[groupName]
               if (group?.fixed) {
@@ -1668,14 +1716,49 @@ async function startDesktopClient(options = {}) {
               persistRegistry()
             } catch (err) {
               currentItem.selected = prevSelected
-              if (prevNow) {
-                await mihomoRequest(
+              try {
+                const liveAfterErr = await mihomoRequest(
                   apiPort,
                   secret,
-                  'PUT',
-                  `/proxies/${encodeURIComponent(groupName)}`,
-                  { name: prevNow },
-                ).catch(() => {})
+                  'GET',
+                  '/proxies',
+                )
+                const curGroup = liveAfterErr?.proxies?.[groupName]
+                const curEffective =
+                  curGroup?.type === 'URLTest'
+                    ? curGroup.fixed || curGroup.now
+                    : curGroup?.now
+                if (prevNow && curEffective !== prevNow) {
+                  await mihomoRequest(
+                    apiPort,
+                    secret,
+                    'PUT',
+                    `/proxies/${encodeURIComponent(groupName)}`,
+                    { name: prevNow },
+                  )
+                  const liveAfterComp = await mihomoRequest(
+                    apiPort,
+                    secret,
+                    'GET',
+                    '/proxies',
+                  )
+                  const compGroup = liveAfterComp?.proxies?.[groupName]
+                  const compEffective =
+                    compGroup?.type === 'URLTest'
+                      ? compGroup.fixed || compGroup.now
+                      : compGroup?.now
+                  if (compEffective !== prevNow) {
+                    throw new Error(
+                      `Compensation verification failed for "${groupName}": expected "${prevNow}", actual "${compEffective || '<none>'}"`,
+                    )
+                  }
+                }
+              } catch (compErr) {
+                markRollbackFailure(
+                  err,
+                  compErr,
+                  `switch_proxy_node(unfix:${groupName})`,
+                )
               }
               throw err
             }
@@ -1697,14 +1780,14 @@ async function startDesktopClient(options = {}) {
             prevSelected.find((s) => s?.name === groupName)?.now ||
             null
 
-          await mihomoRequest(
-            apiPort,
-            secret,
-            'PUT',
-            `/proxies/${encodeURIComponent(groupName)}`,
-            { name: proxyName },
-          )
           try {
+            await mihomoRequest(
+              apiPort,
+              secret,
+              'PUT',
+              `/proxies/${encodeURIComponent(groupName)}`,
+              { name: proxyName },
+            )
             const live = await mihomoRequest(apiPort, secret, 'GET', '/proxies')
             const group = live?.proxies?.[groupName]
             const effective =
@@ -1717,16 +1800,52 @@ async function startDesktopClient(options = {}) {
             setSelectedInProfile(currentItem, groupName, proxyName)
             persistRegistry()
           } catch (err) {
-            // R-P0-05: Compensate Mihomo back to previous selection if post-PUT GET or persist fails
+            // R-P0-05: PUT is inside try; verify/compensate Mihomo back to prevLiveNow
+            // and mark runtime state uncertain if compensation or readback fails.
             currentItem.selected = prevSelected
-            if (prevLiveNow && prevLiveNow !== proxyName) {
-              await mihomoRequest(
+            try {
+              const liveAfterErr = await mihomoRequest(
                 apiPort,
                 secret,
-                'PUT',
-                `/proxies/${encodeURIComponent(groupName)}`,
-                { name: prevLiveNow },
-              ).catch(() => {})
+                'GET',
+                '/proxies',
+              )
+              const curGroup = liveAfterErr?.proxies?.[groupName]
+              const curEffective =
+                curGroup?.type === 'URLTest'
+                  ? curGroup.fixed || curGroup.now
+                  : curGroup?.now
+              if (prevLiveNow && curEffective !== prevLiveNow) {
+                await mihomoRequest(
+                  apiPort,
+                  secret,
+                  'PUT',
+                  `/proxies/${encodeURIComponent(groupName)}`,
+                  { name: prevLiveNow },
+                )
+                const liveAfterComp = await mihomoRequest(
+                  apiPort,
+                  secret,
+                  'GET',
+                  '/proxies',
+                )
+                const compGroup = liveAfterComp?.proxies?.[groupName]
+                const compEffective =
+                  compGroup?.type === 'URLTest'
+                    ? compGroup.fixed || compGroup.now
+                    : compGroup?.now
+                if (compEffective !== prevLiveNow) {
+                  throw new Error(
+                    `Compensation verification failed for "${groupName}": expected "${prevLiveNow}", actual "${compEffective || '<none>'}"`,
+                  )
+                }
+              }
+            } catch (compErr) {
+              markRollbackFailure(
+                err,
+                compErr,
+                `switch_proxy_node(${groupName})`,
+              )
             }
             throw err
           }
@@ -1876,11 +1995,15 @@ async function startDesktopClient(options = {}) {
             currentItem.proxy_chains = prevChains
             currentItem.selected = prevSelected
             if (needsReload) {
-              await reloadCoreConfig({
-                uidOverride: currentItem.uid,
-                profileItemOverride: prevSnapshot,
-                strictExistingSelections: true,
-              }).catch(() => {})
+              try {
+                await reloadCoreConfig({
+                  uidOverride: currentItem.uid,
+                  profileItemOverride: prevSnapshot,
+                  strictExistingSelections: true,
+                })
+              } catch (rollbackErr) {
+                markRollbackFailure(err, rollbackErr, 'set_proxy_chain')
+              }
             }
             throw err
           }
@@ -1940,9 +2063,13 @@ async function startDesktopClient(options = {}) {
             persistVerge()
           } catch (err) {
             state.mode = prevMode
-            await mihomoRequest(apiPort, secret, 'PATCH', '/configs', {
-              mode: prevMode,
-            }).catch(() => {})
+            try {
+              await mihomoRequest(apiPort, secret, 'PATCH', '/configs', {
+                mode: prevMode,
+              })
+            } catch (rollbackErr) {
+              markRollbackFailure(err, rollbackErr, 'patch_clash_mode')
+            }
             throw err
           }
           return null
@@ -2072,6 +2199,7 @@ async function startDesktopClient(options = {}) {
     composerLib,
     qualityLib,
     getActiveConfig: () => state.activeConfigObj,
+    getCurrentUid: () => state.profiles.current || state.profiles.items[0]?.uid,
     capturePublishBaseline: () => profilePublisher.captureBaseline(),
     verifyPublishBaseline: (baseline) =>
       profilePublisher.verifyBaseline(baseline),
@@ -2083,12 +2211,12 @@ async function startDesktopClient(options = {}) {
         refs,
         publishMode,
       }),
-    onAddFavoriteAtomic: async ({ refKey, node, ref }) =>
-      profilePublisher.addFavoriteAtomic({ refKey, node, ref }),
-    onEnsureExitInProfile: async ({ ref }) =>
-      profilePublisher.ensureFavoriteInOverlay({ ref }),
-    onRetireFavorite: async ({ refKey }) =>
-      profilePublisher.retireFavoriteFromOverlay({ refKey }),
+    onAddFavoriteAtomic: async ({ refKey, node, ref, targetUid }) =>
+      profilePublisher.addFavoriteAtomic({ refKey, node, ref, targetUid }),
+    onEnsureExitInProfile: async ({ ref, targetUid }) =>
+      profilePublisher.ensureFavoriteInOverlay({ ref, targetUid }),
+    onRetireFavorite: async ({ refKey, targetUid }) =>
+      profilePublisher.retireFavoriteFromOverlay({ refKey, targetUid }),
     writeLog: writeLauncherLog,
   })
 
@@ -2379,6 +2507,13 @@ async function startDesktopClient(options = {}) {
     server.listen(uiPort, '127.0.0.1')
     await once(server, 'listening')
 
+    // R-P1-08: Take over Windows system proxy ONLY inside the shutdown()-guarded
+    // startup block after server.listen succeeds so any late failure (including
+    // Edge host launch failure) cleanly restores OS proxy and stops Mihomo.
+    if (opts.autoEnableSysProxy && !opts.noSysProxy) {
+      applySysProxyToggle(true)
+    }
+
     if (!opts.noWindow) {
       const hostExe = findDesktopAppHost()
       if (!hostExe) {
@@ -2409,6 +2544,16 @@ async function startDesktopClient(options = {}) {
             console.log('桌面窗口已退出，正在清理系统代理与 Mihomo 内核...')
             await shutdown()
             process.exit(0)
+          }
+        } else if (!closed && !windowEverOpened && code !== 0 && code !== null) {
+          await sleep(3000)
+          if (!closed && !windowEverOpened && activeWindows === 0) {
+            writeLauncherLog(
+              'ERROR',
+              `Desktop host exited abnormally before opening window (code=${code}); cleaning up runtime.`,
+            )
+            await shutdown()
+            process.exit(code || 1)
           }
         }
       })
