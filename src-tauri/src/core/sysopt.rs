@@ -253,11 +253,57 @@ struct PreTakeoverProxySnapshot {
     pac: Autoproxy,
 }
 
+/// Recorded when a partial OS proxy write occurred AND automatic compensation
+/// also failed, leaving the original `pre_takeover` snapshot preserved for a
+/// subsequent verified recovery attempt (R-P0-01).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UnconfirmedRecovery {
+    attempted_target: Option<OwnedProxyTarget>,
+    reason: std::string::String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OwnershipCheck {
     StillOwned,
     ExternallyTakenOver,
     ReadFailed,
+}
+
+/// Pure safety classifier when recovering from an unconfirmed partial takeover:
+/// - `ReadFailed`: OS read failed; abort conservatively and keep snapshot intact.
+/// - `ExternallyTakenOver`: either global proxy or PAC is enabled and points to
+///   a foreign target (neither our attempted target nor the pre-takeover snapshot).
+/// - `StillOwned`: OS only holds disabled state, our attempted target, or the
+///   pre-takeover snapshot — safe to restore `snapshot`.
+fn classify_unconfirmed_recovery_safety(
+    attempted: Option<&OwnedProxyTarget>,
+    snapshot: &PreTakeoverProxySnapshot,
+    current_global: Option<(bool, &str, u16)>,
+    current_pac: Option<(bool, &str)>,
+) -> OwnershipCheck {
+    let (Some((g_en, g_host, g_port)), Some((p_en, p_url))) = (current_global, current_pac) else {
+        return OwnershipCheck::ReadFailed;
+    };
+
+    let global_is_ours_or_prev = !g_en
+        || matches!(
+            attempted,
+            Some(OwnedProxyTarget::Global { host, port }) if g_host == host.as_str() && g_port == *port
+        )
+        || (snapshot.global.enable && g_host == snapshot.global.host.as_str() && g_port == snapshot.global.port);
+
+    let pac_is_ours_or_prev = !p_en
+        || matches!(
+            attempted,
+            Some(OwnedProxyTarget::Pac { url }) if p_url == url.as_str()
+        )
+        || (snapshot.pac.enable && p_url == snapshot.pac.url.as_str());
+
+    if global_is_ours_or_prev && pac_is_ours_or_prev {
+        OwnershipCheck::StillOwned
+    } else {
+        OwnershipCheck::ExternallyTakenOver
+    }
 }
 
 /// Pure ownership classification helper (R-P0-01):
@@ -334,6 +380,142 @@ async fn check_current_os_ownership(owned: &OwnedProxyTarget) -> OwnershipCheck 
     .unwrap_or(OwnershipCheck::ReadFailed)
 }
 
+async fn check_unconfirmed_recovery_safety(
+    attempted: Option<&OwnedProxyTarget>,
+    snapshot: &PreTakeoverProxySnapshot,
+) -> OwnershipCheck {
+    let attempted_clone = attempted.cloned();
+    let snapshot_clone = snapshot.clone();
+    tokio::task::spawn_blocking(move || {
+        let global = Sysproxy::get_system_proxy()
+            .ok()
+            .map(|p| (p.enable, p.host, p.port));
+        let pac = Autoproxy::get_auto_proxy().ok().map(|p| (p.enable, p.url));
+        classify_unconfirmed_recovery_safety(
+            attempted_clone.as_ref(),
+            &snapshot_clone,
+            global.as_ref().map(|(e, h, p)| (*e, h.as_str(), *p)),
+            pac.as_ref().map(|(e, u)| (*e, u.as_str())),
+        )
+    })
+    .await
+    .unwrap_or(OwnershipCheck::ReadFailed)
+}
+
+/// Testable async helper for handling a failed OS proxy write (R-P0-01):
+/// - If a partial write landed AND compensation ALSO failed, preserves
+///   `pre_takeover` and records `UnconfirmedRecovery` so neither `reset_sysproxy`
+///   nor a retry loses the original pre-takeover OS snapshot.
+/// - Only clears `pre_takeover` when `owned_target` is `None` AND compensation
+///   did not fail.
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_failed_takeover_with<Guard, Compensate, CompensateFuture>(
+    owned_target: &TokioMutex<Option<OwnedProxyTarget>>,
+    pre_takeover: &TokioMutex<Option<PreTakeoverProxySnapshot>>,
+    unconfirmed_recovery: &TokioMutex<Option<UnconfirmedRecovery>>,
+    attempted_target: Option<OwnedProxyTarget>,
+    error: anyhow::Error,
+    earlier_step_completed: bool,
+    recover_guard: Guard,
+    compensate: Compensate,
+) -> anyhow::Error
+where
+    Guard: FnOnce(AuthoritativeState),
+    Compensate: FnOnce() -> CompensateFuture,
+    CompensateFuture: std::future::Future<Output = Result<()>>,
+{
+    let comp_failure = parking_lot::Mutex::new(None::<std::string::String>);
+    let failed_outcome = recover_from_failed_write(
+        error,
+        earlier_step_completed,
+        recover_guard,
+        || {
+            let comp_failure_ref = &comp_failure;
+            async move {
+                let res = compensate().await;
+                if let Err(ref comp_err) = res {
+                    *comp_failure_ref.lock() = Some(format!("{comp_err:#}"));
+                }
+                res
+            }
+        },
+    )
+    .await;
+
+    let comp_err_reason = comp_failure.into_inner();
+    if let Some(reason) = comp_err_reason {
+        // R-P0-01: Keep `pre_takeover` intact and record unconfirmed compensation!
+        *unconfirmed_recovery.lock().await = Some(UnconfirmedRecovery {
+            attempted_target,
+            reason,
+        });
+    } else if owned_target.lock().await.is_none() {
+        *pre_takeover.lock().await = None;
+        *unconfirmed_recovery.lock().await = None;
+    }
+
+    failed_outcome
+}
+
+/// Testable async helper to safely recover a preserved `pre_takeover` snapshot
+/// after an earlier unconfirmed partial write (R-P0-01):
+/// - Drops all mutex guards before awaiting OS reads/writes.
+/// - Yields without writing if an external app took over in the meantime.
+/// - Preserves snapshot & marker if OS read or restore fails again; clears both
+///   only after restoration succeeds.
+async fn recover_unconfirmed_snapshot_with<CheckSafety, CheckFuture, Restore, RestoreFuture>(
+    owned_target: &TokioMutex<Option<OwnedProxyTarget>>,
+    pre_takeover: &TokioMutex<Option<PreTakeoverProxySnapshot>>,
+    unconfirmed_recovery: &TokioMutex<Option<UnconfirmedRecovery>>,
+    externally_displaced: &AtomicBool,
+    check_safety: CheckSafety,
+    restore: Restore,
+) -> Result<bool>
+where
+    CheckSafety: FnOnce(Option<OwnedProxyTarget>, PreTakeoverProxySnapshot) -> CheckFuture,
+    CheckFuture: std::future::Future<Output = OwnershipCheck>,
+    Restore: FnOnce(PreTakeoverProxySnapshot) -> RestoreFuture,
+    RestoreFuture: std::future::Future<Output = Result<()>>,
+{
+    let pending = {
+        let unc = unconfirmed_recovery.lock().await.clone();
+        let snap = pre_takeover.lock().await.clone();
+        unc.zip(snap)
+    };
+    let Some((unconfirmed, snapshot)) = pending else {
+        return Ok(false);
+    };
+
+    match check_safety(unconfirmed.attempted_target.clone(), snapshot.clone()).await {
+        OwnershipCheck::ExternallyTakenOver => {
+            logging!(
+                info,
+                Type::Core,
+                "skipping unconfirmed pre-takeover recovery because another application now owns OS proxy"
+            );
+            externally_displaced.store(true, Ordering::Release);
+            *unconfirmed_recovery.lock().await = None;
+            *pre_takeover.lock().await = None;
+            Ok(true)
+        }
+        OwnershipCheck::ReadFailed => {
+            logging!(
+                warn,
+                Type::Core,
+                "failed to verify OS state before unconfirmed recovery; keeping original snapshot intact"
+            );
+            anyhow::bail!("failed to verify OS state before recovering unconfirmed pre-takeover snapshot");
+        }
+        OwnershipCheck::StillOwned => {
+            restore(snapshot).await?;
+            *owned_target.lock().await = None;
+            *pre_takeover.lock().await = None;
+            *unconfirmed_recovery.lock().await = None;
+            Ok(true)
+        }
+    }
+}
+
 /// Testable async release helper ensuring `pre_takeover` MutexGuard is dropped
 /// BEFORE invoking async OS restoration and re-locking to clear both locks
 /// (prevents Rust `if let` temporary guard self-deadlock — R-P0-01).
@@ -382,6 +564,8 @@ pub(crate) struct Sysopt {
     owned_target: TokioMutex<Option<OwnedProxyTarget>>,
     // Captures the pre-takeover OS proxy/PAC state so exit/disable restores it (R-P0-01).
     pre_takeover: TokioMutex<Option<PreTakeoverProxySnapshot>>,
+    // Tracks unconfirmed partial-write compensation so `pre_takeover` is preserved (R-P0-01).
+    unconfirmed_recovery: TokioMutex<Option<UnconfirmedRecovery>>,
     // Set when an external app took over OS proxy so restart replays yield cleanly (R-P0-01).
     externally_displaced: AtomicBool,
     reset_sysproxy: AtomicBool,
@@ -394,6 +578,7 @@ impl Default for Sysopt {
             proxy_state_lock: TokioMutex::new((Sysproxy::default(), Autoproxy::default())),
             owned_target: TokioMutex::new(None),
             pre_takeover: TokioMutex::new(None),
+            unconfirmed_recovery: TokioMutex::new(None),
             externally_displaced: AtomicBool::new(false),
             reset_sysproxy: AtomicBool::new(false),
             guard: TokioMutex::new(GuardMonitor::new(GuardType::None, Duration::from_secs(30))),
@@ -591,6 +776,19 @@ impl Sysopt {
             self.externally_displaced.store(false, Ordering::Release);
             let mut owned = self.owned_target.lock().await;
             let Some(prev_owned) = owned.as_ref() else {
+                drop(owned);
+                // R-P0-01: If an earlier partial takeover left an unconfirmed
+                // compensation with a preserved pre-takeover snapshot, safely
+                // verify OS state and restore the original snapshot.
+                recover_unconfirmed_snapshot_with(
+                    &self.owned_target,
+                    &self.pre_takeover,
+                    &self.unconfirmed_recovery,
+                    &self.externally_displaced,
+                    |attempted, snap| async move { check_unconfirmed_recovery_safety(attempted.as_ref(), &snap).await },
+                    restore_pre_takeover_os_proxy,
+                )
+                .await?;
                 guard.set_guard_type(GuardType::None);
                 return Ok(());
             };
@@ -642,18 +840,26 @@ impl Sysopt {
                 return Ok(());
             }
             if !currently_owned {
-                // R-P0-01: Must capture pre-takeover OS snapshot BEFORE touching OS.
-                // If reading current OS proxy/PAC fails, abort with zero writes!
-                let Some(captured) = capture_pre_takeover_snapshot().await else {
-                    logging!(
-                        warn,
-                        Type::Core,
-                        "failed to capture pre-takeover OS proxy snapshot; aborting takeover with zero writes"
-                    );
-                    guard.set_guard_type(GuardType::None);
-                    anyhow::bail!("failed to read existing OS proxy state before takeover");
-                };
-                *self.pre_takeover.lock().await = Some(captured);
+                // R-P0-01: Preserve an existing original pre-takeover snapshot if an
+                // earlier partial write left compensation unconfirmed, so we never
+                // capture a half-written OS state as the new recovery baseline.
+                let has_unconfirmed = self.unconfirmed_recovery.lock().await.is_some();
+                let has_saved_snapshot = self.pre_takeover.lock().await.is_some();
+                let keep_preserved_baseline = has_unconfirmed && has_saved_snapshot;
+                if !keep_preserved_baseline {
+                    // Must capture pre-takeover OS snapshot BEFORE touching OS.
+                    // If reading current OS proxy/PAC fails, abort with zero writes!
+                    let Some(captured) = capture_pre_takeover_snapshot().await else {
+                        logging!(
+                            warn,
+                            Type::Core,
+                            "failed to capture pre-takeover OS proxy snapshot; aborting takeover with zero writes"
+                        );
+                        guard.set_guard_type(GuardType::None);
+                        anyhow::bail!("failed to read existing OS proxy state before takeover");
+                    };
+                    *self.pre_takeover.lock().await = Some(captured);
+                }
             }
         }
 
@@ -714,6 +920,7 @@ impl Sysopt {
                     *self.pre_takeover.lock().await = None;
                 }
                 *self.owned_target.lock().await = next_owned_target;
+                *self.unconfirmed_recovery.lock().await = None;
                 guard.set_guard_type(guard_type);
                 return Ok(());
             }
@@ -724,7 +931,11 @@ impl Sysopt {
             ),
         };
 
-        let failed_outcome = recover_from_failed_write(
+        let failed_outcome = reconcile_failed_takeover_with(
+            &self.owned_target,
+            &self.pre_takeover,
+            &self.unconfirmed_recovery,
+            next_owned_target,
             error,
             earlier_step_completed,
             |state| Self::recover_guard_after_failure(&mut guard, state, guard_was_running),
@@ -737,9 +948,6 @@ impl Sysopt {
             },
         )
         .await;
-        if self.owned_target.lock().await.is_none() {
-            *self.pre_takeover.lock().await = None;
-        }
         Err(failed_outcome)
     }
 
@@ -765,9 +973,19 @@ impl Sysopt {
 
         // R-P0-01: Never clear OS proxy/PAC during stop/restart/exit if this
         // instance never took ownership or another application took over. When
-        // still owned, restore the pre-takeover OS snapshot (global/PAC/off).
+        // owned_target is None, still check whether an earlier partial write left
+        // an unconfirmed compensation with a preserved pre-takeover snapshot.
         let owned_snapshot = self.owned_target.lock().await.clone();
         let Some(prev_owned) = owned_snapshot else {
+            recover_unconfirmed_snapshot_with(
+                &self.owned_target,
+                &self.pre_takeover,
+                &self.unconfirmed_recovery,
+                &self.externally_displaced,
+                |attempted, snap| async move { check_unconfirmed_recovery_safety(attempted.as_ref(), &snap).await },
+                restore_pre_takeover_os_proxy,
+            )
+            .await?;
             return Ok(());
         };
         match check_current_os_ownership(&prev_owned).await {
@@ -834,12 +1052,13 @@ impl Sysopt {
 #[cfg(test)]
 mod tests {
     use super::{
-        AuthoritativeState, BYPASS_SEPARATOR, DEFAULT_BYPASS, Duration, OsProxyState, OwnedProxyTarget,
-        OwnershipCheck, PreTakeoverProxySnapshot, ProxyApplyStep, SystemProxyStateUnknown, TokioMutex,
-        authoritative_state, authoritative_state_from, classify_os_ownership, classify_os_proxy_state, disable_both,
+        AtomicBool, AuthoritativeState, BYPASS_SEPARATOR, DEFAULT_BYPASS, Duration, Ordering, OsProxyState,
+        OwnedProxyTarget, OwnershipCheck, PreTakeoverProxySnapshot, ProxyApplyStep, SystemProxyStateUnknown,
+        TokioMutex, UnconfirmedRecovery, authoritative_state, authoritative_state_from, classify_os_ownership,
+        classify_os_proxy_state, classify_unconfirmed_recovery_safety, disable_both,
         disable_until_the_last_write_is_ours, first_failure, format_bypass, proxy_apply_steps,
-        recover_from_failed_write, release_owned_snapshot_with, restoration_plan, should_clear_owned_os_proxy,
-        target_is_already_in_place,
+        reconcile_failed_takeover_with, recover_from_failed_write, recover_unconfirmed_snapshot_with,
+        release_owned_snapshot_with, restoration_plan, should_clear_owned_os_proxy, target_is_already_in_place,
     };
     use parking_lot::Mutex;
     use std::collections::VecDeque;
@@ -946,6 +1165,151 @@ mod tests {
         assert_eq!(*restored_port.lock(), Some(7897));
         assert!(owned.lock().await.is_none());
         assert!(pre.lock().await.is_none());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn unconfirmed_partial_write_preserves_original_pac_snapshot_until_confirmed_recovery() {
+        let original_pac_url = "http://127.0.0.1:33331/commands/pac";
+        let original_snapshot = PreTakeoverProxySnapshot {
+            global: Sysproxy::default(),
+            pac: Autoproxy {
+                enable: true,
+                url: original_pac_url.into(),
+            },
+        };
+        let owned = TokioMutex::new(None);
+        let pre = TokioMutex::new(Some(original_snapshot.clone()));
+        let unconfirmed = TokioMutex::new(None::<UnconfirmedRecovery>);
+        let externally_displaced = AtomicBool::new(false);
+        let attempted = OwnedProxyTarget::Global {
+            host: "127.0.0.1".to_owned(),
+            port: 7898,
+        };
+
+        // Step 1 disabled PAC (earlier_step_completed = true), step 2 global write
+        // failed, AND compensation restore ALSO failed -> pre_takeover MUST stay intact!
+        let err = reconcile_failed_takeover_with(
+            &owned,
+            &pre,
+            &unconfirmed,
+            Some(attempted.clone()),
+            refused(),
+            true,
+            |_| {},
+            || async { anyhow::bail!("compensation PAC restore failed") },
+        )
+        .await;
+        assert!(SystemProxyStateUnknown::is_in(&err));
+        assert!(owned.lock().await.is_none());
+        assert_eq!(
+            pre.lock().await.as_ref().map(|s| (s.pac.enable, s.pac.url.as_str())),
+            Some((true, original_pac_url))
+        );
+        assert!(unconfirmed.lock().await.is_some());
+
+        // If an external app takes over to another port before recovery, classify as ExternallyTakenOver
+        assert_eq!(
+            classify_unconfirmed_recovery_safety(
+                Some(&attempted),
+                &original_snapshot,
+                Some((true, "127.0.0.1", 9999)),
+                Some((false, "")),
+            ),
+            OwnershipCheck::ExternallyTakenOver
+        );
+        // When OS still holds our half-written disabled state, classify as safe (StillOwned)
+        assert_eq!(
+            classify_unconfirmed_recovery_safety(
+                Some(&attempted),
+                &original_snapshot,
+                Some((false, "", 0)),
+                Some((false, "")),
+            ),
+            OwnershipCheck::StillOwned
+        );
+
+        // Now recovery succeeds -> original PAC restored AND both snapshot & marker clear cleanly!
+        let restored_pac = Mutex::new(None);
+        let recovered = recover_unconfirmed_snapshot_with(
+            &owned,
+            &pre,
+            &unconfirmed,
+            &externally_displaced,
+            |att, snap| async move {
+                classify_unconfirmed_recovery_safety(
+                    att.as_ref(),
+                    &snap,
+                    Some((false, "", 0)),
+                    Some((false, "")),
+                )
+            },
+            |snap| {
+                let target = &restored_pac;
+                async move {
+                    *target.lock() = Some((snap.pac.enable, snap.pac.url));
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect("confirmed recovery should succeed");
+        assert!(recovered);
+        assert_eq!(*restored_pac.lock(), Some((true, original_pac_url.into())));
+        assert!(pre.lock().await.is_none());
+        assert!(unconfirmed.lock().await.is_none());
+        assert!(!externally_displaced.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_recovery_yields_with_zero_writes_when_external_app_took_over() {
+        let original_snapshot = PreTakeoverProxySnapshot {
+            global: Sysproxy::default(),
+            pac: Autoproxy {
+                enable: true,
+                url: "http://127.0.0.1:33331/commands/pac".into(),
+            },
+        };
+        let owned = TokioMutex::new(None);
+        let pre = TokioMutex::new(Some(original_snapshot));
+        let unconfirmed = TokioMutex::new(Some(UnconfirmedRecovery {
+            attempted_target: Some(OwnedProxyTarget::Global {
+                host: "127.0.0.1".to_owned(),
+                port: 7898,
+            }),
+            reason: "compensation failed".to_owned(),
+        }));
+        let externally_displaced = AtomicBool::new(false);
+        let restore_called = Mutex::new(false);
+
+        let handled = recover_unconfirmed_snapshot_with(
+            &owned,
+            &pre,
+            &unconfirmed,
+            &externally_displaced,
+            |att, snap| async move {
+                classify_unconfirmed_recovery_safety(
+                    att.as_ref(),
+                    &snap,
+                    Some((true, "127.0.0.1", 9999)),
+                    Some((false, "")),
+                )
+            },
+            |_| {
+                let flag = &restore_called;
+                async move {
+                    *flag.lock() = true;
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect("external takeover should yield cleanly");
+        assert!(handled);
+        assert!(!*restore_called.lock());
+        assert!(externally_displaced.load(Ordering::Acquire));
+        assert!(pre.lock().await.is_none());
+        assert!(unconfirmed.lock().await.is_none());
     }
 
     #[cfg(target_os = "macos")]
