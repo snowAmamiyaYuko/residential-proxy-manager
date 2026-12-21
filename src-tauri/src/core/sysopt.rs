@@ -334,6 +334,28 @@ async fn check_current_os_ownership(owned: &OwnedProxyTarget) -> OwnershipCheck 
     .unwrap_or(OwnershipCheck::ReadFailed)
 }
 
+/// Testable async release helper ensuring `pre_takeover` MutexGuard is dropped
+/// BEFORE invoking async OS restoration and re-locking to clear both locks
+/// (prevents Rust `if let` temporary guard self-deadlock — R-P0-01).
+async fn release_owned_snapshot_with<Restore, RestoreFuture>(
+    owned_target: &TokioMutex<Option<OwnedProxyTarget>>,
+    pre_takeover: &TokioMutex<Option<PreTakeoverProxySnapshot>>,
+    restore: Restore,
+) -> Result<bool>
+where
+    Restore: FnOnce(PreTakeoverProxySnapshot) -> RestoreFuture,
+    RestoreFuture: std::future::Future<Output = Result<()>>,
+{
+    let prev_snapshot = { pre_takeover.lock().await.clone() };
+    let Some(prev_snapshot) = prev_snapshot else {
+        return Ok(false);
+    };
+    restore(prev_snapshot).await?;
+    *owned_target.lock().await = None;
+    *pre_takeover.lock().await = None;
+    Ok(true)
+}
+
 async fn restore_pre_takeover_os_proxy(snapshot: PreTakeoverProxySnapshot) -> Result<()> {
     let steps = proxy_apply_steps(snapshot.global.enable, snapshot.pac.enable);
     tokio::task::spawn_blocking(move || {
@@ -594,7 +616,7 @@ impl Sysopt {
                     anyhow::bail!("failed to verify OS proxy ownership before clearing");
                 }
                 OwnershipCheck::StillOwned => {
-                    let prev_snapshot = self.pre_takeover.lock().await.clone();
+                    let prev_snapshot = { self.pre_takeover.lock().await.clone() };
                     if let Some(snapshot) = prev_snapshot {
                         restore_pre_takeover_os_proxy(snapshot).await?;
                         *owned = None;
@@ -620,8 +642,18 @@ impl Sysopt {
                 return Ok(());
             }
             if !currently_owned {
-                let captured = capture_pre_takeover_snapshot().await;
-                *self.pre_takeover.lock().await = captured;
+                // R-P0-01: Must capture pre-takeover OS snapshot BEFORE touching OS.
+                // If reading current OS proxy/PAC fails, abort with zero writes!
+                let Some(captured) = capture_pre_takeover_snapshot().await else {
+                    logging!(
+                        warn,
+                        Type::Core,
+                        "failed to capture pre-takeover OS proxy snapshot; aborting takeover with zero writes"
+                    );
+                    guard.set_guard_type(GuardType::None);
+                    anyhow::bail!("failed to read existing OS proxy state before takeover");
+                };
+                *self.pre_takeover.lock().await = Some(captured);
             }
         }
 
@@ -648,7 +680,10 @@ impl Sysopt {
             })
         };
 
-        // Prepare the disabled state used to compensate a partial write.
+        // Prepare compensation: if a pre-takeover OS snapshot exists (e.g. original
+        // Clash Verge had PAC or global proxy ON), restore THAT snapshot on partial
+        // write failure instead of blindly disabling both proxies (R-P0-01).
+        let compensation_snapshot = { self.pre_takeover.lock().await.clone() };
         let compensation = {
             let (mut off_sys, mut off_auto) = (sys.clone(), auto.clone());
             off_sys.enable = false;
@@ -689,13 +724,23 @@ impl Sysopt {
             ),
         };
 
-        Err(recover_from_failed_write(
+        let failed_outcome = recover_from_failed_write(
             error,
             earlier_step_completed,
             |state| Self::recover_guard_after_failure(&mut guard, state, guard_was_running),
-            || disable_all_proxies(compensation.0, compensation.1),
+            || async move {
+                if let Some(snapshot) = compensation_snapshot {
+                    restore_pre_takeover_os_proxy(snapshot).await
+                } else {
+                    disable_all_proxies(compensation.0, compensation.1).await
+                }
+            },
         )
-        .await)
+        .await;
+        if self.owned_target.lock().await.is_none() {
+            *self.pre_takeover.lock().await = None;
+        }
+        Err(failed_outcome)
     }
 
     /// reset the sysproxy
@@ -748,10 +793,9 @@ impl Sysopt {
             OwnershipCheck::StillOwned => {}
         }
 
-        if let Some(prev_snapshot) = self.pre_takeover.lock().await.clone() {
-            restore_pre_takeover_os_proxy(prev_snapshot).await?;
-            *self.owned_target.lock().await = None;
-            *self.pre_takeover.lock().await = None;
+        // R-P0-01: Drop `pre_takeover` MutexGuard before awaiting OS restoration
+        // and re-locking to clear (verified via timeout async test).
+        if release_owned_snapshot_with(&self.owned_target, &self.pre_takeover, restore_pre_takeover_os_proxy).await? {
             return Ok(());
         }
 
@@ -790,12 +834,16 @@ impl Sysopt {
 #[cfg(test)]
 mod tests {
     use super::{
-        AuthoritativeState, BYPASS_SEPARATOR, DEFAULT_BYPASS, OsProxyState, OwnedProxyTarget, OwnershipCheck,
-        PreTakeoverProxySnapshot, ProxyApplyStep, SystemProxyStateUnknown, authoritative_state,
-        authoritative_state_from, classify_os_ownership, classify_os_proxy_state, disable_both,
+        AuthoritativeState, BYPASS_SEPARATOR, DEFAULT_BYPASS, Duration, OsProxyState, OwnedProxyTarget,
+        OwnershipCheck, PreTakeoverProxySnapshot, ProxyApplyStep, SystemProxyStateUnknown, TokioMutex,
+        authoritative_state, authoritative_state_from, classify_os_ownership, classify_os_proxy_state, disable_both,
         disable_until_the_last_write_is_ours, first_failure, format_bypass, proxy_apply_steps,
-        recover_from_failed_write, restoration_plan, should_clear_owned_os_proxy, target_is_already_in_place,
+        recover_from_failed_write, release_owned_snapshot_with, restoration_plan, should_clear_owned_os_proxy,
+        target_is_already_in_place,
     };
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use sysproxy::{Autoproxy, Sysproxy};
 
     #[test]
     fn ownership_guard_never_clears_unowned_or_externally_taken_over_os_proxy() {
@@ -864,9 +912,41 @@ mod tests {
             ([ProxyApplyStep::Sysproxy, ProxyApplyStep::Autoproxy], false, true)
         );
     }
-    use parking_lot::Mutex;
-    use std::collections::VecDeque;
-    use sysproxy::{Autoproxy, Sysproxy};
+
+    #[tokio::test]
+    async fn release_owned_snapshot_completes_without_mutex_self_deadlock() {
+        let owned = TokioMutex::new(Some(OwnedProxyTarget::Global {
+            host: "127.0.0.1".to_owned(),
+            port: 7898,
+        }));
+        let pre = TokioMutex::new(Some(PreTakeoverProxySnapshot {
+            global: Sysproxy {
+                enable: true,
+                host: "127.0.0.1".into(),
+                port: 7897,
+                bypass: DEFAULT_BYPASS.into(),
+            },
+            pac: Autoproxy::default(),
+        }));
+        let restored_port = Mutex::new(None);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(1),
+            release_owned_snapshot_with(&owned, &pre, |snap| {
+                let target = &restored_port;
+                async move {
+                    *target.lock() = Some(snap.global.port);
+                    Ok(())
+                }
+            }),
+        )
+        .await
+        .expect("release_owned_snapshot_with must not self-deadlock")
+        .expect("restore should succeed");
+        assert!(outcome);
+        assert_eq!(*restored_port.lock(), Some(7897));
+        assert!(owned.lock().await.is_none());
+        assert!(pre.lock().await.is_none());
+    }
 
     #[cfg(target_os = "macos")]
     use super::skip_without_network_service;
