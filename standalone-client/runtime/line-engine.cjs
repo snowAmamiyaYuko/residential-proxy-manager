@@ -356,6 +356,7 @@ function createLineEngine({
   getReferencedCandidateFiles,
   onPublishExits,
   onEnsureExitInProfile,
+  onRetireFavorite,
   writeLog = () => {},
 }) {
   fs.mkdirSync(engineDir, { recursive: true })
@@ -399,6 +400,7 @@ function createLineEngine({
     passed: Number(savedLastScreen?.passed || 0),
     pruned: Number(savedLastScreen?.pruned || 0),
     published: Number(savedLastScreen?.published || 0),
+    publishSkipped: savedLastScreen?.publishSkipped || null,
     passedKeys: Array.isArray(savedLastScreen?.passedKeys)
       ? savedLastScreen.passedKeys
       : [],
@@ -1218,24 +1220,27 @@ function createLineEngine({
           }
         }
 
-        // Confirmed bad quality pruning AFTER publish, protecting referenced/favorite candidates
-        const protectedFiles =
-          typeof getReferencedCandidateFiles === 'function'
-            ? getReferencedCandidateFiles()
-            : new Set()
+        // Confirmed bad quality pruning AFTER publish settles cleanly (R-P2-03):
+        // Skip cache deletion if publish was skipped due to stale profile/base edit.
         let pruned = 0
-        for (const row of rows) {
-          if (!row._pruneEligible) continue
-          const id = row.Profile.toUpperCase()
-          if (latestFavIds.has(id)) continue
-          const item = byProfileId.get(id)
-          if (
-            item &&
-            !protectedFiles.has(path.basename(item.fullPath)) &&
-            fs.existsSync(item.fullPath)
-          ) {
-            fs.rmSync(item.fullPath, { force: true })
-            pruned++
+        if (!screenState.publishSkipped) {
+          const protectedFiles =
+            typeof getReferencedCandidateFiles === 'function'
+              ? getReferencedCandidateFiles()
+              : new Set()
+          for (const row of rows) {
+            if (!row._pruneEligible) continue
+            const id = row.Profile.toUpperCase()
+            if (latestFavIds.has(id)) continue
+            const item = byProfileId.get(id)
+            if (
+              item &&
+              !protectedFiles.has(path.basename(item.fullPath)) &&
+              fs.existsSync(item.fullPath)
+            ) {
+              fs.rmSync(item.fullPath, { force: true })
+              pruned++
+            }
           }
         }
         screenState.pruned = pruned
@@ -1248,6 +1253,7 @@ function createLineEngine({
             passed: passedRows.length,
             pruned,
             published: screenState.published,
+            publishSkipped: screenState.publishSkipped,
             passedKeys,
           }),
         )
@@ -1346,9 +1352,36 @@ function createLineEngine({
 
     const favFile = path.join(engineDir, 'favorites', `${hash}.json`)
     if (!favorite) {
-      fs.rmSync(favFile, { force: true })
-      writeLog('INFO', `Removed favorite line (${hash.slice(0, 8)}).`)
-      return { ok: true, favorite: false, key: hash }
+      let synced = true
+      let syncError = ''
+      let keptForActiveChain = false
+      if (typeof onRetireFavorite === 'function') {
+        try {
+          const outcome = await onRetireFavorite({ refKey: hash })
+          keptForActiveChain = Boolean(outcome?.keptForActiveChain)
+        } catch (err) {
+          synced = false
+          syncError = err?.message || String(err)
+          writeLog(
+            'WARN',
+            `Removed favorite mark (${hash.slice(0, 8)}) but overlay sync failed: ${syncError}`,
+          )
+        }
+      } else {
+        fs.rmSync(favFile, { force: true })
+      }
+      writeLog(
+        'INFO',
+        `Removed favorite line (${hash.slice(0, 8)}, synced=${synced}, keptForActiveChain=${keptForActiveChain}).`,
+      )
+      return {
+        ok: true,
+        favorite: false,
+        key: hash,
+        synced,
+        keptForActiveChain,
+        ...(syncError ? { syncError } : {}),
+      }
     }
 
     if (!cleanLabel) throw new Error('缺少线路名称，无法加入收藏。')

@@ -87,11 +87,34 @@ function buildChainCopies(chain, originalsByName) {
 }
 
 /**
+ * Detects legacy profiles that contain saved `proxy_chains` definitions but
+ * lack any explicit `selected` record (R-P1-03). Callers must NOT silently
+ * auto-activate these chains; instead they should log/display an explicit
+ * notice so the user chooses whether to reactivate them.
+ */
+function detectLegacyUnselectedChains(profileItem) {
+  const chains = profileItem?.proxy_chains
+  if (!chains || typeof chains !== 'object') return []
+  const hasExplicitSelected =
+    Array.isArray(profileItem?.selected) && profileItem.selected.length > 0
+  if (hasExplicitSelected) return []
+  return Object.entries(chains)
+    .filter(([, chain]) => chain && typeof chain.name === 'string')
+    .map(([groupName, chain]) => ({
+      groupName,
+      chainName: chain.name,
+      nodes: Array.isArray(chain.nodes) ? [...chain.nodes] : [],
+    }))
+}
+
+/**
  * Applies only actively selected proxy chains onto a cloned Mihomo config.
  * - Full N-hop rendering (2, 3, 4+ hops)
  * - Explicit GLOBAL group prevents intermediate hops from leaking into GLOBAL
  * - Negative lookahead filter protects include-all groups from chain copies
- * - Broken/incomplete active chain becomes a `reject` adapter (never bare exit)
+ * - Strips any colliding stale base/chain nodes with the same final or
+ *   intermediate name so a broken chain ALWAYS becomes a `reject` adapter
+ *   (never shadowed by a pre-existing HTTP/bare node — R-P1-04).
  */
 function applyProxyChainsToConfig(cfg, profileItem) {
   cfg.proxies = Array.isArray(cfg.proxies) ? cfg.proxies : []
@@ -110,6 +133,23 @@ function applyProxyChainsToConfig(cfg, profileItem) {
       originals.set(p.name, p)
     }
   }
+
+  // Reserve every final and intermediate name owned by active chains and strip
+  // any pre-existing proxy with a colliding name so stale nodes cannot shadow
+  // freshly generated hops or reject protection adapters (R-P1-04).
+  const reservedNames = new Set()
+  for (const chain of activeChains.values()) {
+    if (typeof chain?.name === 'string' && chain.name) {
+      reservedNames.add(chain.name)
+      const hopCount = Array.isArray(chain.nodes) ? chain.nodes.length : 0
+      for (let i = 1; i < Math.max(1, hopCount - 1); i++) {
+        reservedNames.add(`${chain.name} · ${i}`)
+      }
+    }
+  }
+  cfg.proxies = cfg.proxies.filter(
+    (p) => !(p && typeof p.name === 'string' && reservedNames.has(p.name)),
+  )
 
   const groups = cfg['proxy-groups']
   if (!groups.some((g) => g?.name === 'GLOBAL')) {
@@ -312,6 +352,7 @@ module.exports = {
   getSelectedMap,
   setSelectedInProfile,
   getActiveSelectedChains,
+  detectLegacyUnselectedChains,
   buildChainCopies,
   applyProxyChainsToConfig,
   transformProxiesToView,

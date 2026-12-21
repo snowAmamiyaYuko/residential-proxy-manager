@@ -285,10 +285,25 @@ function parseHistory(text: string) {
   }
 }
 
-export async function loadArchive(read: ReadArchive): Promise<Archive> {
+export async function loadArchive(
+  read: ReadArchive,
+  options?: { allowEmpty?: boolean },
+): Promise<Archive> {
   const files = await read()
   const labels = files.get('stable-labels.json')
-  if (!labels) throw new Error('Select the state folder')
+  if (!labels) {
+    if (options?.allowEmpty) {
+      return {
+        lines: [],
+        checks: [],
+        unreadable: 0,
+        unmatched: 0,
+        checking: false,
+        archivedReports: 0,
+      }
+    }
+    throw new Error('Select the state folder')
+  }
   const names = JSON.parse(await labels())
   if (!names || Array.isArray(names) || typeof names !== 'object')
     throw new Error('Invalid labels')

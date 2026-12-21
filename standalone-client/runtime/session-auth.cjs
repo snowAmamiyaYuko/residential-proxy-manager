@@ -29,6 +29,22 @@ function parseCookies(cookieHeader) {
   return map
 }
 
+/**
+ * Local HTTP bridge session authentication for standalone Edge/Chrome `--app` mode.
+ *
+ * Security boundary (R-P1-01):
+ * - Defends against cross-origin browser pages, CSRF, DNS rebinding, and
+ *   unauthenticated local HTTP clients by combining strict Host/Origin/
+ *   Sec-Fetch-Site checks, a single-use 60s bootstrap nonce exchanged for an
+ *   `HttpOnly; SameSite=Strict` cookie, and an in-memory per-session
+ *   `X-Vfc-Session` header on API calls.
+ * - `/__window_alive` (EventSource) and `/__desktop_bridge.js` (<script>) rely
+ *   on the `HttpOnly; SameSite=Strict` cookie + Host + Sec-Fetch-Site because
+ *   browser EventSource/script tags cannot attach custom headers.
+ * - Because `--app=<bootstrapUrl>` passes the one-time bootstrap URL via process
+ *   arguments, same-OS-user malicious process isolation is explicitly out of
+ *   scope for standalone HTTP mode and belongs to the native Tauri IPC host.
+ */
 function createSessionAuth(uiPort) {
   const expectedHost = `127.0.0.1:${uiPort}`
   const expectedOrigin = `http://${expectedHost}`

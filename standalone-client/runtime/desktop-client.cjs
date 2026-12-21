@@ -29,6 +29,7 @@ const {
 } = require('./session-auth.cjs')
 const {
   applyProxyChainsToConfig,
+  detectLegacyUnselectedChains,
   formatChainName,
   getActiveSelectedChains,
   isChainNodeName,
@@ -816,18 +817,36 @@ async function startDesktopClient(options = {}) {
 
   const engineDir = path.join(stateDir, 'line-engine')
   let profilePublisher = null
+  let candidateSeq = 0
+  let configMutationTail = Promise.resolve()
 
-  function buildRenderedRuntimeConfig(extraOverlayNodes = new Map()) {
-    const uid = state.profiles.current || state.profiles.items[0]?.uid
-    const profileItem = state.profiles.items.find((i) => i.uid === uid)
-    const rawYaml = readProfileYamlByUid(uid)
+  // Single serialized queue for ALL kernel/profile/overlay/chain mutations (R-P0-04).
+  // Long-running screening and patrol probing stay outside this queue.
+  function runConfigMutation(task) {
+    const run = configMutationTail.then(task, task)
+    configMutationTail = run.then(
+      () => {},
+      () => {},
+    )
+    return run
+  }
+
+  function buildRenderedRuntimeConfig({
+    uidOverride,
+    profileItemOverride,
+    rawYamlOverride,
+  } = {}) {
+    const uid =
+      uidOverride || state.profiles.current || state.profiles.items[0]?.uid
+    const profileItem =
+      profileItemOverride || state.profiles.items.find((i) => i.uid === uid)
+    const rawYaml =
+      typeof rawYamlOverride === 'string'
+        ? rawYamlOverride
+        : readProfileYamlByUid(uid)
     let parsed = composerLib.parseProfileYaml(rawYaml)
     if (profilePublisher) {
-      parsed = profilePublisher.applyOverlayToParsedBase(
-        parsed,
-        uid,
-        extraOverlayNodes,
-      )
+      parsed = profilePublisher.applyOverlayToParsedBase(parsed, uid)
     }
     const rendered = applyRuntimeOverrides(parsed, {
       apiPort,
@@ -843,7 +862,7 @@ async function startDesktopClient(options = {}) {
       },
     })
     const renderedYaml = yamlLib.dump(rendered, { lineWidth: -1, noRefs: true })
-    return { rendered, renderedYaml }
+    return { rendered, renderedYaml, uid, profileItem }
   }
 
   function writeActiveConfig() {
@@ -898,28 +917,76 @@ async function startDesktopClient(options = {}) {
     `Mihomo ready: ${versionInfo?.version || 'unknown'} | mixed-port=${mixedPort} | api-port=${apiPort}`,
   )
 
-  // Restore only explicitly saved user selections (`currentItem.selected`).
-  // Never blindly activate idle chains in `currentItem.proxy_chains`.
-  async function restoreActiveSelections() {
-    const currentItem = state.profiles.items.find(
-      (i) => i.uid === state.profiles.current,
-    )
+  // Restore only explicitly saved user selections (`profileItem.selected`).
+  // Never blindly activate idle chains in `profileItem.proxy_chains`.
+  // When `strict` is true (interactive switches/chains), propagate Mihomo
+  // rejections and verify `now`/`fixed` actually matches (R-P0-05).
+  async function restoreActiveSelections(
+    profileItemOverride = null,
+    { strict = false, verifyGroups = null } = {},
+  ) {
+    const currentItem =
+      profileItemOverride ||
+      state.profiles.items.find((i) => i.uid === state.profiles.current)
     if (!currentItem) return
-    if (Array.isArray(currentItem.selected)) {
-      for (const sel of currentItem.selected) {
-        if (sel?.name && sel?.now) {
-          await mihomoRequest(
-            apiPort,
-            secret,
-            'PUT',
-            `/proxies/${encodeURIComponent(sel.name)}`,
-            { name: sel.now },
-          ).catch(() => {})
+    const selections = Array.isArray(currentItem.selected)
+      ? currentItem.selected
+      : []
+    const applied = []
+    for (const sel of selections) {
+      if (!sel?.name || !sel?.now) continue
+      const isCheckedGroup = !verifyGroups || verifyGroups.has(sel.name)
+      try {
+        await mihomoRequest(
+          apiPort,
+          secret,
+          'PUT',
+          `/proxies/${encodeURIComponent(sel.name)}`,
+          { name: sel.now },
+        )
+        applied.push(sel)
+      } catch (err) {
+        if (strict && isCheckedGroup) {
+          throw err
+        }
+        writeLauncherLog(
+          'WARN',
+          `Selection restore skipped for group "${sel.name}" -> "${sel.now}": ${err?.message || err}`,
+        )
+      }
+    }
+    if (strict && applied.length > 0) {
+      const live = await mihomoRequest(apiPort, secret, 'GET', '/proxies')
+      const liveProxies = live?.proxies || {}
+      for (const sel of applied) {
+        if (verifyGroups && !verifyGroups.has(sel.name)) continue
+        const group = liveProxies[sel.name]
+        const effective =
+          group?.type === 'URLTest'
+            ? group.fixed || group.now
+            : group?.now
+        if (effective !== sel.now) {
+          throw new Error(
+            `Mihomo rejected selection for group "${sel.name}": expected "${sel.now}", actual "${effective || '<none>'}"`,
+          )
         }
       }
     }
   }
   await restoreActiveSelections()
+
+  // R-P1-03: Log explicit warning if startup profile has legacy saved chains
+  // without any explicit `selected` record so ambiguity is never silent.
+  const startupProfileItem = state.profiles.items.find(
+    (i) => i.uid === state.profiles.current,
+  )
+  const legacySavedChains = detectLegacyUnselectedChains(startupProfileItem)
+  if (legacySavedChains.length > 0) {
+    writeLauncherLog(
+      'WARN',
+      `Detected ${legacySavedChains.length} legacy saved chain(s) without explicit active selection (kept inactive for safety; re-activate manually if desired): ${legacySavedChains.map((c) => c.groupName).join(', ')}`,
+    )
+  }
 
   // Live streaming /traffic reader from real Mihomo
   let trafficStreamReq = null
@@ -955,14 +1022,34 @@ async function startDesktopClient(options = {}) {
   }
   startTrafficStream()
 
-  async function reloadCoreConfig(extraOverlayNodes = new Map()) {
+  async function reloadCoreConfig({
+    uidOverride,
+    profileItemOverride,
+    rawYamlOverride,
+    strictSelections = false,
+    verifyGroups = null,
+    rollbackProfileItem = null,
+  } = {}) {
     const prevYaml = fs.existsSync(configPath)
       ? fs.readFileSync(configPath, 'utf8')
       : null
     const prevObj = state.activeConfigObj
-    const { rendered, renderedYaml } =
-      buildRenderedRuntimeConfig(extraOverlayNodes)
-    const candidatePath = path.join(coreHome, 'runtime-config.candidate.yaml')
+    const prevConfirmedItem =
+      rollbackProfileItem ||
+      structuredClone(
+        state.profiles.items.find((i) => i.uid === state.profiles.current) ||
+          null,
+      )
+    const { rendered, renderedYaml, profileItem } = buildRenderedRuntimeConfig({
+      uidOverride,
+      profileItemOverride,
+      rawYamlOverride,
+    })
+    // Unique per-transaction candidate path prevents concurrent collisions (R-P0-04, R-P1-02)
+    const candidatePath = path.join(
+      coreHome,
+      `runtime-config.candidate.${process.pid}.${++candidateSeq}.yaml`,
+    )
     fs.writeFileSync(candidatePath, renderedYaml, 'utf8')
     try {
       execFileSync(opts.mihomo, ['-t', '-d', coreHome, '-f', candidatePath], {
@@ -974,7 +1061,10 @@ async function startDesktopClient(options = {}) {
       await mihomoRequest(apiPort, secret, 'PUT', '/configs?force=true', {
         path: configPath,
       })
-      await restoreActiveSelections()
+      await restoreActiveSelections(profileItem, {
+        strict: strictSelections,
+        verifyGroups,
+      })
     } catch (err) {
       if (prevYaml !== null) {
         fs.writeFileSync(configPath, prevYaml, 'utf8')
@@ -982,7 +1072,10 @@ async function startDesktopClient(options = {}) {
         await mihomoRequest(apiPort, secret, 'PUT', '/configs?force=true', {
           path: configPath,
         }).catch(() => {})
-        await restoreActiveSelections().catch(() => {})
+        // Always restore selections from pre-change snapshot, never mutated global state (R-P0-05)
+        await restoreActiveSelections(prevConfirmedItem, {
+          strict: false,
+        }).catch(() => {})
       }
       throw err
     } finally {
@@ -1157,14 +1250,27 @@ async function startDesktopClient(options = {}) {
         weTouchedSysProxy = false
       }
     } else {
-      // We never took over system proxy: only disable if user explicitly toggles off
-      setSystemProxy(false, ownedSysProxyServer)
+      // R-P1-08: Never write to Windows system proxy if this client never took ownership.
+      state.vergeConfig.enable_system_proxy = false
+      return
     }
     state.vergeConfig.enable_system_proxy = want
   }
 
   if (opts.autoEnableSysProxy && !opts.noSysProxy) {
-    applySysProxyToggle(true)
+    try {
+      applySysProxyToggle(true)
+    } catch (err) {
+      writeLauncherLog(
+        'ERROR',
+        `Failed to auto-enable system proxy during startup: ${err?.message || err}`,
+      )
+      try {
+        trafficStreamReq?.destroy()
+      } catch {}
+      if (core.exitCode === null) core.kill()
+      throw err
+    }
   }
 
   async function handleIpc(cmd, args) {
@@ -1237,69 +1343,131 @@ async function startDesktopClient(options = {}) {
       case 'read_profile_file':
         return readProfileYamlByUid(args.index)
       case 'create_profile': {
-        const item = args.item || {}
-        const yamlText =
-          typeof args.fileData === 'string' && args.fileData.trim()
-            ? args.fileData
-            : readProfileYamlByUid(state.profiles.current)
-        validateYamlWithRealMihomo(yamlText)
-        const uid = `local-${crypto.randomBytes(4).toString('hex')}`
-        const fileName = `${uid}.yaml`
-        fs.writeFileSync(path.join(profilesDir, fileName), yamlText, 'utf8')
-        state.profiles.items.push({
-          uid,
-          type: item.type || 'local',
-          name: item.name || '本地订阅',
-          desc: item.desc || '',
-          file: fileName,
-          updated: Math.floor(Date.now() / 1000),
-          proxy_chains: {},
+        return runConfigMutation(async () => {
+          const item = args.item || {}
+          const yamlText =
+            typeof args.fileData === 'string' && args.fileData.trim()
+              ? args.fileData
+              : readProfileYamlByUid(state.profiles.current)
+          validateYamlWithRealMihomo(yamlText)
+          const uid = `local-${crypto.randomBytes(4).toString('hex')}`
+          const fileName = `${uid}.yaml`
+          fs.writeFileSync(path.join(profilesDir, fileName), yamlText, 'utf8')
+          state.profiles.items.push({
+            uid,
+            type: item.type || 'local',
+            source: 'standalone-local',
+            name: item.name || '本地订阅',
+            desc: item.desc || '',
+            file: fileName,
+            updated: Math.floor(Date.now() / 1000),
+            proxy_chains: {},
+          })
+          persistRegistry()
+          return null
         })
-        persistRegistry()
-        return null
       }
       case 'save_profile_file': {
-        const yamlText = typeof args.fileData === 'string' ? args.fileData : ''
-        validateYamlWithRealMihomo(yamlText)
-        const target = state.profiles.items.find((i) => i.uid === args.index)
-        if (!target) throw new Error(`找不到订阅: ${args.index}`)
-        fs.writeFileSync(path.join(profilesDir, target.file), yamlText, 'utf8')
-        target.updated = Math.floor(Date.now() / 1000)
-        persistRegistry()
-        if (state.profiles.current === args.index) {
-          await reloadCoreConfig()
-        }
-        return { status: 'valid' }
+        return runConfigMutation(async () => {
+          const yamlText = typeof args.fileData === 'string' ? args.fileData : ''
+          validateYamlWithRealMihomo(yamlText)
+          const target = state.profiles.items.find((i) => i.uid === args.index)
+          if (!target) throw new Error(`找不到订阅: ${args.index}`)
+          const filePath = path.join(profilesDir, target.file)
+          const prevFileText = fs.existsSync(filePath)
+            ? fs.readFileSync(filePath, 'utf8')
+            : null
+          const prevUpdated = target.updated
+          if (state.profiles.current === args.index) {
+            await reloadCoreConfig({
+              uidOverride: args.index,
+              profileItemOverride: target,
+              rawYamlOverride: yamlText,
+            })
+          }
+          try {
+            fs.writeFileSync(filePath, yamlText, 'utf8')
+            target.updated = Math.floor(Date.now() / 1000)
+            persistRegistry()
+            return { status: 'valid' }
+          } catch (err) {
+            if (prevFileText !== null) {
+              fs.writeFileSync(filePath, prevFileText, 'utf8')
+            }
+            target.updated = prevUpdated
+            if (state.profiles.current === args.index) {
+              await reloadCoreConfig().catch(() => {})
+            }
+            throw err
+          }
+        })
       }
       case 'patch_profiles_config': {
-        const nextUid = args.profiles?.current
-        if (nextUid && state.profiles.items.some((i) => i.uid === nextUid)) {
+        return runConfigMutation(async () => {
+          const nextUid = args.profiles?.current
+          if (!nextUid || nextUid === state.profiles.current) {
+            return { status: 'valid' }
+          }
+          const nextItem = state.profiles.items.find((i) => i.uid === nextUid)
+          if (!nextItem) {
+            throw new Error(`找不到订阅: ${nextUid}`)
+          }
+          const prevItemSnapshot = structuredClone(
+            state.profiles.items.find((i) => i.uid === state.profiles.current) ||
+              null,
+          )
+          // R-P0-05: Keep global `state.profiles.current` unchanged until reload succeeds
+          await reloadCoreConfig({
+            uidOverride: nextUid,
+            profileItemOverride: nextItem,
+            rollbackProfileItem: prevItemSnapshot,
+          })
           state.profiles.current = nextUid
           persistRegistry()
-          await reloadCoreConfig()
-        }
-        return { status: 'valid' }
+          return { status: 'valid' }
+        })
       }
       case 'delete_profile': {
-        const target = state.profiles.items.find((i) => i.uid === args.index)
-        state.profiles.items = state.profiles.items.filter(
-          (i) => i.uid !== args.index,
-        )
-        if (target?.file) {
-          fs.rmSync(path.join(profilesDir, target.file), { force: true })
-        }
-        if (state.profiles.current === args.index && state.profiles.items[0]) {
-          state.profiles.current = state.profiles.items[0].uid
-          await reloadCoreConfig()
-        }
-        persistRegistry()
-        return null
+        return runConfigMutation(async () => {
+          const target = state.profiles.items.find((i) => i.uid === args.index)
+          if (!target) return null
+          const remaining = state.profiles.items.filter(
+            (i) => i.uid !== args.index,
+          )
+          const wasCurrent = state.profiles.current === args.index
+          const nextCurrent = wasCurrent
+            ? remaining[0]?.uid || ''
+            : state.profiles.current
+          if (wasCurrent && nextCurrent) {
+            const nextItem = remaining.find((i) => i.uid === nextCurrent)
+            const prevItemSnapshot = structuredClone(target)
+            await reloadCoreConfig({
+              uidOverride: nextCurrent,
+              profileItemOverride: nextItem,
+              rollbackProfileItem: prevItemSnapshot,
+            })
+          }
+          state.profiles.items = remaining
+          state.profiles.current = nextCurrent
+          persistRegistry()
+          if (target.file) {
+            fs.rmSync(path.join(profilesDir, target.file), { force: true })
+          }
+          return null
+        })
       }
       case 'enhance_profiles':
-        await reloadCoreConfig()
-        return { status: 'valid' }
-      case 'get_runtime_yaml':
-        return fs.readFileSync(configPath, 'utf8')
+        return runConfigMutation(async () => {
+          await reloadCoreConfig()
+          return { status: 'valid' }
+        })
+      case 'get_runtime_yaml': {
+        // R-P1-02: Redact proxy credentials & Mihomo controller secret in read-only runtime viewer
+        const sanitized = sanitizeRuntimeConfigForClient(state.activeConfigObj)
+        return sanitized
+          ? yamlLib.dump(sanitized, { lineWidth: -1, noRefs: true })
+          : ''
+      }
       case 'get_sys_proxy':
       case 'get_system_proxy':
         return {
@@ -1321,105 +1489,139 @@ async function startDesktopClient(options = {}) {
         const groupName = args.groupName
         const proxyName = args.proxyName
         const unfix = Boolean(args.unfix)
-        const currentItem = state.profiles.items.find(
+
+        const preCheckItem = state.profiles.items.find(
           (i) => i.uid === state.profiles.current,
         )
-        if (!currentItem) {
+        if (!preCheckItem) {
           throw new Error('No active profile')
         }
-        const savedChain = currentItem.proxy_chains?.[groupName]
-        const activeChains = getActiveSelectedChains(currentItem)
-        const wasChainActive = activeChains.has(groupName)
-
-        // Case 1: Re-activating a saved chain from the proxy group selector
-        if (savedChain && proxyName === savedChain.name && !unfix) {
+        const savedChainPre = preCheckItem.proxy_chains?.[groupName]
+        if (savedChainPre && proxyName === savedChainPre.name && !unfix) {
           return handleIpc('set_proxy_chain', {
-            profileUid: currentItem.uid,
+            profileUid: preCheckItem.uid,
             groupNames: [groupName],
-            action: { connect: savedChain.nodes },
+            action: { connect: savedChainPre.nodes },
           }).then(() => null)
         }
 
-        // Case 2: Leaving an active chain back to a regular node (or unfixing URLTest)
-        if (wasChainActive) {
-          const prevSelected = structuredClone(currentItem.selected || [])
-          try {
-            setSelectedInProfile(currentItem, groupName, unfix ? null : proxyName)
-            await reloadCoreConfig()
+        return runConfigMutation(async () => {
+          const currentItem = state.profiles.items.find(
+            (i) => i.uid === state.profiles.current,
+          )
+          if (!currentItem) {
+            throw new Error('No active profile')
+          }
+          const activeChains = getActiveSelectedChains(currentItem)
+          const wasChainActive = activeChains.has(groupName)
+
+          if (wasChainActive) {
+            const candidateItem = structuredClone(currentItem)
+            const prevSnapshot = structuredClone(currentItem)
+            setSelectedInProfile(candidateItem, groupName, unfix ? null : proxyName)
+            await reloadCoreConfig({
+              uidOverride: currentItem.uid,
+              profileItemOverride: candidateItem,
+              strictSelections: !unfix,
+              verifyGroups: new Set([groupName]),
+              rollbackProfileItem: prevSnapshot,
+            })
             if (unfix) {
-              await mihomoRequest(
-                apiPort,
-                secret,
-                'DELETE',
-                `/proxies/${encodeURIComponent(groupName)}/fixed`,
-              ).catch(() => {})
+              try {
+                await mihomoRequest(
+                  apiPort,
+                  secret,
+                  'DELETE',
+                  `/proxies/${encodeURIComponent(groupName)}/fixed`,
+                )
+              } catch (err) {
+                await reloadCoreConfig({
+                  uidOverride: currentItem.uid,
+                  profileItemOverride: prevSnapshot,
+                }).catch(() => {})
+                throw err
+              }
             }
+            currentItem.selected = candidateItem.selected
             persistRegistry()
             return null
-          } catch (err) {
-            currentItem.selected = prevSelected
-            await reloadCoreConfig().catch(() => {})
-            throw err
           }
-        }
 
-        // Case 3: Normal node switch or URLTest unfix
-        if (unfix) {
+          if (unfix) {
+            await mihomoRequest(
+              apiPort,
+              secret,
+              'DELETE',
+              `/proxies/${encodeURIComponent(groupName)}/fixed`,
+            )
+            const live = await mihomoRequest(apiPort, secret, 'GET', '/proxies')
+            const group = live?.proxies?.[groupName]
+            if (group?.fixed) {
+              throw new Error(
+                `Mihomo did not clear fixed selection on group "${groupName}"`,
+              )
+            }
+            setSelectedInProfile(currentItem, groupName, null)
+            persistRegistry()
+            return null
+          }
           await mihomoRequest(
             apiPort,
             secret,
-            'DELETE',
-            `/proxies/${encodeURIComponent(groupName)}/fixed`,
-          ).catch(() => {})
-          setSelectedInProfile(currentItem, groupName, null)
+            'PUT',
+            `/proxies/${encodeURIComponent(groupName)}`,
+            { name: proxyName },
+          )
+          const live = await mihomoRequest(apiPort, secret, 'GET', '/proxies')
+          const group = live?.proxies?.[groupName]
+          const effective =
+            group?.type === 'URLTest' ? group.fixed || group.now : group?.now
+          if (effective !== proxyName) {
+            throw new Error(
+              `Mihomo rejected selection for group "${groupName}": expected "${proxyName}", actual "${effective || '<none>'}"`,
+            )
+          }
+          setSelectedInProfile(currentItem, groupName, proxyName)
           persistRegistry()
           return null
-        }
-        await mihomoRequest(
-          apiPort,
-          secret,
-          'PUT',
-          `/proxies/${encodeURIComponent(groupName)}`,
-          { name: proxyName },
-        )
-        setSelectedInProfile(currentItem, groupName, proxyName)
-        persistRegistry()
-        return null
+        })
       }
       case 'set_proxy_chain': {
-        const currentItem = state.profiles.items.find(
-          (i) => i.uid === state.profiles.current,
-        )
-        if (!currentItem) {
-          throw new Error('No active profile')
-        }
-        if (
-          typeof args.profileUid === 'string' &&
-          args.profileUid &&
-          args.profileUid !== currentItem.uid
-        ) {
-          throw new Error('The active profile changed')
-        }
-        const groupNames = Array.isArray(args.groupNames) && args.groupNames.length > 0
-          ? args.groupNames.filter((g) => typeof g === 'string' && g)
-          : ['Proxies']
-        const action = args.action
-        const snapshotChains = structuredClone(currentItem.proxy_chains || {})
-        const snapshotSelected = structuredClone(currentItem.selected || [])
-        const chains = (currentItem.proxy_chains ||= {})
-        const rawBefore = await mihomoRequest(apiPort, secret, 'GET', '/proxies')
-        const liveProxies = rawBefore?.proxies || {}
-        const activeBefore = getActiveSelectedChains(currentItem)
-        const baseNodeNames = new Set(
-          (state.activeConfigObj?.proxies || [])
-            .map((p) => p?.name)
-            .filter((n) => typeof n === 'string' && !isChainNodeName(n)),
-        )
+        return runConfigMutation(async () => {
+          const currentItem = state.profiles.items.find(
+            (i) => i.uid === state.profiles.current,
+          )
+          if (!currentItem) {
+            throw new Error('No active profile')
+          }
+          if (
+            typeof args.profileUid === 'string' &&
+            args.profileUid &&
+            args.profileUid !== currentItem.uid
+          ) {
+            throw new Error('The active profile changed')
+          }
+          const groupNames =
+            Array.isArray(args.groupNames) && args.groupNames.length > 0
+              ? args.groupNames.filter((g) => typeof g === 'string' && g)
+              : ['Proxies']
+          const action = args.action
+          const prevSnapshot = structuredClone(currentItem)
+          const candidateItem = structuredClone(currentItem)
+          const chains = (candidateItem.proxy_chains ||= {})
+          const rawBefore = await mihomoRequest(apiPort, secret, 'GET', '/proxies')
+          const liveProxies = rawBefore?.proxies || {}
+          const activeBefore = getActiveSelectedChains(candidateItem)
+          const baseNodeNames = new Set(
+            (state.activeConfigObj?.proxies || [])
+              .map((p) => p?.name)
+              .filter((n) => typeof n === 'string' && !isChainNodeName(n)),
+          )
 
-        const deletedGroups = []
-        let needsReload = false
+          const deletedGroups = []
+          const touchedGroups = new Set()
+          let needsReload = false
 
-        try {
           for (const groupName of groupNames) {
             const liveGroup = liveProxies[groupName]
             const currentNow =
@@ -1432,7 +1634,11 @@ async function startDesktopClient(options = {}) {
               (saved && liveGroup?.now === saved.name)
             const previous = isActive ? saved?.previous || null : currentNow
 
-            if (action && typeof action === 'object' && Array.isArray(action.connect)) {
+            if (
+              action &&
+              typeof action === 'object' &&
+              Array.isArray(action.connect)
+            ) {
               const nodes = action.connect
               if (nodes.length < 2) {
                 throw new Error('A chain needs at least two nodes')
@@ -1464,7 +1670,8 @@ async function startDesktopClient(options = {}) {
                 nodes: [...nodes],
                 previous,
               }
-              setSelectedInProfile(currentItem, groupName, routeName)
+              setSelectedInProfile(candidateItem, groupName, routeName)
+              touchedGroups.add(groupName)
               needsReload = true
               continue
             }
@@ -1488,27 +1695,31 @@ async function startDesktopClient(options = {}) {
                 groupMembers.has(previous)
                   ? previous
                   : null
-              setSelectedInProfile(currentItem, groupName, validPrev)
+              setSelectedInProfile(candidateItem, groupName, validPrev)
+              touchedGroups.add(groupName)
               needsReload = true
               continue
             }
 
-            throw new Error(`Unsupported proxy chain action: ${JSON.stringify(action)}`)
+            throw new Error(
+              `Unsupported proxy chain action: ${JSON.stringify(action)}`,
+            )
           }
 
           if (needsReload) {
-            await reloadCoreConfig()
+            await reloadCoreConfig({
+              uidOverride: currentItem.uid,
+              profileItemOverride: candidateItem,
+              strictSelections: true,
+              verifyGroups: touchedGroups,
+              rollbackProfileItem: prevSnapshot,
+            })
           }
+          currentItem.proxy_chains = candidateItem.proxy_chains
+          currentItem.selected = candidateItem.selected
           persistRegistry()
           return deletedGroups
-        } catch (err) {
-          currentItem.proxy_chains = snapshotChains
-          currentItem.selected = snapshotSelected
-          if (needsReload) {
-            await reloadCoreConfig().catch(() => {})
-          }
-          throw err
-        }
+        })
       }
       case 'plugin:mihomo|delay_proxy_by_name': {
         const rawUrl =
@@ -1625,7 +1836,8 @@ async function startDesktopClient(options = {}) {
       }
       return names
     },
-    reloadCoreConfig,
+    reloadCoreConfig: () => reloadCoreConfig(),
+    runSerialized: runConfigMutation,
     writeLog: writeLauncherLog,
   })
   // Apply any persisted engine overlay exits on startup without modifying base YAML
@@ -1634,7 +1846,7 @@ async function startDesktopClient(options = {}) {
       state.profiles.current || state.profiles.items[0]?.uid,
     ).length > 0
   ) {
-    await reloadCoreConfig().catch((err) => {
+    await runConfigMutation(() => reloadCoreConfig()).catch((err) => {
       writeLauncherLog(
         'WARN',
         `Startup overlay restore failed (continuing with base profile): ${err?.message || err}`,
@@ -1653,14 +1865,15 @@ async function startDesktopClient(options = {}) {
     capturePublishBaseline: () => profilePublisher.captureBaseline(),
     getReferencedCandidateFiles: () =>
       profilePublisher.getReferencedCandidateFiles(),
-    onPublishExits: async ({ baseline, refs, exits }) =>
+    onPublishExits: async ({ baseline, refs }) =>
       profilePublisher.publishOverlay({
         baseline,
         refs,
-        resolvedNodes: exits,
       }),
-    onEnsureExitInProfile: async ({ ref, node }) =>
-      profilePublisher.ensureFavoriteInOverlay({ ref, node }),
+    onEnsureExitInProfile: async ({ ref }) =>
+      profilePublisher.ensureFavoriteInOverlay({ ref }),
+    onRetireFavorite: async ({ refKey }) =>
+      profilePublisher.retireFavoriteFromOverlay({ refKey }),
     writeLog: writeLauncherLog,
   })
 
@@ -1686,10 +1899,15 @@ async function startDesktopClient(options = {}) {
     lineEngine.dispose()
     if (closeTimer) clearTimeout(closeTimer)
     if (weTouchedSysProxy && !opts.noSysProxy) {
-      restoreSystemProxy(initialSysProxySnapshot, {
+      const restoreRes = restoreSystemProxy(initialSysProxySnapshot, {
         expectedServer: ownedSysProxyServer,
         logger: writeLauncherLog,
       })
+      if (!restoreRes.ok) {
+        const msg = `退出时恢复系统代理失败，请检查 Windows 代理设置：${restoreRes.error || 'unknown error'}`
+        console.error(msg)
+        writeLauncherLog('ERROR', msg)
+      }
       weTouchedSysProxy = false
     }
     try {

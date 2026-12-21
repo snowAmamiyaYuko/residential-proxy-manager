@@ -14,9 +14,14 @@ const {
 const { combinePatrolObservation } = require('./runtime/line-engine.cjs')
 const {
   applyProxyChainsToConfig,
+  detectLegacyUnselectedChains,
   formatChainName,
 } = require('./runtime/proxy-chain.cjs')
-const { sha256Text } = require('./runtime/profile-publisher.cjs')
+const {
+  createProfilePublisher,
+  resolveExitRefs,
+  sha256Text,
+} = require('./runtime/profile-publisher.cjs')
 const { importClashVergeProfiles } = require('./runtime/import-clash.cjs')
 const yaml = require('js-yaml')
 
@@ -408,30 +413,67 @@ const yaml = require('js-yaml')
     // Saved chain remains selectable as type 'Chain'
     assert.equal(viewSingle.records[`rec:${hop3Name}`].type, 'Chain')
 
-    // P0-04: Broken active chain with missing hop must emit reject adapter, never bare exit
+    // P0-04 + R-P1-04: Broken active chain with missing hop must emit reject adapter even if
+    // base YAML already contained a stale HTTP proxy with the exact colliding chain name.
+    const collidingName = formatChainName('Proxies', ['HK-01', 'MISSING-EXIT'])
     const brokenTest = applyProxyChainsToConfig(
       {
-        proxies: [{ name: 'HK-01', type: 'http', server: '127.0.0.1', port: 18080 }],
-        'proxy-groups': [{ name: 'Proxies', type: 'url-test', proxies: ['HK-01'] }],
+        proxies: [
+          { name: 'HK-01', type: 'http', server: '127.0.0.1', port: 18080 },
+          { name: collidingName, type: 'http', server: '127.0.0.1', port: 19999 },
+        ],
+        'proxy-groups': [{ name: 'Proxies', type: 'url-test', proxies: ['HK-01', collidingName] }],
       },
       {
-        selected: [{ name: 'Proxies', now: formatChainName('Proxies', ['HK-01', 'MISSING-EXIT']) }],
+        selected: [{ name: 'Proxies', now: collidingName }],
         proxy_chains: {
           Proxies: {
-            name: formatChainName('Proxies', ['HK-01', 'MISSING-EXIT']),
+            name: collidingName,
             nodes: ['HK-01', 'MISSING-EXIT'],
           },
         },
       },
     )
     assert.equal(brokenTest.brokenChains.length, 1)
-    const rejectNode = brokenTest.cfg.proxies.find(
-      (p) => p.name === formatChainName('Proxies', ['HK-01', 'MISSING-EXIT']),
+    const matchingNodes = brokenTest.cfg.proxies.filter(
+      (p) => p.name === collidingName,
     )
-    assert.equal(rejectNode.type, 'reject')
+    assert.equal(matchingNodes.length, 1)
+    assert.equal(matchingNodes[0].type, 'reject')
     assert.equal(brokenTest.cfg['proxy-groups'][0].type, 'select')
+    // R-P1-03: Legacy profile with saved chain but no `selected` is detected explicitly
+    assert.equal(
+      detectLegacyUnselectedChains({
+        proxy_chains: { Proxies: { name: collidingName, nodes: ['HK-01', 'JP-Exit'] } },
+      }).length,
+      1,
+    )
     console.log(
-      '[PASS] P0-04 3-hop chain rendering, dialerProxy metadata, saved-vs-active separation, clearUnused, single-hop persistence across reload, and broken-chain reject guard verified.',
+      '[PASS] P0-04 & R-P1-03/04 3-hop chain rendering, dialerProxy metadata, saved-vs-active separation, clearUnused, single-hop persistence, legacy chain detection, and colliding broken-chain reject guard verified.',
+    )
+
+    // R-P1-02: get_runtime_yaml must redact proxy credentials & controller secret
+    const runtimeYamlText = await ipc('get_runtime_yaml')
+    assert.ok(!runtimeYamlText.includes('SYNTHETIC_NODE_SECRET'))
+    assert.ok(!runtimeYamlText.includes('secret:'))
+
+    // R-P0-05: Mihomo rejecting an invalid selection must throw and NOT mutate persisted selection
+    let rejectedSwitch = false
+    try {
+      await ipc('switch_proxy_node', {
+        groupName: 'Proxies',
+        proxyName: 'NON_EXISTENT_NODE',
+        unfix: false,
+      })
+    } catch {
+      rejectedSwitch = true
+    }
+    assert.equal(rejectedSwitch, true, 'Invalid switch_proxy_node must throw')
+    const profAfterRejectedSwitch = await ipc('get_profiles')
+    const p1AfterReject = profAfterRejectedSwitch.items.find((i) => i.uid === 'p1')
+    assert.equal(
+      p1AfterReject.selected.find((s) => s.name === 'Proxies')?.now,
+      'HK-01',
     )
     const engineStatus = await (
       await fetch(app.url + '/__engine/status', { headers: authedHeaders() })
@@ -491,11 +533,12 @@ const yaml = require('js-yaml')
     ).stamp
     assert.notEqual(stampAfter, stampBefore)
 
-    // P0-03: Layered runtime exit publishing must NEVER overwrite base YAML or delete manual OpenVPN exits
+    // P0-03 & R-P1-06: Layered runtime exit publishing using real persisted disk files
+    // (no in-memory fallback), verifying base YAML immutability & restart restoration
     const baseProfilePath = path.join(fakeState, 'profiles', 'p1.yaml')
     const baseShaBefore = sha256Text(fs.readFileSync(baseProfilePath, 'utf8'))
-    const baseline1 = app.profilePublisher.captureBaseline()
-    assert.equal(baseline1.uid, 'p1')
+    const engineFavDir = path.join(fakeState, 'line-engine', 'favorites')
+    fs.mkdirSync(engineFavDir, { recursive: true })
     const engineNode1 = {
       name: 'OVPN TCP | JP Tokyo | 203.0.113.99 | 11111111',
       type: 'http',
@@ -504,16 +547,24 @@ const yaml = require('js-yaml')
       tls: true,
       password: 'ENGINE_EPHEMERAL_SECRET',
     }
+    const key1 = sha256Text(engineNode1.name)
+    fs.writeFileSync(
+      path.join(engineFavDir, `${key1}.json`),
+      JSON.stringify(engineNode1, null, 2),
+      'utf8',
+    )
+    const baseline1 = app.profilePublisher.captureBaseline()
+    assert.equal(baseline1.uid, 'p1')
     const pub1 = await app.profilePublisher.publishOverlay({
       baseline: baseline1,
       refs: [
         {
           name: engineNode1.name,
-          sourceKind: 'candidate',
-          refFile: 'synthetic-1.ovpn',
+          sourceKind: 'favorite',
+          refKey: key1,
         },
       ],
-      resolvedNodes: [engineNode1],
+      mergeLatestFavorites: false,
     })
     assert.equal(pub1.ok, true)
     assert.equal(pub1.published, 1)
@@ -522,14 +573,25 @@ const yaml = require('js-yaml')
       baseShaBefore,
       'Base profile YAML must remain byte-for-byte untouched after auto-publish',
     )
-    const manifestText = fs.readFileSync(
-      path.join(fakeState, 'line-engine', 'published-overlay.json'),
-      'utf8',
+    const manifestPath = path.join(
+      fakeState,
+      'line-engine',
+      'published-overlay.json',
     )
+    const manifestText = fs.readFileSync(manifestPath, 'utf8')
     assert.ok(
       !manifestText.includes('ENGINE_EPHEMERAL_SECRET'),
       'published-overlay.json must store lightweight non-secret refs only',
     )
+    // R-P1-06: Independent disk reload of manifest resolves the exact same count
+    const manifestObj = JSON.parse(manifestText)
+    const restartedResolved = resolveExitRefs(
+      path.join(fakeState, 'line-engine'),
+      manifestObj.byProfile.p1.refs,
+    )
+    assert.equal(restartedResolved.length, 1)
+    assert.equal(restartedResolved[0].name, engineNode1.name)
+
     const viewAfterPub1 = await ipc('get_proxy_view')
     assert.ok(
       viewAfterPub1.records['rec:User-Manual-Exit'],
@@ -553,12 +615,15 @@ const yaml = require('js-yaml')
           },
         ],
         'proxy-groups': [
-          { name: 'Proxies', type: 'select', proxies: ['HK-01', 'User-Manual-OVPN'] },
+          {
+            name: 'Proxies',
+            type: 'select',
+            proxies: ['HK-01', 'User-Manual-OVPN'],
+          },
         ],
         rules: ['MATCH,Proxies'],
       },
       'p1',
-      new Map([[engineNode1.name, engineNode1]]),
     )
     assert.ok(
       layeredWithManualOvpn.proxies.some((p) => p.name === 'User-Manual-OVPN'),
@@ -569,7 +634,7 @@ const yaml = require('js-yaml')
       'Layered overlay must compose engine exits alongside manual openvpn nodes',
     )
 
-    // 2nd publish replaces old engine exit while keeping User-Manual-Exit intact
+    // R-P0-04: Concurrent auto-publish (node2) + manual favorite (node3) must preserve BOTH!
     const engineNode2 = {
       name: 'OVPN TCP | JP Osaka | 203.0.113.88 | 22222222',
       type: 'http',
@@ -577,22 +642,141 @@ const yaml = require('js-yaml')
       port: 18092,
       tls: true,
     }
-    const pub2 = await app.profilePublisher.publishOverlay({
-      baseline: app.profilePublisher.captureBaseline(),
-      refs: [
-        {
-          name: engineNode2.name,
-          sourceKind: 'candidate',
-          refFile: 'synthetic-2.ovpn',
-        },
-      ],
-      resolvedNodes: [engineNode2],
+    const key2 = sha256Text(engineNode2.name)
+    fs.writeFileSync(
+      path.join(engineFavDir, `${key2}.json`),
+      JSON.stringify(engineNode2, null, 2),
+      'utf8',
+    )
+    const engineNode3 = {
+      name: 'OVPN TCP | JP Kyoto | 203.0.113.77 | 33333333',
+      type: 'http',
+      server: '127.0.0.1',
+      port: 18093,
+      tls: true,
+    }
+    const key3 = sha256Text(engineNode3.name)
+    fs.writeFileSync(
+      path.join(engineFavDir, `${key3}.json`),
+      JSON.stringify(engineNode3, null, 2),
+      'utf8',
+    )
+    const concurrentBaseline = app.profilePublisher.captureBaseline()
+    const [concPub, concFav] = await Promise.all([
+      app.profilePublisher.publishOverlay({
+        baseline: concurrentBaseline,
+        refs: [{ name: engineNode2.name, sourceKind: 'favorite', refKey: key2 }],
+        mergeLatestFavorites: true,
+      }),
+      app.profilePublisher.ensureFavoriteInOverlay({
+        ref: { name: engineNode3.name, sourceKind: 'favorite', refKey: key3 },
+      }),
+    ])
+    assert.equal(concPub.ok, true)
+    assert.equal(concFav.ok, true)
+    const viewAfterConc = await ipc('get_proxy_view')
+    assert.ok(viewAfterConc.records['rec:User-Manual-Exit'])
+    assert.ok(viewAfterConc.records[`rec:${engineNode2.name}`])
+    assert.ok(viewAfterConc.records[`rec:${engineNode3.name}`])
+
+    // R-P1-05: Unfavoriting a node actively used in a chain keeps disk resolution intact via retired-favorites/
+    await ipc('set_proxy_chain', {
+      profileUid: 'p1',
+      groupNames: ['Proxies'],
+      action: { connect: ['HK-01', engineNode3.name] },
     })
-    assert.equal(pub2.ok, true)
-    const viewAfterPub2 = await ipc('get_proxy_view')
-    assert.ok(viewAfterPub2.records['rec:User-Manual-Exit'])
-    assert.ok(viewAfterPub2.records[`rec:${engineNode2.name}`])
-    assert.equal(viewAfterPub2.records[`rec:${engineNode1.name}`], undefined)
+    const retireRes = await app.profilePublisher.retireFavoriteFromOverlay({
+      refKey: key3,
+    })
+    assert.equal(retireRes.keptForActiveChain, true)
+    assert.equal(
+      fs.existsSync(path.join(engineFavDir, `${key3}.json`)),
+      false,
+      'favorites/ entry must be removed immediately upon unfavorite',
+    )
+    assert.equal(
+      resolveExitRefs(
+        path.join(fakeState, 'line-engine'),
+        app.profilePublisher.getRefsForProfile('p1'),
+      ).some((n) => n.name === engineNode3.name),
+      true,
+      'Active chain exit must still resolve from disk via retired-favorites/',
+    )
+    // Switch back to HK-01 and retire again -> now safely cleaned up
+    await ipc('switch_proxy_node', {
+      groupName: 'Proxies',
+      proxyName: 'HK-01',
+      unfix: false,
+    })
+    const retireAfterSwitch = await app.profilePublisher.retireFavoriteFromOverlay({
+      refKey: key3,
+    })
+    assert.equal(retireAfterSwitch.removedFromOverlay, true)
+    assert.equal(
+      fs.existsSync(
+        path.join(fakeState, 'line-engine', 'retired-favorites', `${key3}.json`),
+      ),
+      false,
+    )
+
+    // R-P0-03: Manifest write failure AFTER reload must roll back both memory and Mihomo!
+    let fakeReloadCount = 0
+    let lastLoadedRefsCount = 0
+    const rollbackTestDir = path.join(tmpRoot, 'rollback-pub-test')
+    fs.mkdirSync(path.join(rollbackTestDir, 'favorites'), { recursive: true })
+    fs.writeFileSync(
+      path.join(rollbackTestDir, 'favorites', `${key1}.json`),
+      JSON.stringify(engineNode1),
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(rollbackTestDir, 'favorites', `${key2}.json`),
+      JSON.stringify(engineNode2),
+      'utf8',
+    )
+    let failManifestWrite = false
+    const rbPub = createProfilePublisher({
+      engineDir: rollbackTestDir,
+      composerLib: {
+        composeChainProfile: (b) => ({ yaml: yaml.dump(b) }),
+        parseProfileYaml: (t) => yaml.load(t),
+      },
+      getCurrentUid: () => 'p1',
+      readBaseProfileYaml: () => 'proxies: []\n',
+      getActiveChainNodeNames: () => [],
+      reloadCoreConfig: async () => {
+        fakeReloadCount++
+        lastLoadedRefsCount = rbPub.getRefsForProfile('p1').length
+      },
+      writeManifestJson: (filePath, data) => {
+        if (failManifestWrite) throw new Error('INJECTED_DISK_FULL')
+        fs.writeFileSync(filePath, JSON.stringify(data), 'utf8')
+      },
+    })
+    await rbPub.publishOverlay({
+      baseline: rbPub.captureBaseline(),
+      refs: [{ name: engineNode1.name, sourceKind: 'favorite', refKey: key1 }],
+      mergeLatestFavorites: false,
+    })
+    assert.equal(lastLoadedRefsCount, 1)
+    failManifestWrite = true
+    let writeFailed = false
+    try {
+      await rbPub.publishOverlay({
+        baseline: rbPub.captureBaseline(),
+        refs: [
+          { name: engineNode1.name, sourceKind: 'favorite', refKey: key1 },
+          { name: engineNode2.name, sourceKind: 'favorite', refKey: key2 },
+        ],
+        mergeLatestFavorites: false,
+      })
+    } catch (err) {
+      writeFailed = String(err.message).includes('INJECTED_DISK_FULL')
+    }
+    assert.equal(writeFailed, true)
+    assert.equal(rbPub.getRefsForProfile('p1').length, 1, 'In-memory manifest must roll back to 1 ref')
+    assert.equal(lastLoadedRefsCount, 1, 'Mihomo must reload back to previous 1 ref')
+    assert.ok(fakeReloadCount >= 3, 'Rollback reload must have executed')
 
     // P0-03: Mid-screen profile switch must abort publish without touching new profile
     const staleBaseline = app.profilePublisher.captureBaseline()
@@ -601,8 +785,7 @@ const yaml = require('js-yaml')
     })
     const switchedRes = await app.profilePublisher.publishOverlay({
       baseline: staleBaseline,
-      refs: [{ name: engineNode1.name, sourceKind: 'candidate', refFile: 'x.ovpn' }],
-      resolvedNodes: [engineNode1],
+      refs: [{ name: engineNode1.name, sourceKind: 'favorite', refKey: key1 }],
     })
     assert.equal(switchedRes.ok, false)
     assert.equal(switchedRes.skipped, 'profile_switched')
@@ -615,13 +798,15 @@ const yaml = require('js-yaml')
     fs.writeFileSync(baseProfilePath, editedBase, 'utf8')
     const editedRes = await app.profilePublisher.publishOverlay({
       baseline: preEditBaseline,
-      refs: [{ name: engineNode1.name, sourceKind: 'candidate', refFile: 'x.ovpn' }],
-      resolvedNodes: [engineNode1],
+      refs: [{ name: engineNode1.name, sourceKind: 'favorite', refKey: key1 }],
     })
     assert.equal(editedRes.ok, false)
     assert.equal(editedRes.skipped, 'base_profile_modified')
 
-    // P1-02: Re-importing original Clash must preserve user-created standalone local profiles & modified copies
+    // R-P0-02 & P1-02: Re-importing original Clash must preserve:
+    // (a) standalone local profiles, (b) locally modified copies,
+    // (c) legacy 0a86e67 entries without source/importedSha256, (d) standalone selected node,
+    // (e) abort on corrupted profiles.json!
     await ipc('create_profile', {
       item: { name: 'My-Local-Profile', desc: 'custom standalone' },
       fileData: sampleProfile,
@@ -643,8 +828,74 @@ const yaml = require('js-yaml')
     assert.ok(
       fs.readFileSync(baseProfilePath, 'utf8').includes('# user local comment'),
     )
+
+    // Test legacy 0a86e67 registry (no `source`, no `importedSha256`) + standalone selection preservation
+    const legacyStateDir = path.join(tmpRoot, 'legacy-0a86e67-state')
+    fs.mkdirSync(path.join(legacyStateDir, 'profiles'), { recursive: true })
+    fs.writeFileSync(
+      path.join(legacyStateDir, 'profiles', 'p1.yaml'),
+      sampleProfile + '\n# legacy local edit\n',
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(legacyStateDir, 'profiles.json'),
+      JSON.stringify({
+        current: 'p1',
+        items: [
+          {
+            uid: 'p1',
+            type: 'local',
+            name: 'Synthetic-Sub',
+            file: 'p1.yaml',
+            selected: [{ name: 'Proxies', now: 'Relay-01' }],
+            proxy_chains: {},
+          },
+        ],
+      }),
+      'utf8',
+    )
+    const legacyReimp = importClashVergeProfiles({
+      sourceDir: fakeClash,
+      stateDir: legacyStateDir,
+      yamlLib: yaml,
+      validateYaml: () => {},
+    })
+    assert.ok(legacyReimp.preservedModifiedCount >= 1)
+    assert.ok(
+      fs
+        .readFileSync(path.join(legacyStateDir, 'profiles', 'p1.yaml'), 'utf8')
+        .includes('# legacy local edit'),
+      'Legacy untagged entry without importedSha256 must NOT be overwritten',
+    )
+    assert.equal(
+      legacyReimp.registry.items
+        .find((i) => i.uid === 'p1')
+        .selected.find((s) => s.name === 'Proxies')?.now,
+      'Relay-01',
+      'Standalone selection must NOT be overwritten by upstream Clash selection',
+    )
+
+    // Corrupted profiles.json must abort import instead of wiping registry
+    fs.writeFileSync(
+      path.join(legacyStateDir, 'profiles.json'),
+      '{BROKEN_JSON',
+      'utf8',
+    )
+    let corruptAborted = false
+    try {
+      importClashVergeProfiles({
+        sourceDir: fakeClash,
+        stateDir: legacyStateDir,
+        yamlLib: yaml,
+        validateYaml: () => {},
+      })
+    } catch {
+      corruptAborted = true
+    }
+    assert.equal(corruptAborted, true, 'Corrupted profiles.json must abort re-import')
+
     console.log(
-      '[PASS] P0-03 & P1-02 layered runtime exit publish, base YAML preservation, manual OpenVPN protection, profile-switch/edit guards, and incremental Clash re-import verified.',
+      '[PASS] R-P0-02/03/04/05 & R-P1-02/05/06 layered publish rollback, concurrent publish+favorite serialization, active-chain retire, disk-only restart resolution, legacy 0a86e67 re-import & corrupt-registry abort verified.',
     )
     console.log(
       '[PASS] Built-in engine status, condition persistence, and favorite toggle verified.',

@@ -43,7 +43,9 @@ export function useLineArchive() {
       setReading(true)
       try {
         const stamp = mount ? await mount.stamp() : undefined
-        const archive = await loadArchive(source)
+        const archive = await loadArchive(source, {
+          allowEmpty: Boolean(mount),
+        })
         await mutate(
           (previous) => {
             const sameMount = Boolean(mount && previous?.mount === mount)
@@ -87,7 +89,7 @@ export function useLineArchive() {
           failures = 0
           if (!cancelled) setFailed(false)
           if (!cancelled && stamp !== data.stamp) {
-            const archive = await loadArchive(mount.read)
+            const archive = await loadArchive(mount.read, { allowEmpty: true })
             if (cancelled) return
             await mutate(
               (previous) => {

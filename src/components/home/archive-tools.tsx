@@ -131,7 +131,17 @@ function EnginePanel({
           <>
             {' · 上次筛选通过 '}
             {status.screen.passed}（发布 {status.screen.published}，清理劣质{' '}
-            {status.screen.pruned}）
+            {status.screen.pruned}
+            {status.screen.publishSkipped
+              ? `，已跳过自动发布：${
+                  status.screen.publishSkipped === 'profile_switched'
+                    ? '筛选期间已切换订阅'
+                    : status.screen.publishSkipped === 'base_profile_modified'
+                      ? '筛选期间基础订阅已修改'
+                      : status.screen.publishSkipped
+                }`
+              : ''}
+            ）
             {status.screen.passed > 0 && (
               <>
                 {' '}
