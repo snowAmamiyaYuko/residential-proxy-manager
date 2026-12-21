@@ -84,7 +84,12 @@ mod app_init {
 
     /// Setup deep link handling
     pub fn setup_deep_links(app: &tauri::App) {
-        #[cfg(any(target_os = "linux", all(debug_assertions, windows)))]
+        // R-P2-02: On Windows, `utils::init::init_scheme()` registers the
+        // flavor-specific scheme (`proxy-manager-dev` in debug, `proxy-manager`
+        // in release). Do NOT invoke `register_all()` on Windows debug builds
+        // because it reads base `tauri.conf.json` and would overwrite release's
+        // `proxy-manager` handler.
+        #[cfg(target_os = "linux")]
         {
             logging!(debug, Type::Setup, "注册深层链接...");
             let _ = app.deep_link().register_all();

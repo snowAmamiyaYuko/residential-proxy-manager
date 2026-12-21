@@ -236,9 +236,58 @@ async fn current_os_proxy_state(sys: Sysproxy, auto: Autoproxy) -> OsProxyState 
         })
 }
 
+/// Tracks whether this isolated native instance actively took ownership of the
+/// OS system proxy or PAC, and what target it wrote (R-P0-01).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OwnedProxyTarget {
+    Global { host: std::string::String, port: u16 },
+    Pac { url: std::string::String },
+}
+
+/// Pure ownership decision helper (R-P0-01):
+/// - Returns `false` when this app never took ownership (`owned.is_none()`),
+///   ensuring ZERO OS proxy writes on startup/restart/exit when disabled.
+/// - Returns `false` when another application (e.g. upstream Clash Verge) has
+///   since taken over global proxy or PAC.
+/// - Returns `true` ONLY when the live OS state still matches our owned target.
+fn should_clear_owned_os_proxy(
+    owned: Option<&OwnedProxyTarget>,
+    current_global: Option<(bool, &str, u16)>,
+    current_pac: Option<(bool, &str)>,
+) -> bool {
+    match owned {
+        None => false,
+        Some(OwnedProxyTarget::Global { host, port }) => {
+            matches!(current_global, Some((true, cur_host, cur_port)) if cur_host == host.as_str() && cur_port == *port)
+        }
+        Some(OwnedProxyTarget::Pac { url }) => {
+            matches!(current_pac, Some((true, cur_url)) if cur_url == url.as_str())
+        }
+    }
+}
+
+async fn current_os_proxy_still_owned(owned: &OwnedProxyTarget) -> bool {
+    let owned_clone = owned.clone();
+    tokio::task::spawn_blocking(move || {
+        let global = Sysproxy::get_system_proxy()
+            .ok()
+            .map(|p| (p.enable, p.host, p.port));
+        let pac = Autoproxy::get_auto_proxy().ok().map(|p| (p.enable, p.url));
+        should_clear_owned_os_proxy(
+            Some(&owned_clone),
+            global.as_ref().map(|(e, h, p)| (*e, h.as_str(), *p)),
+            pac.as_ref().map(|(e, u)| (*e, u.as_str())),
+        )
+    })
+    .await
+    .unwrap_or(false)
+}
+
 pub(crate) struct Sysopt {
     // Owns the proxy target pair; every reader and writer goes through this lock.
     proxy_state_lock: TokioMutex<(Sysproxy, Autoproxy)>,
+    // Records the exact OS proxy target this instance last applied, if any (R-P0-01).
+    owned_target: TokioMutex<Option<OwnedProxyTarget>>,
     reset_sysproxy: AtomicBool,
     guard: TokioMutex<GuardMonitor>,
 }
@@ -247,6 +296,7 @@ impl Default for Sysopt {
     fn default() -> Self {
         Self {
             proxy_state_lock: TokioMutex::new((Sysproxy::default(), Autoproxy::default())),
+            owned_target: TokioMutex::new(None),
             reset_sysproxy: AtomicBool::new(false),
             guard: TokioMutex::new(GuardMonitor::new(GuardType::None, Duration::from_secs(30))),
         }
@@ -436,6 +486,27 @@ impl Sysopt {
         let idle = guard.shutdown();
         let drained = idle.wait_timeout(GUARD_DRAIN_TIMEOUT).await;
 
+        // R-P0-01: When system proxy is disabled, never touch the OS proxy/PAC
+        // unless this instance actually took ownership and still owns it.
+        if !sys_enable {
+            let mut owned = self.owned_target.lock().await;
+            let Some(prev_owned) = owned.as_ref() else {
+                guard.set_guard_type(GuardType::None);
+                return Ok(());
+            };
+            if !current_os_proxy_still_owned(prev_owned).await {
+                logging!(
+                    info,
+                    Type::Core,
+                    "skipping OS proxy clear because another application took ownership"
+                );
+                *owned = None;
+                guard.set_guard_type(GuardType::None);
+                return Ok(());
+            }
+            drop(owned);
+        }
+
         // A slow guard does not stop the write, but it does make the OS read untrustworthy.
         if cfg!(target_os = "macos")
             && drained
@@ -446,6 +517,18 @@ impl Sysopt {
         }
 
         let apply_steps = proxy_apply_steps(sys.enable, auto.enable);
+        let next_owned_target = if !sys_enable {
+            None
+        } else if pac_enable {
+            Some(OwnedProxyTarget::Pac {
+                url: auto.url.clone(),
+            })
+        } else {
+            Some(OwnedProxyTarget::Global {
+                host: sys.host.clone(),
+                port: sys.port,
+            })
+        };
 
         // Prepare the disabled state used to compensate a partial write.
         let compensation = {
@@ -474,6 +557,7 @@ impl Sysopt {
 
         let (earlier_step_completed, error) = match applied {
             Ok(Ok(())) => {
+                *self.owned_target.lock().await = next_owned_target;
                 guard.set_guard_type(guard_type);
                 return Ok(());
             }
@@ -513,6 +597,22 @@ impl Sysopt {
         let guard = self.guard.lock().await;
         let drained = Self::drain_guard(&guard).await;
 
+        // R-P0-01: Never clear OS proxy/PAC during stop/restart/exit if this
+        // instance never took ownership or another application took over.
+        let owned_snapshot = self.owned_target.lock().await.clone();
+        let Some(prev_owned) = owned_snapshot else {
+            return Ok(());
+        };
+        if !current_os_proxy_still_owned(&prev_owned).await {
+            logging!(
+                info,
+                Type::Core,
+                "skipping reset_sysproxy because OS proxy is no longer owned by this client"
+            );
+            *self.owned_target.lock().await = None;
+            return Ok(());
+        }
+
         // 直接关闭所有代理
         let (sys, auto) = {
             let (sys, auto) = &mut *proxy_state;
@@ -526,26 +626,77 @@ impl Sysopt {
             && drained
             && current_os_proxy_state(sys.clone(), auto.clone()).await == OsProxyState::AlreadyApplied
         {
+            *self.owned_target.lock().await = None;
             return Ok(());
         }
 
-        disable_until_the_last_write_is_ours(
+        let outcome = disable_until_the_last_write_is_ours(
             drained,
             || disable_all_proxies(sys.clone(), auto.clone()),
             || Self::drain_guard(&guard),
         )
-        .await
+        .await;
+        if outcome.is_ok() {
+            *self.owned_target.lock().await = None;
+        }
+        outcome
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        AuthoritativeState, BYPASS_SEPARATOR, DEFAULT_BYPASS, OsProxyState, ProxyApplyStep, SystemProxyStateUnknown,
-        authoritative_state, authoritative_state_from, classify_os_proxy_state, disable_both,
+        AuthoritativeState, BYPASS_SEPARATOR, DEFAULT_BYPASS, OsProxyState, OwnedProxyTarget, ProxyApplyStep,
+        SystemProxyStateUnknown, authoritative_state, authoritative_state_from, classify_os_proxy_state, disable_both,
         disable_until_the_last_write_is_ours, first_failure, format_bypass, proxy_apply_steps,
-        recover_from_failed_write, target_is_already_in_place,
+        recover_from_failed_write, should_clear_owned_os_proxy, target_is_already_in_place,
     };
+
+    #[test]
+    fn ownership_guard_never_clears_unowned_or_externally_taken_over_os_proxy() {
+        // 1. Original app has global proxy enabled; this app never took ownership -> zero writes
+        assert!(!should_clear_owned_os_proxy(
+            None,
+            Some((true, "127.0.0.1", 7897)),
+            Some((false, "")),
+        ));
+        // 2. Original app has PAC enabled; this app never took ownership -> zero writes
+        assert!(!should_clear_owned_os_proxy(
+            None,
+            Some((false, "", 0)),
+            Some((true, "http://127.0.0.1:33331/commands/pac")),
+        ));
+        // 3. This app owns global proxy on 127.0.0.1:7898 and OS still matches -> safe to clear
+        let owned_global = OwnedProxyTarget::Global {
+            host: "127.0.0.1".to_owned(),
+            port: 7898,
+        };
+        assert!(should_clear_owned_os_proxy(
+            Some(&owned_global),
+            Some((true, "127.0.0.1", 7898)),
+            Some((false, "")),
+        ));
+        // 4. External app took over global proxy to port 7897 -> do NOT overwrite
+        assert!(!should_clear_owned_os_proxy(
+            Some(&owned_global),
+            Some((true, "127.0.0.1", 7897)),
+            Some((false, "")),
+        ));
+        // 5. This app owns PAC and OS still matches vs external PAC takeover
+        let owned_pac = OwnedProxyTarget::Pac {
+            url: "http://127.0.0.1:33339/commands/pac".to_owned(),
+        };
+        assert!(should_clear_owned_os_proxy(
+            Some(&owned_pac),
+            Some((false, "", 0)),
+            Some((true, "http://127.0.0.1:33339/commands/pac")),
+        ));
+        assert!(!should_clear_owned_os_proxy(
+            Some(&owned_pac),
+            Some((false, "", 0)),
+            Some((true, "http://127.0.0.1:33331/commands/pac")),
+        ));
+    }
     use parking_lot::Mutex;
     use std::collections::VecDeque;
     use sysproxy::{Autoproxy, Sysproxy};

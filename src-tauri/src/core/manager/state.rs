@@ -194,10 +194,19 @@ impl CoreManager {
     #[tracing::instrument(skip_all, level = "info", fields(pid = tracing::field::Empty))]
     pub(super) async fn start_core_by_sidecar(&self) -> Result<()> {
         self.wait_for_sidecar_exit().await?;
-        let execution = clash_verge_service_ipc::execution::reserve_sidecar()
-            .await
-            .inspect_err(service::record_residual_service)
-            .map_err(explain_core_occupancy)?;
+        // R-P2-04: In Phase-1 isolated Sidecar mode, do not contend for the
+        // shared upstream `clash_verge_service_ipc::execution::reserve_sidecar()`
+        // occupancy lock so an independent Clash Verge installation can coexist.
+        let execution = if service::ISOLATED_SIDECAR_ONLY {
+            None
+        } else {
+            Some(
+                clash_verge_service_ipc::execution::reserve_sidecar()
+                    .await
+                    .inspect_err(service::record_residual_service)
+                    .map_err(explain_core_occupancy)?,
+            )
+        };
         self.core_stopped();
 
         let sidecar_ipc = dirs::sidecar_ipc_path()?;
@@ -248,7 +257,12 @@ impl CoreManager {
             )
         })?;
         let (terminated, termination) = tokio::sync::oneshot::channel();
-        let exit = execution.release_after_exit(child.pid(), termination);
+        let exit = match execution {
+            Some(execution) => execution.release_after_exit(child.pid(), termination),
+            None => tokio::spawn(async move {
+                let _ = termination.await;
+            }),
+        };
         self.sidecar.lock().exit = Some(share_exit(exit));
         #[cfg(target_os = "windows")]
         let job = {

@@ -652,7 +652,18 @@ const resolveUnSetDnsScript = () =>
     localPath: path.join(cwd, 'scripts/unset_dns.sh'),
   })
 
+// Phase-1 isolated Sidecar mode (R-P2-01): skip downloading/bundling upstream
+// `clash-verge-service*` binaries unless explicitly opted in.
+const ISOLATED_SIDECAR_ONLY = process.env.INCLUDE_UPSTREAM_SERVICE !== '1'
+
 const tasks = [
+  {
+    name: 'isolation_guard',
+    func: async () => {
+      execSync('node scripts/check-isolation.mjs', { stdio: 'inherit' })
+    },
+    retry: 1,
+  },
   {
     name: 'verge-mihomo',
     func: () => getLatestReleaseVersion().then(() => resolveSidecar(mihomo())),
@@ -661,7 +672,9 @@ const tasks = [
   // After the sidecar task: it hashes what that downloaded.
   { name: 'core_hashes', func: resolveCoreHashes, retry: 1, winOnly: true },
   { name: 'plugin', func: resolvePlugin, retry: 5, winOnly: true },
-  { name: 'service', func: resolveServiceBundle, retry: 5 },
+  ...(!ISOLATED_SIDECAR_ONLY
+    ? [{ name: 'service', func: resolveServiceBundle, retry: 5 }]
+    : []),
   { name: 'mmdb', func: resolveMmdb, retry: 5 },
   { name: 'asn_mmdb', func: resolveASNMmdb, retry: 5 },
   { name: 'geosite', func: resolveGeosite, retry: 5 },
@@ -672,12 +685,16 @@ const tasks = [
     retry: 5,
     winOnly: true,
   },
-  {
-    name: 'service_chmod',
-    func: resolveServicePermission,
-    retry: 5,
-    unixOnly: platform === 'linux' || platform === 'darwin',
-  },
+  ...(!ISOLATED_SIDECAR_ONLY
+    ? [
+        {
+          name: 'service_chmod',
+          func: resolveServicePermission,
+          retry: 5,
+          unixOnly: platform === 'linux' || platform === 'darwin',
+        },
+      ]
+    : []),
   {
     name: 'set_dns_script',
     func: resolveSetDnsScript,

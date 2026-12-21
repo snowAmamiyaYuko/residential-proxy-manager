@@ -93,12 +93,32 @@ const checks = [
       'src-tauri/src/core/service.rs',
       'src-tauri/src/core/runstate/env.rs',
       'src-tauri/src/core/manager/lifecycle.rs',
+      'src-tauri/src/core/manager/state.rs',
       'src-tauri/src/utils/dirs.rs',
+      'scripts/prebuild.mjs',
     ],
     required: [
       {
         pattern: /ISOLATED_SIDECAR_ONLY/,
         reason: 'Phase-1 isolated Sidecar-only guard must remain active',
+      },
+    ],
+  },
+  {
+    files: ['src-tauri/src/core/sysopt.rs'],
+    required: [
+      {
+        pattern: /should_clear_owned_os_proxy/,
+        reason: 'Native Sysopt must guard OS proxy/PAC writes with ownership verification (R-P0-01)',
+      },
+    ],
+  },
+  {
+    files: ['src-tauri/src/lib.rs'],
+    forbidden: [
+      {
+        pattern: /all\(debug_assertions,\s*windows\)[\s\S]{0,160}register_all\(\)/,
+        reason: 'Windows debug builds must not call deep_link().register_all() and overwrite release scheme (R-P2-02)',
       },
     ],
   },
