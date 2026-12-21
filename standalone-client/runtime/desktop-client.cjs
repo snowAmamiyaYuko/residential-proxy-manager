@@ -780,9 +780,36 @@ async function startDesktopClient(options = {}) {
 
   function atomicWriteText(filePath, content) {
     const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
-    fs.writeFileSync(tmp, content, 'utf8')
-    fs.renameSync(tmp, filePath)
+    try {
+      fs.writeFileSync(tmp, content, 'utf8')
+      fs.renameSync(tmp, filePath)
+    } catch (err) {
+      try {
+        fs.rmSync(tmp, { force: true })
+      } catch {}
+      throw err
+    }
   }
+
+  const writeRuntimeConfig =
+    typeof opts._writeRuntimeConfig === 'function'
+      ? (filePath, content) =>
+          opts._writeRuntimeConfig(filePath, content, atomicWriteText)
+      : atomicWriteText
+
+  const callMihomo =
+    typeof opts._mihomoRequest === 'function'
+      ? (method, reqPath, body) =>
+          opts._mihomoRequest(
+            apiPort,
+            secret,
+            method,
+            reqPath,
+            body,
+            mihomoRequest,
+          )
+      : (method, reqPath, body) =>
+          mihomoRequest(apiPort, secret, method, reqPath, body)
 
   function persistRegistry() {
     atomicWriteText(registryFile, JSON.stringify(state.profiles, null, 2))
@@ -866,10 +893,13 @@ async function startDesktopClient(options = {}) {
     return { rendered, renderedYaml, uid, profileItem }
   }
 
+  let lastConfirmedRuntimeYaml = null
+
   function writeActiveConfig() {
     const { rendered, renderedYaml } = buildRenderedRuntimeConfig()
-    fs.writeFileSync(configPath, renderedYaml, 'utf8')
+    writeRuntimeConfig(configPath, renderedYaml)
     state.activeConfigObj = rendered
+    lastConfirmedRuntimeYaml = renderedYaml
     return rendered
   }
 
@@ -918,12 +948,94 @@ async function startDesktopClient(options = {}) {
     `Mihomo ready: ${versionInfo?.version || 'unknown'} | mixed-port=${mixedPort} | api-port=${apiPort}`,
   )
 
+  const isAutoSelectGroupType = (type) =>
+    type === 'URLTest' || type === 'Fallback' || type === 'LoadBalance'
+
+  function snapshotLiveGroupState(liveResponse, groupName) {
+    const group = liveResponse?.proxies?.[groupName]
+    if (!group || typeof group !== 'object') return null
+    const fixed =
+      typeof group.fixed === 'string' && group.fixed.length > 0
+        ? group.fixed
+        : null
+    return {
+      type: String(group.type || ''),
+      now: typeof group.now === 'string' && group.now ? group.now : null,
+      fixed,
+      hasFixed: fixed !== null,
+    }
+  }
+
+  function doesGroupStateMatchBaseline(cur, baseline) {
+    if (!cur || !baseline) return false
+    if (isAutoSelectGroupType(baseline.type)) {
+      return baseline.hasFixed
+        ? cur.hasFixed && cur.fixed === baseline.fixed
+        : !cur.hasFixed
+    }
+    return baseline.now !== null && cur.now === baseline.now
+  }
+
+  async function compensateGroupSelection(groupName, baseline) {
+    if (!baseline) {
+      throw new Error(
+        `Missing reliable pre-switch baseline for "${groupName}"; refusing blind compensation`,
+      )
+    }
+    const liveAfterErr = await callMihomo('GET', '/proxies')
+    const cur = snapshotLiveGroupState(liveAfterErr, groupName)
+    if (!cur) {
+      throw new Error(
+        `Proxy group "${groupName}" not found in live Mihomo during compensation`,
+      )
+    }
+    if (doesGroupStateMatchBaseline(cur, baseline)) {
+      return
+    }
+    if (isAutoSelectGroupType(baseline.type)) {
+      if (baseline.hasFixed) {
+        await callMihomo('PUT', `/proxies/${encodeURIComponent(groupName)}`, {
+          name: baseline.fixed,
+        })
+      } else {
+        await callMihomo('DELETE', `/proxies/${encodeURIComponent(groupName)}`)
+      }
+    } else {
+      if (!baseline.now) {
+        throw new Error(
+          `No previous node available to restore Selector group "${groupName}"`,
+        )
+      }
+      await callMihomo('PUT', `/proxies/${encodeURIComponent(groupName)}`, {
+        name: baseline.now,
+      })
+    }
+    const liveAfterComp = await callMihomo('GET', '/proxies')
+    const comp = snapshotLiveGroupState(liveAfterComp, groupName)
+    if (!doesGroupStateMatchBaseline(comp, baseline)) {
+      const expectedDesc = isAutoSelectGroupType(baseline.type)
+        ? baseline.hasFixed
+          ? `fixed=${baseline.fixed}`
+          : 'auto(unfixed)'
+        : baseline.now || '<none>'
+      const actualDesc = isAutoSelectGroupType(comp?.type)
+        ? comp?.hasFixed
+          ? `fixed=${comp.fixed}`
+          : 'auto(unfixed)'
+        : comp?.now || '<none>'
+      throw new Error(
+        `Compensation verification failed for "${groupName}": expected ${expectedDesc}, actual ${actualDesc}`,
+      )
+    }
+  }
+
   // Restore only explicitly saved user selections (`profileItem.selected`).
   // Never blindly activate idle chains in `profileItem.proxy_chains`.
   // - `strict`: require every group in `verifyGroups` (or all) to succeed.
-  // - `strictExisting`: skip stale groups/members removed by subscription updates,
-  //   but strictly enforce & verify every selection whose group+member STILL exists
-  //   in `renderedConfig` (R-P0-05).
+  // - `strictExisting`: combine rendered YAML groups with live Mihomo `/proxies`
+  //   (including implicit `GLOBAL` and `proxy-providers` dynamic members) so only
+  //   truly removed groups/members are skipped, while every still-existing group
+  //   and member is strictly restored & verified (R-P0-05).
   async function restoreActiveSelections(
     profileItemOverride = null,
     {
@@ -958,6 +1070,17 @@ async function startDesktopClient(options = {}) {
       }
     }
 
+    // R-P0-05: Query live `/proxies` so dynamic groups (implicit `GLOBAL` and
+    // `proxy-providers` groups) are recognized as existing rather than skipped.
+    const liveBeforeRestore =
+      selections.length > 0
+        ? await callMihomo('GET', '/proxies').catch((err) => {
+            if (strict || strictExisting) throw err
+            return null
+          })
+        : null
+    const liveProxiesBefore = liveBeforeRestore?.proxies || {}
+
     const mustVerify = new Set()
     const applied = []
     for (const sel of selections) {
@@ -965,18 +1088,18 @@ async function startDesktopClient(options = {}) {
       const existsInRendered =
         renderedGroupMembers.has(sel.name) &&
         renderedGroupMembers.get(sel.name).has(sel.now)
+      const liveGroupBefore = liveProxiesBefore[sel.name]
+      const existsInLive =
+        Array.isArray(liveGroupBefore?.all) &&
+        liveGroupBefore.all.includes(sel.now)
       const isStrictForSel =
         (strict && (!verifyGroups || verifyGroups.has(sel.name))) ||
-        (strictExisting && existsInRendered)
+        (strictExisting && (existsInRendered || existsInLive))
       if (isStrictForSel) mustVerify.add(sel.name)
       try {
-        await mihomoRequest(
-          apiPort,
-          secret,
-          'PUT',
-          `/proxies/${encodeURIComponent(sel.name)}`,
-          { name: sel.now },
-        )
+        await callMihomo('PUT', `/proxies/${encodeURIComponent(sel.name)}`, {
+          name: sel.now,
+        })
         applied.push(sel)
       } catch (err) {
         if (isStrictForSel) {
@@ -989,13 +1112,14 @@ async function startDesktopClient(options = {}) {
       }
     }
     if (mustVerify.size > 0 && applied.length > 0) {
-      const live = await mihomoRequest(apiPort, secret, 'GET', '/proxies')
+      const live = await callMihomo('GET', '/proxies')
       const liveProxies = live?.proxies || {}
       for (const sel of applied) {
         if (!mustVerify.has(sel.name)) continue
         const group = liveProxies[sel.name]
-        const effective =
-          group?.type === 'URLTest' ? group.fixed || group.now : group?.now
+        const effective = isAutoSelectGroupType(group?.type)
+          ? group?.fixed || null
+          : group?.now
         if (effective !== sel.now) {
           throw new Error(
             `Mihomo rejected selection for group "${sel.name}": expected "${sel.now}", actual "${effective || '<none>'}"`,
@@ -1077,9 +1201,13 @@ async function startDesktopClient(options = {}) {
     verifyGroups = null,
     rollbackProfileItem = null,
   } = {}) {
-    const prevYaml = fs.existsSync(configPath)
+    const diskPrevYaml = fs.existsSync(configPath)
       ? fs.readFileSync(configPath, 'utf8')
       : null
+    const prevYaml =
+      diskPrevYaml && diskPrevYaml.trim()
+        ? diskPrevYaml
+        : lastConfirmedRuntimeYaml
     const prevObj = state.activeConfigObj
     const prevConfirmedItem =
       rollbackProfileItem ||
@@ -1104,9 +1232,11 @@ async function startDesktopClient(options = {}) {
         windowsHide: true,
         stdio: 'pipe',
       })
-      fs.writeFileSync(configPath, renderedYaml, 'utf8')
+      // R-P0-03: Atomically replace formal runtime-config.yaml so an interrupted
+      // write never truncates or corrupts the rollback baseline on disk.
+      writeRuntimeConfig(configPath, renderedYaml)
       coreTouched = true
-      await mihomoRequest(apiPort, secret, 'PUT', '/configs?force=true', {
+      await callMihomo('PUT', '/configs?force=true', {
         path: configPath,
       })
       await restoreActiveSelections(profileItem, {
@@ -1117,11 +1247,12 @@ async function startDesktopClient(options = {}) {
       })
       // R-P0-04: Expose candidate config ONLY after reload & selection verification succeed
       state.activeConfigObj = rendered
+      lastConfirmedRuntimeYaml = renderedYaml
     } catch (err) {
       if (coreTouched && prevYaml !== null) {
         try {
-          fs.writeFileSync(configPath, prevYaml, 'utf8')
-          await mihomoRequest(apiPort, secret, 'PUT', '/configs?force=true', {
+          writeRuntimeConfig(configPath, prevYaml)
+          await callMihomo('PUT', '/configs?force=true', {
             path: configPath,
           })
           // Always restore selections from pre-change snapshot and verify (R-P0-03, R-P0-05)
@@ -1130,6 +1261,7 @@ async function startDesktopClient(options = {}) {
             renderedConfig: prevObj,
           })
           state.activeConfigObj = prevObj
+          lastConfirmedRuntimeYaml = prevYaml
         } catch (rollbackErr) {
           // Do NOT swallow inner rollback failure; propagate marker & pause auto-publish (R-P0-03)
           markRollbackFailure(err, rollbackErr, 'reloadCoreConfig')
@@ -1586,7 +1718,7 @@ async function startDesktopClient(options = {}) {
       case 'get_traffic_data':
         return []
       case 'get_proxy_view': {
-        const raw = await mihomoRequest(apiPort, secret, 'GET', '/proxies')
+        const raw = await callMihomo('GET', '/proxies')
         const currentItem = state.profiles.items.find(
           (i) => i.uid === state.profiles.current,
         )
@@ -1644,11 +1776,9 @@ async function startDesktopClient(options = {}) {
             })
             if (unfix) {
               try {
-                await mihomoRequest(
-                  apiPort,
-                  secret,
+                await callMihomo(
                   'DELETE',
-                  `/proxies/${encodeURIComponent(groupName)}/fixed`,
+                  `/proxies/${encodeURIComponent(groupName)}`,
                 )
               } catch (err) {
                 try {
@@ -1697,17 +1827,18 @@ async function startDesktopClient(options = {}) {
 
           if (unfix) {
             const prevSelected = structuredClone(currentItem.selected || [])
-            const prevNow = prevSelected.find((s) => s?.name === groupName)?.now
+            const liveBefore = await callMihomo('GET', '/proxies').catch(
+              () => null,
+            )
+            const baseline = snapshotLiveGroupState(liveBefore, groupName)
             try {
-              await mihomoRequest(
-                apiPort,
-                secret,
+              await callMihomo(
                 'DELETE',
-                `/proxies/${encodeURIComponent(groupName)}/fixed`,
+                `/proxies/${encodeURIComponent(groupName)}`,
               )
-              const live = await mihomoRequest(apiPort, secret, 'GET', '/proxies')
-              const group = live?.proxies?.[groupName]
-              if (group?.fixed) {
+              const live = await callMihomo('GET', '/proxies')
+              const after = snapshotLiveGroupState(live, groupName)
+              if (after?.hasFixed) {
                 throw new Error(
                   `Mihomo did not clear fixed selection on group "${groupName}"`,
                 )
@@ -1717,42 +1848,7 @@ async function startDesktopClient(options = {}) {
             } catch (err) {
               currentItem.selected = prevSelected
               try {
-                const liveAfterErr = await mihomoRequest(
-                  apiPort,
-                  secret,
-                  'GET',
-                  '/proxies',
-                )
-                const curGroup = liveAfterErr?.proxies?.[groupName]
-                const curEffective =
-                  curGroup?.type === 'URLTest'
-                    ? curGroup.fixed || curGroup.now
-                    : curGroup?.now
-                if (prevNow && curEffective !== prevNow) {
-                  await mihomoRequest(
-                    apiPort,
-                    secret,
-                    'PUT',
-                    `/proxies/${encodeURIComponent(groupName)}`,
-                    { name: prevNow },
-                  )
-                  const liveAfterComp = await mihomoRequest(
-                    apiPort,
-                    secret,
-                    'GET',
-                    '/proxies',
-                  )
-                  const compGroup = liveAfterComp?.proxies?.[groupName]
-                  const compEffective =
-                    compGroup?.type === 'URLTest'
-                      ? compGroup.fixed || compGroup.now
-                      : compGroup?.now
-                  if (compEffective !== prevNow) {
-                    throw new Error(
-                      `Compensation verification failed for "${groupName}": expected "${prevNow}", actual "${compEffective || '<none>'}"`,
-                    )
-                  }
-                }
+                await compensateGroupSelection(groupName, baseline)
               } catch (compErr) {
                 markRollbackFailure(
                   err,
@@ -1769,77 +1865,41 @@ async function startDesktopClient(options = {}) {
           }
 
           const prevSelected = structuredClone(currentItem.selected || [])
-          const liveBefore = await mihomoRequest(
-            apiPort,
-            secret,
-            'GET',
-            '/proxies',
-          ).catch(() => null)
-          const prevLiveNow =
-            liveBefore?.proxies?.[groupName]?.now ||
-            prevSelected.find((s) => s?.name === groupName)?.now ||
-            null
+          const liveBefore = await callMihomo('GET', '/proxies').catch(
+            () => null,
+          )
+          const baseline = snapshotLiveGroupState(liveBefore, groupName)
 
           try {
-            await mihomoRequest(
-              apiPort,
-              secret,
+            await callMihomo(
               'PUT',
               `/proxies/${encodeURIComponent(groupName)}`,
               { name: proxyName },
             )
-            const live = await mihomoRequest(apiPort, secret, 'GET', '/proxies')
-            const group = live?.proxies?.[groupName]
-            const effective =
-              group?.type === 'URLTest' ? group.fixed || group.now : group?.now
-            if (effective !== proxyName) {
+            const live = await callMihomo('GET', '/proxies')
+            const after = snapshotLiveGroupState(live, groupName)
+            const verified = isAutoSelectGroupType(after?.type)
+              ? Boolean(after?.hasFixed && after.fixed === proxyName)
+              : after?.now === proxyName
+            if (!verified) {
+              const actualDesc = isAutoSelectGroupType(after?.type)
+                ? after?.hasFixed
+                  ? `fixed=${after.fixed}`
+                  : 'auto(unfixed)'
+                : after?.now || '<none>'
               throw new Error(
-                `Mihomo rejected selection for group "${groupName}": expected "${proxyName}", actual "${effective || '<none>'}"`,
+                `Mihomo rejected selection for group "${groupName}": expected "${proxyName}", actual "${actualDesc}"`,
               )
             }
             setSelectedInProfile(currentItem, groupName, proxyName)
             persistRegistry()
           } catch (err) {
-            // R-P0-05: PUT is inside try; verify/compensate Mihomo back to prevLiveNow
-            // and mark runtime state uncertain if compensation or readback fails.
+            // R-P0-05: PUT is inside try; restore exact pre-switch mode+node
+            // (URLTest auto -> DELETE /fixed; URLTest fixed -> PUT prevFixed;
+            // Selector -> PUT prevNow) and verify readback.
             currentItem.selected = prevSelected
             try {
-              const liveAfterErr = await mihomoRequest(
-                apiPort,
-                secret,
-                'GET',
-                '/proxies',
-              )
-              const curGroup = liveAfterErr?.proxies?.[groupName]
-              const curEffective =
-                curGroup?.type === 'URLTest'
-                  ? curGroup.fixed || curGroup.now
-                  : curGroup?.now
-              if (prevLiveNow && curEffective !== prevLiveNow) {
-                await mihomoRequest(
-                  apiPort,
-                  secret,
-                  'PUT',
-                  `/proxies/${encodeURIComponent(groupName)}`,
-                  { name: prevLiveNow },
-                )
-                const liveAfterComp = await mihomoRequest(
-                  apiPort,
-                  secret,
-                  'GET',
-                  '/proxies',
-                )
-                const compGroup = liveAfterComp?.proxies?.[groupName]
-                const compEffective =
-                  compGroup?.type === 'URLTest'
-                    ? compGroup.fixed || compGroup.now
-                    : compGroup?.now
-                if (compEffective !== prevLiveNow) {
-                  throw new Error(
-                    `Compensation verification failed for "${groupName}": expected "${prevLiveNow}", actual "${compEffective || '<none>'}"`,
-                  )
-                }
-              }
+              await compensateGroupSelection(groupName, baseline)
             } catch (compErr) {
               markRollbackFailure(
                 err,

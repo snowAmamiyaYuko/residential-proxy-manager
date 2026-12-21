@@ -1353,6 +1353,324 @@ const yaml = require('js-yaml')
       await lockApp.shutdown()
     }
 
+    // Round 5 regression matrix against REAL Mihomo + REAL desktop-client.cjs:
+    // (1) R-P0-05 ① URLTest auto -> fixed PUT reply-lost restores AUTO (fixed empty, not locked)
+    // (2) R-P0-05 ① URLTest fixed -> unfix DELETE reply-lost restores FIXED (even when auto now === A)
+    // (3) R-P0-05 ② Implicit GLOBAL (undeclared in YAML) PUT rejection AND silent mismatch both fail
+    // (4) R-P0-03 Atomic runtime-config.yaml write failure keeps v1 intact so next reload rolls back cleanly
+    const r5ClashDir = path.join(tmpRoot, 'r5-clash')
+    const r5StateDir = path.join(tmpRoot, 'r5-state')
+    fs.mkdirSync(path.join(r5ClashDir, 'profiles'), { recursive: true })
+    const r5ProfileYaml = [
+      'mixed-port: 7897',
+      'mode: rule',
+      'proxies:',
+      '  - name: HK-01',
+      '    type: http',
+      '    server: 198.51.100.11',
+      '    port: 8080',
+      '  - name: Relay-01',
+      '    type: http',
+      '    server: 198.51.100.12',
+      '    port: 8080',
+      'proxy-groups:',
+      '  - name: Auto-Group',
+      '    type: url-test',
+      '    url: http://www.gstatic.com/generate_204',
+      '    interval: 300',
+      '    proxies:',
+      '      - HK-01',
+      '      - Relay-01',
+      'rules:',
+      '  - MATCH,Auto-Group',
+      '',
+    ].join('\n')
+    fs.writeFileSync(
+      path.join(r5ClashDir, 'profiles', 'r5.yaml'),
+      r5ProfileYaml,
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(r5ClashDir, 'profiles.yaml'),
+      [
+        'current: r5',
+        'items:',
+        '  - uid: r5',
+        '    type: local',
+        '    name: Round5-URLTest-Global',
+        '    file: r5.yaml',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+
+    let mihomoFault = null
+    let runtimeWriteFault = false
+    const r5App = await startDesktopClient({
+      clashDir: r5ClashDir,
+      stateDir: r5StateDir,
+      archiveDir: path.join(tmpRoot, 'r5-empty-archive'),
+      reimport: true,
+      noWindow: true,
+      noSysProxy: true,
+      _writeRuntimeConfig: (filePath, content, realAtomicWrite) => {
+        if (runtimeWriteFault) {
+          runtimeWriteFault = false
+          // Simulate atomic temp write failure midway without truncating target
+          const tmp = `${filePath}.tmp-sim-fail`
+          fs.writeFileSync(tmp, content.slice(0, 12), 'utf8')
+          fs.rmSync(tmp, { force: true })
+          throw new Error('INJECTED_ENOSPC_RUNTIME_WRITE')
+        }
+        return realAtomicWrite(filePath, content)
+      },
+      _mihomoRequest: async (port, secret, method, reqPath, body, realReq) => {
+        if (typeof mihomoFault === 'function') {
+          const handled = await mihomoFault(
+            port,
+            secret,
+            method,
+            reqPath,
+            body,
+            realReq,
+          )
+          if (handled !== undefined) return handled
+        }
+        return realReq(port, secret, method, reqPath, body)
+      },
+    })
+    try {
+      const r5Boot = await fetch(r5App.bootstrapUrl, { redirect: 'manual' })
+      const r5Cookie = (r5Boot.headers.get('set-cookie') || '').split(';')[0]
+      const r5Bridge = await (
+        await fetch(r5App.url + '/__desktop_bridge.js', {
+          headers: { Cookie: r5Cookie },
+        })
+      ).text()
+      const r5Csrf = r5Bridge.match(/const SESSION_CSRF = "([0-9a-f]+)"/)[1]
+      const r5Post = async (cmd, args = {}) => {
+        const res = await fetch(`${r5App.url}/__ipc`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Cookie: r5Cookie,
+            'X-Vfc-Session': r5Csrf,
+          },
+          body: JSON.stringify({ cmd, args }),
+        })
+        const json = await res.json()
+        return { status: res.status, json }
+      }
+      const getLiveGroup = async (groupName) => {
+        const { status, json } = await r5Post('get_proxy_view', {})
+        assert.equal(status, 200)
+        if (groupName === 'GLOBAL') return json.result.global
+        return json.result.groups.find((g) => g.name === groupName)
+      }
+
+      // (1) URLTest initially AUTO (fixed empty): PUT Relay-01 applies to real Mihomo then drops reply
+      const autoBefore = await getLiveGroup('Auto-Group')
+      assert.equal(autoBefore.type, 'URLTest')
+      assert.ok(!autoBefore.fixed, 'URLTest must start unfixed (auto mode)')
+
+      let droppedPut = false
+      mihomoFault = async (port, secret, method, reqPath, body, realReq) => {
+        if (
+          !droppedPut &&
+          method === 'PUT' &&
+          reqPath === '/proxies/Auto-Group' &&
+          body?.name === 'Relay-01'
+        ) {
+          droppedPut = true
+          // Let PUT actually take effect on live Mihomo, then lose the reply!
+          await realReq(port, secret, method, reqPath, body)
+          throw new Error('INJECTED_PUT_REPLY_LOST')
+        }
+        return undefined
+      }
+      const autoSwitchFail = await r5Post('switch_proxy_node', {
+        groupName: 'Auto-Group',
+        proxyName: 'Relay-01',
+        unfix: false,
+      })
+      mihomoFault = null
+      assert.equal(autoSwitchFail.status, 500)
+      assert.equal(droppedPut, true)
+      const autoAfterComp = await getLiveGroup('Auto-Group')
+      assert.ok(
+        !autoAfterComp.fixed,
+        'URLTest auto->fixed reply loss must compensate back to AUTO (fixed empty), never lock fixed=A',
+      )
+      const profAfterAutoComp = (await r5Post('get_profiles', {})).json.result
+      const r5Item1 = profAfterAutoComp.items.find((i) => i.uid === 'r5')
+      assert.equal(
+        (r5Item1.selected || []).some((s) => s.name === 'Auto-Group'),
+        false,
+        'Registry must remain without fixed selection for Auto-Group',
+      )
+      assert.equal(r5App.profilePublisher.isAutoPublishPaused().paused, false)
+
+      // (2) URLTest FIXED to HK-01: unfix DELETE applies to real Mihomo (now stays HK-01!) then drops reply
+      const fixOk = await r5Post('switch_proxy_node', {
+        groupName: 'Auto-Group',
+        proxyName: 'HK-01',
+        unfix: false,
+      })
+      assert.equal(fixOk.status, 200)
+      const fixedBefore = await getLiveGroup('Auto-Group')
+      assert.equal(fixedBefore.fixed, 'HK-01')
+
+      let droppedDelete = false
+      mihomoFault = async (port, secret, method, reqPath, body, realReq) => {
+        if (
+          !droppedDelete &&
+          method === 'DELETE' &&
+          reqPath === '/proxies/Auto-Group'
+        ) {
+          droppedDelete = true
+          // Let DELETE clear fixed in live Mihomo (while auto now still points to HK-01), then lose reply!
+          await realReq(port, secret, method, reqPath, body)
+          throw new Error('INJECTED_DELETE_REPLY_LOST')
+        }
+        return undefined
+      }
+      const unfixFail = await r5Post('switch_proxy_node', {
+        groupName: 'Auto-Group',
+        proxyName: '',
+        unfix: true,
+      })
+      mihomoFault = null
+      assert.equal(unfixFail.status, 500)
+      assert.equal(droppedDelete, true)
+      const fixedAfterComp = await getLiveGroup('Auto-Group')
+      assert.equal(
+        fixedAfterComp.fixed,
+        'HK-01',
+        'URLTest fixed->unfix reply loss must restore FIXED mode (fixed=HK-01), even if auto now===HK-01',
+      )
+      const profAfterFixedComp = (await r5Post('get_profiles', {})).json.result
+      assert.equal(
+        profAfterFixedComp.items
+          .find((i) => i.uid === 'r5')
+          .selected.find((s) => s.name === 'Auto-Group')?.now,
+        'HK-01',
+      )
+      assert.equal(r5App.profilePublisher.isAutoPublishPaused().paused, false)
+
+      // (3) Implicit GLOBAL (NOT declared in YAML proxy-groups) strictly verified on reload!
+      const globalSetOk = await r5Post('switch_proxy_node', {
+        groupName: 'GLOBAL',
+        proxyName: 'Relay-01',
+        unfix: false,
+      })
+      assert.equal(globalSetOk.status, 200)
+      assert.equal((await getLiveGroup('GLOBAL')).now, 'Relay-01')
+
+      // (3a) Reject PUT /proxies/GLOBAL during enhance_profiles -> must fail (never fake valid)
+      let rejectedGlobalOnce = false
+      mihomoFault = async (_port, _secret, method, reqPath, body) => {
+        if (
+          !rejectedGlobalOnce &&
+          method === 'PUT' &&
+          reqPath === '/proxies/GLOBAL' &&
+          body?.name === 'Relay-01'
+        ) {
+          rejectedGlobalOnce = true
+          throw new Error('INJECTED_GLOBAL_PUT_REJECTED')
+        }
+        return undefined
+      }
+      const globalRejectEnh = await r5Post('enhance_profiles', {})
+      mihomoFault = null
+      assert.equal(
+        globalRejectEnh.status,
+        500,
+        'Implicit GLOBAL restore rejection must NOT report fake valid',
+      )
+      assert.equal(rejectedGlobalOnce, true)
+      assert.equal((await getLiveGroup('GLOBAL')).now, 'Relay-01')
+
+      // (3b) Silent post-PUT mismatch on implicit GLOBAL during save_profile_file -> must fail & preserve file
+      const r5BasePath = path.join(r5StateDir, 'profiles', 'r5.yaml')
+      const r5BaseBefore = fs.readFileSync(r5BasePath, 'utf8')
+      let swallowedGlobalOnce = false
+      mihomoFault = async (port, secret, method, reqPath, body, realReq) => {
+        if (
+          !swallowedGlobalOnce &&
+          method === 'PUT' &&
+          reqPath === '/proxies/GLOBAL' &&
+          body?.name === 'Relay-01'
+        ) {
+          swallowedGlobalOnce = true
+          // Simulate Mihomo returning 200 OK while actually leaving GLOBAL on a different node (HK-01)
+          await realReq(port, secret, 'PUT', '/proxies/GLOBAL', {
+            name: 'HK-01',
+          })
+          return {}
+        }
+        return undefined
+      }
+      const globalMismatchSave = await r5Post('save_profile_file', {
+        index: 'r5',
+        fileData: r5BaseBefore + '\n# should-not-commit-on-global-mismatch\n',
+      })
+      mihomoFault = null
+      assert.equal(
+        globalMismatchSave.status,
+        500,
+        'Implicit GLOBAL post-PUT selection mismatch must fail instead of returning valid',
+      )
+      assert.equal(swallowedGlobalOnce, true)
+      assert.equal(fs.readFileSync(r5BasePath, 'utf8'), r5BaseBefore)
+      assert.equal((await getLiveGroup('GLOBAL')).now, 'Relay-01')
+
+      // (4) R-P0-03: Formal runtime-config.yaml atomic write failure leaves v1 intact on disk,
+      // and the NEXT reload failing after PUT /configs still rolls back cleanly to v1!
+      const r5RuntimePath = path.join(r5StateDir, 'core-home', 'runtime-config.yaml')
+      const runtimeV1 = fs.readFileSync(r5RuntimePath, 'utf8')
+      assert.ok(runtimeV1.length > 50)
+      runtimeWriteFault = true
+      const writeFailEnh = await r5Post('enhance_profiles', {})
+      assert.equal(writeFailEnh.status, 500)
+      assert.equal(
+        fs.readFileSync(r5RuntimePath, 'utf8'),
+        runtimeV1,
+        'Interrupted runtime-config.yaml write must NEVER truncate or corrupt v1 on disk',
+      )
+
+      // Now trigger next reload with reply-lost after PUT /configs -> must roll back cleanly to v1!
+      let droppedConfigOnce = false
+      mihomoFault = async (port, secret, method, reqPath, body, realReq) => {
+        if (!droppedConfigOnce && method === 'PUT' && reqPath === '/configs?force=true') {
+          droppedConfigOnce = true
+          await realReq(port, secret, method, reqPath, body)
+          throw new Error('INJECTED_CONFIG_REPLY_LOST')
+        }
+        return undefined
+      }
+      const nextReloadSave = await r5Post('save_profile_file', {
+        index: 'r5',
+        fileData: r5BaseBefore + '\n# v2-should-rollback-to-v1\n',
+      })
+      mihomoFault = null
+      assert.equal(nextReloadSave.status, 500)
+      assert.equal(droppedConfigOnce, true)
+      assert.equal(
+        fs.readFileSync(r5RuntimePath, 'utf8'),
+        runtimeV1,
+        'Next reload rollback after earlier write failure must cleanly restore v1',
+      )
+      assert.equal((await getLiveGroup('GLOBAL')).now, 'Relay-01')
+      assert.equal((await getLiveGroup('Auto-Group')).fixed, 'HK-01')
+      assert.equal(r5App.profilePublisher.isAutoPublishPaused().paused, false)
+    } finally {
+      await r5App.shutdown()
+    }
+
+    console.log(
+      '[PASS] Round 5 regression matrix (URLTest auto<->fixed mode+node compensation, implicit GLOBAL rejection & mismatch, atomic runtime-config.yaml write-failure recovery) verified.',
+    )
+
     console.log(
       '[PASS] Round 4 regression matrix (rollbackErrors reporting, stale targetUid isolation, active-exit-missing rejection, markStateUncertain pause, save/enhance strictExistingSelections, last-profile delete guard, finally candidate cleanup isolation) verified.',
     )
