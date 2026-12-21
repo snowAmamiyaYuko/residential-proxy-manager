@@ -967,13 +967,25 @@ async function startDesktopClient(options = {}) {
   }
 
   function doesGroupStateMatchBaseline(cur, baseline) {
-    if (!cur || !baseline) return false
+    if (!cur || !baseline || !cur.type || !baseline.type) return false
+    if (cur.type !== baseline.type) return false
     if (isAutoSelectGroupType(baseline.type)) {
       return baseline.hasFixed
         ? cur.hasFixed && cur.fixed === baseline.fixed
         : !cur.hasFixed
     }
     return baseline.now !== null && cur.now === baseline.now
+  }
+
+  async function requirePreSwitchBaseline(groupName) {
+    const liveBefore = await callMihomo('GET', '/proxies')
+    const baseline = snapshotLiveGroupState(liveBefore, groupName)
+    if (!baseline || !baseline.type) {
+      throw new Error(
+        `Proxy group "${groupName}" is unavailable or has unknown type before switch`,
+      )
+    }
+    return baseline
   }
 
   async function compensateGroupSelection(groupName, baseline) {
@@ -1827,10 +1839,8 @@ async function startDesktopClient(options = {}) {
 
           if (unfix) {
             const prevSelected = structuredClone(currentItem.selected || [])
-            const liveBefore = await callMihomo('GET', '/proxies').catch(
-              () => null,
-            )
-            const baseline = snapshotLiveGroupState(liveBefore, groupName)
+            // R-P0-05: Require reliable pre-switch group baseline before issuing DELETE (0 writes on failure).
+            const baseline = await requirePreSwitchBaseline(groupName)
             try {
               await callMihomo(
                 'DELETE',
@@ -1838,9 +1848,9 @@ async function startDesktopClient(options = {}) {
               )
               const live = await callMihomo('GET', '/proxies')
               const after = snapshotLiveGroupState(live, groupName)
-              if (after?.hasFixed) {
+              if (!after || after.type !== baseline.type || after.hasFixed) {
                 throw new Error(
-                  `Mihomo did not clear fixed selection on group "${groupName}"`,
+                  `Mihomo did not verify unfixed state for group "${groupName}" (present=${Boolean(after)}, type=${after?.type || '<none>'}, fixed=${after?.fixed || '<none>'})`,
                 )
               }
               setSelectedInProfile(currentItem, groupName, null)
@@ -1865,10 +1875,8 @@ async function startDesktopClient(options = {}) {
           }
 
           const prevSelected = structuredClone(currentItem.selected || [])
-          const liveBefore = await callMihomo('GET', '/proxies').catch(
-            () => null,
-          )
-          const baseline = snapshotLiveGroupState(liveBefore, groupName)
+          // R-P0-05: Require reliable pre-switch group baseline before issuing PUT (0 writes on failure).
+          const baseline = await requirePreSwitchBaseline(groupName)
 
           try {
             await callMihomo(
@@ -1878,24 +1886,30 @@ async function startDesktopClient(options = {}) {
             )
             const live = await callMihomo('GET', '/proxies')
             const after = snapshotLiveGroupState(live, groupName)
-            const verified = isAutoSelectGroupType(after?.type)
-              ? Boolean(after?.hasFixed && after.fixed === proxyName)
-              : after?.now === proxyName
+            const verified = Boolean(
+              after &&
+                after.type === baseline.type &&
+                (isAutoSelectGroupType(after.type)
+                  ? after.hasFixed && after.fixed === proxyName
+                  : after.now === proxyName),
+            )
             if (!verified) {
-              const actualDesc = isAutoSelectGroupType(after?.type)
-                ? after?.hasFixed
-                  ? `fixed=${after.fixed}`
-                  : 'auto(unfixed)'
-                : after?.now || '<none>'
+              const actualDesc = !after
+                ? '<missing>'
+                : isAutoSelectGroupType(after.type)
+                  ? after.hasFixed
+                    ? `${after.type}:fixed=${after.fixed}`
+                    : `${after.type}:auto(unfixed)`
+                  : `${after.type}:${after.now || '<none>'}`
               throw new Error(
-                `Mihomo rejected selection for group "${groupName}": expected "${proxyName}", actual "${actualDesc}"`,
+                `Mihomo rejected selection for group "${groupName}": expected "${baseline.type}:${proxyName}", actual "${actualDesc}"`,
               )
             }
             setSelectedInProfile(currentItem, groupName, proxyName)
             persistRegistry()
           } catch (err) {
             // R-P0-05: PUT is inside try; restore exact pre-switch mode+node
-            // (URLTest auto -> DELETE /fixed; URLTest fixed -> PUT prevFixed;
+            // (URLTest auto -> DELETE /proxies/:group; URLTest fixed -> PUT prevFixed;
             // Selector -> PUT prevNow) and verify readback.
             currentItem.selected = prevSelected
             try {

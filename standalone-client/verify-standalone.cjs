@@ -1663,12 +1663,88 @@ const yaml = require('js-yaml')
       assert.equal((await getLiveGroup('GLOBAL')).now, 'Relay-01')
       assert.equal((await getLiveGroup('Auto-Group')).fixed, 'HK-01')
       assert.equal(r5App.profilePublisher.isAutoPublishPaused().paused, false)
+
+      // (5) R-P0-05 Round 6 ①: Baseline GET /proxies failure must abort BEFORE any PUT/DELETE (0 writes!)
+      let writeCallsDuringFailedBaseline = 0
+      mihomoFault = async (_port, _secret, method, reqPath) => {
+        if (method === 'GET' && reqPath === '/proxies') {
+          throw new Error('INJECTED_BASELINE_GET_FAIL')
+        }
+        if (method === 'PUT' || method === 'DELETE') {
+          writeCallsDuringFailedBaseline++
+        }
+        return undefined
+      }
+      const baselineFailPut = await r5Post('switch_proxy_node', {
+        groupName: 'Auto-Group',
+        proxyName: 'Relay-01',
+        unfix: false,
+      })
+      const baselineFailDel = await r5Post('switch_proxy_node', {
+        groupName: 'Auto-Group',
+        proxyName: '',
+        unfix: true,
+      })
+      mihomoFault = null
+      assert.equal(baselineFailPut.status, 500)
+      assert.equal(baselineFailDel.status, 500)
+      assert.equal(
+        writeCallsDuringFailedBaseline,
+        0,
+        'Baseline GET failure must abort with ZERO PUT/DELETE calls',
+      )
+      assert.equal((await getLiveGroup('Auto-Group')).fixed, 'HK-01')
+      assert.equal(
+        (await r5Post('get_profiles', {})).json.result.items
+          .find((i) => i.uid === 'r5')
+          .selected.find((s) => s.name === 'Auto-Group')?.now,
+        'HK-01',
+      )
+
+      // (6) R-P0-05 Round 6 ②: unfix readback missing target group must fail (NEVER delete registry!)
+      let deleteHits = 0
+      let omitGroupOnce = false
+      mihomoFault = async (port, secret, method, reqPath, body, realReq) => {
+        if (method === 'DELETE' && reqPath === '/proxies/Auto-Group') {
+          deleteHits++
+          // Simulate DELETE silently failing to clear fixed while subsequent GET omits Auto-Group
+          omitGroupOnce = true
+          return {}
+        }
+        if (omitGroupOnce && method === 'GET' && reqPath === '/proxies') {
+          omitGroupOnce = false
+          const real = await realReq(port, secret, method, reqPath, body)
+          const copy = structuredClone(real)
+          delete copy.proxies['Auto-Group']
+          return copy
+        }
+        return undefined
+      }
+      const unfixMissingGroup = await r5Post('switch_proxy_node', {
+        groupName: 'Auto-Group',
+        proxyName: '',
+        unfix: true,
+      })
+      mihomoFault = null
+      assert.equal(deleteHits, 1)
+      assert.equal(
+        unfixMissingGroup.status,
+        500,
+        'Missing target group after unfix DELETE must fail, never succeed and delete registry',
+      )
+      assert.equal((await getLiveGroup('Auto-Group')).fixed, 'HK-01')
+      assert.equal(
+        (await r5Post('get_profiles', {})).json.result.items
+          .find((i) => i.uid === 'r5')
+          .selected.find((s) => s.name === 'Auto-Group')?.now,
+        'HK-01',
+      )
     } finally {
       await r5App.shutdown()
     }
 
     console.log(
-      '[PASS] Round 5 regression matrix (URLTest auto<->fixed mode+node compensation, implicit GLOBAL rejection & mismatch, atomic runtime-config.yaml write-failure recovery) verified.',
+      '[PASS] Round 5 & 6 regression matrix (URLTest auto<->fixed mode+node compensation, baseline GET failure 0-write abort, unfix missing-group rejection, implicit GLOBAL rejection & mismatch, atomic runtime-config.yaml write-failure recovery) verified.',
     )
 
     console.log(
