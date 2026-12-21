@@ -14,7 +14,7 @@ function sha256Text(text) {
 
 function atomicWriteJson(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`
+  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8')
   fs.renameSync(tmp, filePath)
 }
@@ -93,23 +93,25 @@ function resolveExitRefs(engineDir, refs = []) {
  * Manages layered runtime exit publishing so the user's base profile YAML is
  * NEVER overwritten by background screening or favorite sync.
  *
- * Guarantees (P0-03, R-P0-03, R-P0-04, R-P1-05, R-P1-06):
- * - All mutations run inside the shared `runSerialized` config mutation queue.
- * - Manifest write happens BEFORE committing in-memory state; if manifest write
- *   fails after Mihomo reload, both memory and Mihomo roll back to the previous
- *   confirmed manifest. If rollback also fails, auto-publishing pauses with an
- *   explicit error and never switches to DIRECT.
- * - Unfavoriting a line still referenced by an active chain/overlay moves its
- *   JSON to `retired-favorites/` instead of deleting a live dependency; unused
- *   retired files are garbage-collected once unreferenced.
- * - Every published ref is verified resolvable from disk before reload so
- *   restarting the publisher restores 100% of nodes identically.
+ * Guarantees (P0-03, R-P0-03, R-P0-04, R-P0-05, R-P1-05, R-P1-06):
+ * - All mutations (including favorite file write/retire + overlay reload) run
+ *   inside the shared `runSerialized` config mutation queue.
+ * - Protected active nodes include multi-hop chain hops, single-hop selected
+ *   exits, and live fixed/now exits so unfavoriting or publishing never evicts
+ *   the user's active exit without notice.
+ * - Leaving a retired favorite automatically triggers `cleanupRetiredUnlocked()`
+ *   to drop its overlay ref and garbage-collect `retired-favorites/`.
+ * - Inner reload rollback failure OR outer manifest write rollback failure sets
+ *   `autoPublishPaused = true` and surfaces the error loudly.
+ * - Required / manually added refs fail explicitly if missing on disk instead of
+ *   silently publishing 0 and wiping the previous manifest (R-P1-06).
  */
 function createProfilePublisher({
   engineDir,
   composerLib,
   getCurrentUid,
   readBaseProfileYaml,
+  getProtectedActiveNodeNames,
   getActiveChainNodeNames,
   reloadCoreConfig,
   runSerialized = (fn) => fn(),
@@ -124,6 +126,19 @@ function createProfilePublisher({
   let stagedByProfile = null
   let autoPublishPaused = false
   let autoPublishPauseReason = ''
+
+  async function collectProtectedNodeNames(uid) {
+    const names = new Set()
+    if (typeof getProtectedActiveNodeNames === 'function') {
+      const list = await getProtectedActiveNodeNames(uid)
+      for (const n of list || []) if (n) names.add(n)
+    }
+    if (typeof getActiveChainNodeNames === 'function') {
+      const list = await getActiveChainNodeNames(uid)
+      for (const n of list || []) if (n) names.add(n)
+    }
+    return names
+  }
 
   function getRefsForProfile(uid) {
     const map = stagedByProfile || manifest.byProfile
@@ -197,10 +212,20 @@ function createProfilePublisher({
     return refs
   }
 
-  /**
-   * Composes engine-owned overlay exits on top of the parsed base profile in
-   * memory ONLY. Never mutates or removes any node from the base profile.
-   */
+  function isRetiredFavoriteRef(ref) {
+    if (!ref || ref.sourceKind !== 'favorite' || typeof ref.refKey !== 'string') {
+      return false
+    }
+    const safeKey = path.basename(ref.refKey)
+    const favPath = path.join(engineDir, 'favorites', `${safeKey}.json`)
+    const retiredPath = path.join(
+      engineDir,
+      'retired-favorites',
+      `${safeKey}.json`,
+    )
+    return !fs.existsSync(favPath) && fs.existsSync(retiredPath)
+  }
+
   function applyOverlayToParsedBase(parsedBase, uid) {
     const overlayExits = getOverlayExitsForProfile(uid)
     if (overlayExits.length === 0) return parsedBase
@@ -231,11 +256,32 @@ function createProfilePublisher({
     }
   }
 
+  function verifyBaseline(baseline) {
+    if (!baseline) return { valid: true, reason: null }
+    const currentUid = getCurrentUid()
+    if (baseline.uid && currentUid !== baseline.uid) {
+      return { valid: false, reason: 'profile_switched' }
+    }
+    if (baseline.uid && baseline.baseFingerprint) {
+      try {
+        const currentFingerprint = sha256Text(readBaseProfileYaml(baseline.uid))
+        if (currentFingerprint !== baseline.baseFingerprint) {
+          return { valid: false, reason: 'base_profile_modified' }
+        }
+      } catch {
+        return { valid: false, reason: 'base_profile_missing' }
+      }
+    }
+    return { valid: true, reason: null }
+  }
+
   async function commitOverlayUnlocked({
     targetUid,
     currentFingerprint,
     nextRefs,
+    requiredRefNames = new Set(),
     isAutoPublish = false,
+    allowEmptyReplace = false,
   }) {
     if (isAutoPublish && autoPublishPaused) {
       throw new Error(
@@ -243,21 +289,37 @@ function createProfilePublisher({
       )
     }
 
-    // R-P1-06: Verify every ref resolves from persisted disk storage before reload
+    // R-P1-06: Verify every ref resolves from persisted disk storage before reload;
+    // fail explicitly when a required ref is missing or all requested refs are missing.
     const validRefs = []
+    const missingNames = []
     const seen = new Set()
     for (const ref of nextRefs) {
       if (!ref?.name || seen.has(ref.name)) continue
       const resolved = resolveSingleExitRef(engineDir, ref)
       if (!resolved) {
+        missingNames.push(ref.name)
         writeLog?.(
           'WARN',
-          `Skipped unresolvable overlay ref "${ref.name}" (source file missing on disk).`,
+          `Unresolvable overlay ref "${ref.name}" (source file missing on disk).`,
         )
         continue
       }
       seen.add(ref.name)
       validRefs.push(ref)
+    }
+
+    for (const reqName of requiredRefNames) {
+      if (!seen.has(reqName)) {
+        throw new Error(
+          `无法发布出口 "${reqName}"：磁盘持久化源文件不存在。`,
+        )
+      }
+    }
+    if (!allowEmptyReplace && nextRefs.length > 0 && validRefs.length === 0) {
+      throw new Error(
+        `中止发布：请求的 ${nextRefs.length} 条出口引用均无法从磁盘解析（${missingNames.slice(0, 3).join(', ')}），保留旧清单。`,
+      )
     }
 
     const prevManifest = structuredClone(manifest)
@@ -278,9 +340,8 @@ function createProfilePublisher({
     stagedByProfile = nextManifest.byProfile
     let coreReloaded = false
     try {
-      await reloadCoreConfig()
+      await reloadCoreConfig({ strictExistingSelections: true })
       coreReloaded = true
-      // Persist manifest BEFORE advancing in-memory confirmed manifest (R-P0-03)
       writeManifestJson(manifestPath, nextManifest)
       manifest = nextManifest
       stagedByProfile = null
@@ -295,16 +356,25 @@ function createProfilePublisher({
         ok: true,
         skipped: null,
         published: validRefs.length,
+        missingCount: missingNames.length,
         revision: nextManifest.byProfile[targetUid].revision,
       }
     } catch (err) {
       stagedByProfile = null
       manifest = prevManifest
+      if (err?.rollbackFailed) {
+        // Inner reloadCoreConfig already tried to roll back Mihomo and failed (R-P0-03)
+        autoPublishPaused = true
+        autoPublishPauseReason = err.rollbackError || err.message || String(err)
+        writeLog?.(
+          'ERROR',
+          `CRITICAL: Inner core rollback failed; pausing auto-publish: ${autoPublishPauseReason}`,
+        )
+        throw err
+      }
       if (coreReloaded) {
-        // Manifest write failed AFTER Mihomo already loaded candidate config:
-        // roll back Mihomo to previous confirmed manifest immediately (R-P0-03).
         try {
-          await reloadCoreConfig()
+          await reloadCoreConfig({ strictExistingSelections: true })
           writeLog?.(
             'WARN',
             `Rolled back Mihomo to previous overlay after manifest commit error: ${err?.message || err}`,
@@ -324,16 +394,16 @@ function createProfilePublisher({
 
   /**
    * Serialized transactional publish (R-P0-03, R-P0-04):
-   * - Runs inside `runSerialized` so it can never race with favorite sync,
-   *   profile switch, profile edit, or proxy-chain changes.
-   * - Re-checks active UID & base YAML fingerprint inside the lock.
-   * - Merges any newly added disk favorites when `mergeLatestFavorites` is true
-   *   so a concurrent manual favorite added during screening is NEVER dropped.
+   * - Runs inside `runSerialized`.
+   * - Respects `publishMode`: only merges latest disk favorites when
+   *   `publishMode !== 'tested'` (or explicit `mergeLatestFavorites: true`).
+   * - Always protects active single-hop, fixed, and multi-hop chain exits.
    */
   async function publishOverlay({
     baseline,
     refs,
-    mergeLatestFavorites = true,
+    publishMode = 'combined',
+    mergeLatestFavorites = publishMode !== 'tested',
     isAutoPublish = true,
   }) {
     return runSerialized(async () => {
@@ -342,33 +412,18 @@ function createProfilePublisher({
         return { ok: false, skipped: 'no_active_profile', published: 0 }
       }
 
-      const currentUid = getCurrentUid()
-      if (baseline?.uid && currentUid !== baseline.uid) {
+      const check = verifyBaseline(baseline)
+      if (!check.valid) {
         writeLog?.(
           'WARN',
-          `Skipped auto-publish: active profile switched during screening (${baseline.uid} -> ${currentUid}).`,
+          `Skipped auto-publish for profile ${targetUid}: ${check.reason}.`,
         )
-        return { ok: false, skipped: 'profile_switched', published: 0 }
+        return { ok: false, skipped: check.reason, published: 0 }
       }
 
       const currentBaseYaml = readBaseProfileYaml(targetUid)
       const currentFingerprint = sha256Text(currentBaseYaml)
-      if (
-        baseline?.baseFingerprint &&
-        currentFingerprint !== baseline.baseFingerprint
-      ) {
-        writeLog?.(
-          'WARN',
-          `Skipped auto-publish: base profile ${targetUid} was edited during screening.`,
-        )
-        return { ok: false, skipped: 'base_profile_modified', published: 0 }
-      }
-
-      const activeChainNodes = new Set(
-        typeof getActiveChainNodeNames === 'function'
-          ? getActiveChainNodeNames(targetUid)
-          : [],
-      )
+      const protectedNodes = await collectProtectedNodeNames(targetUid)
       const prevEntry = manifest.byProfile[targetUid]
       const nextRefs = []
       const seen = new Set()
@@ -380,18 +435,17 @@ function createProfilePublisher({
 
       for (const ref of refs || []) pushRef(ref)
 
-      // R-P0-04: Always preserve any favorites present on disk at commit time so
-      // a manual favorite added while screening was in flight is never overwritten.
       if (mergeLatestFavorites) {
         for (const favRef of listCurrentDiskFavoriteRefs()) {
           pushRef(favRef)
         }
       }
 
-      // Never silently drop an engine-owned exit currently referenced by an active chain
+      const requiredRefNames = new Set()
       for (const prevRef of prevEntry?.refs || []) {
-        if (prevRef?.name && activeChainNodes.has(prevRef.name)) {
+        if (prevRef?.name && protectedNodes.has(prevRef.name)) {
           pushRef(prevRef)
+          requiredRefNames.add(prevRef.name)
         }
       }
 
@@ -399,14 +453,63 @@ function createProfilePublisher({
         targetUid,
         currentFingerprint,
         nextRefs,
+        requiredRefNames,
         isAutoPublish,
+        allowEmptyReplace: nextRefs.length === 0,
       })
     })
   }
 
   /**
-   * Serialized favorite addition to the active profile overlay.
+   * Atomically writes the favorite JSON file AND updates the overlay inside
+   * the SAME `runSerialized` boundary so rapid unfavorite -> re-favorite calls
+   * can never interleave (R-P0-04).
    */
+  async function addFavoriteAtomic({ refKey, node, ref }) {
+    return runSerialized(async () => {
+      const safeKey = path.basename(String(refKey || ''))
+      if (!safeKey || !node || !ref?.name) {
+        throw new Error('无效的收藏节点参数')
+      }
+      const favPath = path.join(engineDir, 'favorites', `${safeKey}.json`)
+      const retiredPath = path.join(
+        engineDir,
+        'retired-favorites',
+        `${safeKey}.json`,
+      )
+      atomicWriteJson(favPath, node)
+      fs.rmSync(retiredPath, { force: true })
+
+      const uid = getCurrentUid()
+      if (!uid) {
+        return { ok: true, synced: false, skipped: 'no_active_profile' }
+      }
+      const existingRefs = getRefsForProfile(uid)
+      if (existingRefs.some((r) => r.name === ref.name)) {
+        return { ok: true, synced: true, alreadyPresent: true }
+      }
+      const currentBaseYaml = readBaseProfileYaml(uid)
+      const currentFingerprint = sha256Text(currentBaseYaml)
+      try {
+        await commitOverlayUnlocked({
+          targetUid: uid,
+          currentFingerprint,
+          nextRefs: [...existingRefs, ref],
+          requiredRefNames: new Set([ref.name]),
+          isAutoPublish: false,
+        })
+        return { ok: true, synced: true }
+      } catch (err) {
+        // Favorite file remains safely saved on disk; surface sync error clearly
+        return {
+          ok: true,
+          synced: false,
+          syncError: err?.message || String(err),
+        }
+      }
+    })
+  }
+
   async function ensureFavoriteInOverlay({ ref }) {
     return runSerialized(async () => {
       const uid = getCurrentUid()
@@ -423,18 +526,18 @@ function createProfilePublisher({
         targetUid: uid,
         currentFingerprint,
         nextRefs: [...existingRefs, ref],
+        requiredRefNames: new Set([ref.name]),
         isAutoPublish: false,
       })
     })
   }
 
   /**
-   * Safe unfavorite lifecycle (R-P1-05):
-   * - Removes the favorite ref from the active overlay unless it is currently
-   *   used by an active proxy chain.
-   * - If still referenced by any profile's overlay (e.g. active chain), preserves
-   *   the backing JSON in `retired-favorites/<refKey>.json` so restarts and
-   *   reloads never see a broken reference; once unreferenced, deletes it.
+   * Safe unfavorite lifecycle (R-P0-05 + R-P1-05):
+   * - Protects active single-hop selected, fixed, AND multi-hop chain exits.
+   * - Moves backing file to `retired-favorites/` immediately so `favorites/`
+   *   reflects unfavorited state while disk resolution stays intact if active.
+   * - If not currently active, removes overlay ref and GCs `retired-favorites/`.
    */
   async function retireFavoriteFromOverlay({ refKey }) {
     return runSerialized(async () => {
@@ -445,8 +548,6 @@ function createProfilePublisher({
       const retiredDir = path.join(engineDir, 'retired-favorites')
       const retiredPath = path.join(retiredDir, `${safeKey}.json`)
 
-      // First move backing JSON to retired-favorites so favorites/ immediately
-      // reflects unfavorited status while keeping disk resolution intact during reload.
       if (fs.existsSync(favPath)) {
         fs.mkdirSync(retiredDir, { recursive: true })
         fs.renameSync(favPath, retiredPath)
@@ -458,11 +559,7 @@ function createProfilePublisher({
       }
 
       const existingRefs = getRefsForProfile(uid)
-      const activeChainNodes = new Set(
-        typeof getActiveChainNodeNames === 'function'
-          ? getActiveChainNodeNames(uid)
-          : [],
-      )
+      const protectedNodes = await collectProtectedNodeNames(uid)
       const matchingRefs = existingRefs.filter(
         (r) => r?.sourceKind === 'favorite' && r.refKey === safeKey,
       )
@@ -471,13 +568,14 @@ function createProfilePublisher({
         return { ok: true, removedFromOverlay: false }
       }
 
-      const stillInActiveChain = matchingRefs.some((r) =>
-        activeChainNodes.has(r.name),
-      )
-      if (stillInActiveChain) {
-        // Keep overlay ref intact while chain is actively using this exit;
-        // retired-favorites/<safeKey>.json keeps disk resolution valid until chain changes.
-        return { ok: true, removedFromOverlay: false, keptForActiveChain: true }
+      const stillInUse = matchingRefs.some((r) => protectedNodes.has(r.name))
+      if (stillInUse) {
+        return {
+          ok: true,
+          removedFromOverlay: false,
+          keptForActiveSelection: true,
+          keptForActiveChain: true,
+        }
       }
 
       const nextRefs = existingRefs.filter(
@@ -490,14 +588,56 @@ function createProfilePublisher({
         currentFingerprint,
         nextRefs,
         isAutoPublish: false,
+        allowEmptyReplace: true,
       })
-      return { ok: true, removedFromOverlay: true, keptForActiveChain: false }
+      return {
+        ok: true,
+        removedFromOverlay: true,
+        keptForActiveSelection: false,
+        keptForActiveChain: false,
+      }
     })
+  }
+
+  /**
+   * Called inside an already-held `runSerialized` lock whenever the user
+   * switches nodes or leaves a proxy chain (R-P1-05): automatically drops any
+   * retired favorite refs that are no longer actively used and GCs their files.
+   */
+  async function cleanupRetiredUnlocked(uid) {
+    const targetUid = uid || getCurrentUid()
+    if (!targetUid) return { cleaned: 0 }
+    const existingRefs = getRefsForProfile(targetUid)
+    if (existingRefs.length === 0) {
+      gcRetiredFavorites()
+      return { cleaned: 0 }
+    }
+    const protectedNodes = await collectProtectedNodeNames(targetUid)
+    const nextRefs = existingRefs.filter((ref) => {
+      if (!isRetiredFavoriteRef(ref)) return true
+      return protectedNodes.has(ref.name)
+    })
+    const removedCount = existingRefs.length - nextRefs.length
+    if (removedCount === 0) {
+      gcRetiredFavorites()
+      return { cleaned: 0 }
+    }
+    const currentBaseYaml = readBaseProfileYaml(targetUid)
+    const currentFingerprint = sha256Text(currentBaseYaml)
+    await commitOverlayUnlocked({
+      targetUid,
+      currentFingerprint,
+      nextRefs,
+      isAutoPublish: false,
+      allowEmptyReplace: true,
+    })
+    return { cleaned: removedCount }
   }
 
   return {
     sha256Text,
     captureBaseline,
+    verifyBaseline,
     getRefsForProfile,
     getOverlayExitsForProfile,
     getReferencedCandidateFiles,
@@ -508,8 +648,10 @@ function createProfilePublisher({
     }),
     applyOverlayToParsedBase,
     publishOverlay,
+    addFavoriteAtomic,
     ensureFavoriteInOverlay,
     retireFavoriteFromOverlay,
+    cleanupRetiredUnlocked,
   }
 }
 

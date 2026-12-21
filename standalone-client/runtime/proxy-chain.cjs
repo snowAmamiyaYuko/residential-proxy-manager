@@ -87,19 +87,20 @@ function buildChainCopies(chain, originalsByName) {
 }
 
 /**
- * Detects legacy profiles that contain saved `proxy_chains` definitions but
- * lack any explicit `selected` record (R-P1-03). Callers must NOT silently
- * auto-activate these chains; instead they should log/display an explicit
- * notice so the user chooses whether to reactivate them.
+ * Detects legacy saved `proxy_chains` entries whose group has no explicit
+ * `selected` record (R-P1-03, checked per-group so another group having a
+ * selection does not hide an ambiguous group). Callers must NOT auto-activate
+ * these chains; instead they should log/surface an explicit notice.
  */
 function detectLegacyUnselectedChains(profileItem) {
   const chains = profileItem?.proxy_chains
   if (!chains || typeof chains !== 'object') return []
-  const hasExplicitSelected =
-    Array.isArray(profileItem?.selected) && profileItem.selected.length > 0
-  if (hasExplicitSelected) return []
+  const selected = getSelectedMap(profileItem)
   return Object.entries(chains)
-    .filter(([, chain]) => chain && typeof chain.name === 'string')
+    .filter(
+      ([groupName, chain]) =>
+        chain && typeof chain.name === 'string' && !selected.has(groupName),
+    )
     .map(([groupName, chain]) => ({
       groupName,
       chainName: chain.name,

@@ -441,10 +441,14 @@ const yaml = require('js-yaml')
     assert.equal(matchingNodes.length, 1)
     assert.equal(matchingNodes[0].type, 'reject')
     assert.equal(brokenTest.cfg['proxy-groups'][0].type, 'select')
-    // R-P1-03: Legacy profile with saved chain but no `selected` is detected explicitly
+    // R-P1-03: Legacy profile with saved chain on Backup while Proxies HAS explicit selection
+    // must still detect Backup as ambiguous per-group!
     assert.equal(
       detectLegacyUnselectedChains({
-        proxy_chains: { Proxies: { name: collidingName, nodes: ['HK-01', 'JP-Exit'] } },
+        selected: [{ name: 'Proxies', now: 'HK-01' }],
+        proxy_chains: {
+          Backup: { name: collidingName, nodes: ['HK-01', 'JP-Exit'] },
+        },
       }).length,
       1,
     )
@@ -679,7 +683,79 @@ const yaml = require('js-yaml')
     assert.ok(viewAfterConc.records[`rec:${engineNode2.name}`])
     assert.ok(viewAfterConc.records[`rec:${engineNode3.name}`])
 
-    // R-P1-05: Unfavoriting a node actively used in a chain keeps disk resolution intact via retired-favorites/
+    // R-P0-04 #2: Rapid concurrent unfavorite(D) -> addFavoriteAtomic(D) must run inside ONE
+    // serialized lock and leave D present on disk and in overlay!
+    const [rapidUnfav, rapidRefav] = await Promise.all([
+      app.profilePublisher.retireFavoriteFromOverlay({ refKey: key3 }),
+      app.profilePublisher.addFavoriteAtomic({
+        refKey: key3,
+        node: engineNode3,
+        ref: { name: engineNode3.name, sourceKind: 'favorite', refKey: key3 },
+      }),
+    ])
+    assert.equal(rapidUnfav.ok, true)
+    assert.equal(rapidRefav.ok, true)
+    assert.equal(rapidRefav.synced, true)
+    assert.equal(
+      fs.existsSync(path.join(engineFavDir, `${key3}.json`)),
+      true,
+      'Rapid unfavorite -> re-favorite must keep favorites/<key3>.json intact',
+    )
+    assert.equal(
+      app.profilePublisher
+        .getRefsForProfile('p1')
+        .some((r) => r.name === engineNode3.name),
+      true,
+    )
+
+    // R-P0-05 + R-P1-05: Unfavoriting a SINGLE-HOP selected exit D must keep D active
+    // in Mihomo (never silently switch to A!), and switching away to HK-01 must
+    // AUTOMATICALLY clean up the retired overlay ref & file without a 2nd manual retire!
+    await ipc('switch_proxy_node', {
+      groupName: 'Proxies',
+      proxyName: engineNode3.name,
+      unfix: false,
+    })
+    const singleRetireRes = await app.profilePublisher.retireFavoriteFromOverlay({
+      refKey: key3,
+    })
+    assert.equal(singleRetireRes.keptForActiveSelection, true)
+    const viewDuringSingleRetire = await ipc('get_proxy_view')
+    assert.equal(
+      viewDuringSingleRetire.groups.find((g) => g.name === 'Proxies').now,
+      engineNode3.name,
+      'Unfavoriting active single-hop exit must NOT silently switch traffic away',
+    )
+    assert.equal(
+      fs.existsSync(path.join(engineFavDir, `${key3}.json`)),
+      false,
+    )
+    await ipc('switch_proxy_node', {
+      groupName: 'Proxies',
+      proxyName: 'HK-01',
+      unfix: false,
+    })
+    assert.equal(
+      app.profilePublisher
+        .getRefsForProfile('p1')
+        .some((r) => r.name === engineNode3.name),
+      false,
+      'Switching off retired single-hop exit must auto-clean overlay ref',
+    )
+    assert.equal(
+      fs.existsSync(
+        path.join(fakeState, 'line-engine', 'retired-favorites', `${key3}.json`),
+      ),
+      false,
+      'Switching off retired single-hop exit must auto-GC retired-favorites/<key3>.json',
+    )
+
+    // Re-add key3 and test active multi-hop chain retire + automatic cleanup on leave-chain!
+    await app.profilePublisher.addFavoriteAtomic({
+      refKey: key3,
+      node: engineNode3,
+      ref: { name: engineNode3.name, sourceKind: 'favorite', refKey: key3 },
+    })
     await ipc('set_proxy_chain', {
       profileUid: 'p1',
       groupNames: ['Proxies'],
@@ -702,24 +778,55 @@ const yaml = require('js-yaml')
       true,
       'Active chain exit must still resolve from disk via retired-favorites/',
     )
-    // Switch back to HK-01 and retire again -> now safely cleaned up
+    // Switch back to HK-01 -> auto-cleans retired overlay ref & file without manual 2nd retire!
     await ipc('switch_proxy_node', {
       groupName: 'Proxies',
       proxyName: 'HK-01',
       unfix: false,
     })
-    const retireAfterSwitch = await app.profilePublisher.retireFavoriteFromOverlay({
-      refKey: key3,
-    })
-    assert.equal(retireAfterSwitch.removedFromOverlay, true)
+    assert.equal(
+      app.profilePublisher
+        .getRefsForProfile('p1')
+        .some((r) => r.name === engineNode3.name),
+      false,
+      'Leaving chain must auto-remove retired favorite from overlay',
+    )
     assert.equal(
       fs.existsSync(
         path.join(fakeState, 'line-engine', 'retired-favorites', `${key3}.json`),
       ),
       false,
+      'Leaving chain must auto-GC retired-favorites/<key3>.json',
     )
 
-    // R-P0-03: Manifest write failure AFTER reload must roll back both memory and Mihomo!
+    // R-P0-04 #3: publishMode='tested' must NOT merge unpassed favorites from disk
+    const testedOnlyRes = await app.profilePublisher.publishOverlay({
+      baseline: app.profilePublisher.captureBaseline(),
+      refs: [{ name: engineNode2.name, sourceKind: 'favorite', refKey: key2 }],
+      publishMode: 'tested',
+    })
+    assert.equal(testedOnlyRes.ok, true)
+    assert.deepEqual(
+      app.profilePublisher.getRefsForProfile('p1').map((r) => r.name),
+      [engineNode2.name],
+      'publishMode=tested must not merge unpassed favorites from disk',
+    )
+
+    // R-P0-04 #1: Stale switch_proxy_node carrying old profileUid must be rejected
+    let staleUidRejected = false
+    try {
+      await ipc('switch_proxy_node', {
+        profileUid: 'imported-clash-runtime',
+        groupName: 'Proxies',
+        proxyName: 'Relay-01',
+        unfix: false,
+      })
+    } catch (err) {
+      staleUidRejected = String(err.message).includes('active profile changed')
+    }
+    assert.equal(staleUidRejected, true)
+
+    // R-P0-03 & R-P1-06: Manifest write failure rollback + inner rollback failure pause + missing ref error!
     let fakeReloadCount = 0
     let lastLoadedRefsCount = 0
     const rollbackTestDir = path.join(tmpRoot, 'rollback-pub-test')
@@ -735,6 +842,7 @@ const yaml = require('js-yaml')
       'utf8',
     )
     let failManifestWrite = false
+    let failInnerRollback = false
     const rbPub = createProfilePublisher({
       engineDir: rollbackTestDir,
       composerLib: {
@@ -743,9 +851,15 @@ const yaml = require('js-yaml')
       },
       getCurrentUid: () => 'p1',
       readBaseProfileYaml: () => 'proxies: []\n',
-      getActiveChainNodeNames: () => [],
+      getProtectedActiveNodeNames: async () => [],
       reloadCoreConfig: async () => {
         fakeReloadCount++
+        if (failInnerRollback) {
+          const err = new Error('RESPONSE_LOST_AFTER_RELOAD')
+          err.rollbackFailed = true
+          err.rollbackError = 'ROLLBACK_PUT_FAILED'
+          throw err
+        }
         lastLoadedRefsCount = rbPub.getRefsForProfile('p1').length
       },
       writeManifestJson: (filePath, data) => {
@@ -759,6 +873,20 @@ const yaml = require('js-yaml')
       mergeLatestFavorites: false,
     })
     assert.equal(lastLoadedRefsCount, 1)
+    // R-P1-06: Missing-file ref list must throw instead of silently replacing manifest with 0
+    let missingRefThrown = false
+    try {
+      await rbPub.publishOverlay({
+        baseline: rbPub.captureBaseline(),
+        refs: [{ name: 'MISSING_NODE', sourceKind: 'favorite', refKey: 'f'.repeat(64) }],
+        mergeLatestFavorites: false,
+      })
+    } catch {
+      missingRefThrown = true
+    }
+    assert.equal(missingRefThrown, true, 'All-missing refs must throw instead of wiping manifest')
+    assert.equal(rbPub.getRefsForProfile('p1').length, 1)
+
     failManifestWrite = true
     let writeFailed = false
     try {
@@ -777,6 +905,26 @@ const yaml = require('js-yaml')
     assert.equal(rbPub.getRefsForProfile('p1').length, 1, 'In-memory manifest must roll back to 1 ref')
     assert.equal(lastLoadedRefsCount, 1, 'Mihomo must reload back to previous 1 ref')
     assert.ok(fakeReloadCount >= 3, 'Rollback reload must have executed')
+
+    // R-P0-03: Inner reload rollback failure (response lost + rollback PUT failed) must pause auto-publish!
+    failManifestWrite = false
+    failInnerRollback = true
+    let innerRbThrown = false
+    try {
+      await rbPub.publishOverlay({
+        baseline: rbPub.captureBaseline(),
+        refs: [{ name: engineNode2.name, sourceKind: 'favorite', refKey: key2 }],
+        mergeLatestFavorites: false,
+      })
+    } catch (err) {
+      innerRbThrown = Boolean(err.rollbackFailed)
+    }
+    assert.equal(innerRbThrown, true)
+    assert.equal(
+      rbPub.isAutoPublishPaused().paused,
+      true,
+      'Inner rollback failure must immediately set autoPublishPaused=true',
+    )
 
     // P0-03: Mid-screen profile switch must abort publish without touching new profile
     const staleBaseline = app.profilePublisher.captureBaseline()
@@ -894,8 +1042,105 @@ const yaml = require('js-yaml')
     }
     assert.equal(corruptAborted, true, 'Corrupted profiles.json must abort re-import')
 
+    // R-P0-02 Round 2:
+    // (1) Unregistered existing p1.yaml when profiles.json is missing must be preserved, NOT overwritten
+    const unregDir = path.join(tmpRoot, 'unregistered-yaml-state')
+    fs.mkdirSync(path.join(unregDir, 'profiles'), { recursive: true })
+    fs.writeFileSync(
+      path.join(unregDir, 'profiles', 'p1.yaml'),
+      sampleProfile + '\n# unregistered local yaml\n',
+      'utf8',
+    )
+    const unregReimp = importClashVergeProfiles({
+      sourceDir: fakeClash,
+      stateDir: unregDir,
+      yamlLib: yaml,
+      validateYaml: () => {},
+    })
+    assert.ok(unregReimp.preservedUnregisteredCount >= 1)
+    assert.ok(
+      fs
+        .readFileSync(path.join(unregDir, 'profiles', 'p1.yaml'), 'utf8')
+        .includes('# unregistered local yaml'),
+      'Unregistered existing YAML must never be overwritten on import',
+    )
+
+    // (2) Explicitly emptied selected:[] & proxy_chains:{} must NOT be resurrected from upstream
+    const clearedDir = path.join(tmpRoot, 'cleared-sel-state')
+    fs.mkdirSync(path.join(clearedDir, 'profiles'), { recursive: true })
+    fs.writeFileSync(
+      path.join(clearedDir, 'profiles', 'p1.yaml'),
+      sampleProfile,
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(clearedDir, 'profiles.json'),
+      JSON.stringify({
+        current: 'p1',
+        items: [
+          {
+            uid: 'p1',
+            type: 'local',
+            source: 'clash-verge-import',
+            importedSha256: sha256Text(sampleProfile),
+            name: 'Synthetic-Sub',
+            file: 'p1.yaml',
+            selected: [],
+            proxy_chains: {},
+          },
+        ],
+      }),
+      'utf8',
+    )
+    const clearedReimp = importClashVergeProfiles({
+      sourceDir: fakeClash,
+      stateDir: clearedDir,
+      yamlLib: yaml,
+      validateYaml: () => {},
+    })
+    const clearedP1 = clearedReimp.registry.items.find((i) => i.uid === 'p1')
+    assert.deepEqual(
+      clearedP1.selected,
+      [],
+      'Explicitly emptied selected:[] must not be resurrected from upstream',
+    )
+    assert.deepEqual(
+      clearedP1.proxy_chains,
+      {},
+      'Explicitly emptied proxy_chains:{} must not be resurrected from upstream',
+    )
+
+    // (3) Registry commit failure must roll back YAML files written during this import round
+    const origYamlV1 = sampleProfile
+    const modifiedUpstreamV2 = sampleProfile + '\n# upstream v2\n'
+    fs.writeFileSync(
+      path.join(fakeClash, 'profiles', 'p1.yaml'),
+      modifiedUpstreamV2,
+      'utf8',
+    )
+    let regCommitFailed = false
+    try {
+      importClashVergeProfiles({
+        sourceDir: fakeClash,
+        stateDir: clearedDir,
+        yamlLib: yaml,
+        validateYaml: () => {},
+        writeRegistryFile: () => {
+          throw new Error('INJECTED_REGISTRY_WRITE_FAIL')
+        },
+      })
+    } catch {
+      regCommitFailed = true
+    }
+    assert.equal(regCommitFailed, true)
+    assert.equal(
+      fs.readFileSync(path.join(clearedDir, 'profiles', 'p1.yaml'), 'utf8'),
+      origYamlV1,
+      'Failed registry write must roll back written YAML files to v1',
+    )
+
     console.log(
-      '[PASS] R-P0-02/03/04/05 & R-P1-02/05/06 layered publish rollback, concurrent publish+favorite serialization, active-chain retire, disk-only restart resolution, legacy 0a86e67 re-import & corrupt-registry abort verified.',
+      '[PASS] Round 2 regression matrix (single-hop unfavorite + auto-GC, rapid unfavorite->refavorite, tested-only mode, stale UID reject, inner rollback pause, missing-ref throw, unregistered YAML & explicit-empty preservation, registry rollback) verified.',
     )
     console.log(
       '[PASS] Built-in engine status, condition persistence, and favorite toggle verified.',

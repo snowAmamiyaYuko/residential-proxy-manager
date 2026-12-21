@@ -85,6 +85,7 @@ function importClashVergeProfiles({
   stateDir,
   yamlLib,
   validateYaml,
+  writeRegistryFile = atomicWriteFile,
 }) {
   const profilesDir = path.join(stateDir, 'profiles')
   const coreHome = path.join(stateDir, 'core-home')
@@ -95,7 +96,31 @@ function importClashVergeProfiles({
   const existingByUid = new Map(existingRegistry.items.map((item) => [item.uid, item]))
   let preservedLocalCount = 0
   let preservedModifiedCount = 0
+  let preservedUnregisteredCount = 0
   let skippedInvalidCount = 0
+  const writtenBackups = new Map()
+
+  function writeProfileTracked(dstPath, content) {
+    if (!writtenBackups.has(dstPath)) {
+      writtenBackups.set(
+        dstPath,
+        fs.existsSync(dstPath) ? fs.readFileSync(dstPath, 'utf8') : null,
+      )
+    }
+    atomicWriteFile(dstPath, content)
+  }
+
+  function rollbackWrittenProfiles() {
+    for (const [dstPath, prevContent] of writtenBackups.entries()) {
+      try {
+        if (prevContent === null) {
+          fs.rmSync(dstPath, { force: true })
+        } else {
+          atomicWriteFile(dstPath, prevContent)
+        }
+      } catch {}
+    }
+  }
 
   // 1. Copy Geo databases (from Clash Verge dir first, fallback to predecessor geo dir)
   for (const geo of ['ASN.mmdb', 'Country.mmdb', 'geoip.dat', 'geosite.dat']) {
@@ -153,34 +178,42 @@ function importClashVergeProfiles({
   let importedCount = 0
 
   function shouldPreserveExistingFile(uid, dstPath) {
+    if (!fs.existsSync(dstPath)) return { preserve: false, unregistered: false }
     const prev = existingByUid.get(uid)
-    if (!prev || !fs.existsSync(dstPath)) return false
+    // Existing YAML on disk without any registry record has no trustworthy
+    // provenance: preserve it instead of silently overwriting (R-P0-02).
+    if (!prev) return { preserve: true, unregistered: true }
     // Without explicit import source & baseline hash (e.g. legacy 0a86e67 registry
     // or user-created local profile), always preserve the existing file.
-    if (prev.source !== 'clash-verge-import') return true
+    if (prev.source !== 'clash-verge-import') {
+      return { preserve: true, unregistered: false }
+    }
     if (typeof prev.importedSha256 !== 'string' || !prev.importedSha256) {
-      return true
+      return { preserve: true, unregistered: false }
     }
     const currentHash = sha256Text(fs.readFileSync(dstPath, 'utf8'))
-    return currentHash !== prev.importedSha256
+    return { preserve: currentHash !== prev.importedSha256, unregistered: false }
   }
 
   function mergeStandaloneSelections(prev, rawSelected, rawChains) {
-    // Standalone user selections & chains take precedence over upstream source
-    // independently of whether the underlying YAML file was refreshed.
-    const hasPrevSelected =
-      Array.isArray(prev?.selected) && prev.selected.length > 0
-    const selected = hasPrevSelected
-      ? structuredClone(prev.selected)
+    // Distinguish missing field from explicitly emptied `selected: []` or
+    // `proxy_chains: {}` so cleared standalone selections/chains are NEVER
+    // resurrected from upstream on re-import (R-P0-02).
+    const hasOwnSelected =
+      Boolean(prev) && Object.prototype.hasOwnProperty.call(prev, 'selected')
+    const selected = hasOwnSelected
+      ? Array.isArray(prev.selected)
+        ? structuredClone(prev.selected)
+        : prev.selected
       : Array.isArray(rawSelected)
         ? structuredClone(rawSelected)
-        : prev?.selected
-    const hasPrevChains =
-      prev?.proxy_chains &&
-      typeof prev.proxy_chains === 'object' &&
-      Object.keys(prev.proxy_chains).length > 0
-    const proxy_chains = hasPrevChains
-      ? structuredClone(prev.proxy_chains)
+        : undefined
+    const hasOwnChains =
+      Boolean(prev) && Object.prototype.hasOwnProperty.call(prev, 'proxy_chains')
+    const proxy_chains = hasOwnChains
+      ? prev.proxy_chains && typeof prev.proxy_chains === 'object'
+        ? structuredClone(prev.proxy_chains)
+        : {}
       : rawChains && typeof rawChains === 'object'
         ? structuredClone(rawChains)
         : {}
@@ -198,11 +231,26 @@ function importClashVergeProfiles({
     try {
       const runtimeText = fs.readFileSync(runtimeYamlPath, 'utf8')
       validateYaml(runtimeText)
-      if (shouldPreserveExistingFile(runtimeUid, dstPath)) {
-        preservedModifiedCount++
-        importedItems.push(prev)
+      const check = shouldPreserveExistingFile(runtimeUid, dstPath)
+      if (check.preserve) {
+        if (check.unregistered) {
+          preservedUnregisteredCount++
+          importedItems.push({
+            uid: runtimeUid,
+            type: 'local',
+            source: 'standalone-preserved',
+            name: '当前 Clash 运行配置（保留既有本地文件）',
+            desc: '检测到未登记的既有本地配置文件，重导时已自动保留未覆盖',
+            file: dstFileName,
+            updated: Math.floor(Date.now() / 1000),
+            proxy_chains: {},
+          })
+        } else {
+          preservedModifiedCount++
+          importedItems.push(prev)
+        }
       } else {
-        atomicWriteFile(dstPath, runtimeText)
+        writeProfileTracked(dstPath, runtimeText)
         const { selected, proxy_chains } = mergeStandaloneSelections(
           prev,
           undefined,
@@ -217,7 +265,7 @@ function importClashVergeProfiles({
           desc: '只读导入自原 Clash Verge 最终生效配置（含规则与代理链）',
           file: dstFileName,
           updated: Math.floor(Date.now() / 1000),
-          selected,
+          ...(selected !== undefined ? { selected } : {}),
           proxy_chains,
         })
       }
@@ -258,9 +306,24 @@ function importClashVergeProfiles({
             ? structuredClone(raw.proxy_chains)
             : {}
         originalChainsByUid.set(uid, chains)
-        if (shouldPreserveExistingFile(uid, dstPath)) {
-          preservedModifiedCount++
-          importedItems.push(prev)
+        const check = shouldPreserveExistingFile(uid, dstPath)
+        if (check.preserve) {
+          if (check.unregistered) {
+            preservedUnregisteredCount++
+            importedItems.push({
+              uid,
+              type: 'local',
+              source: 'standalone-preserved',
+              name: raw.name || uid,
+              desc: '检测到未登记的既有本地配置文件，重导时已自动保留未覆盖',
+              file: dstFileName,
+              updated: Math.floor(Date.now() / 1000),
+              proxy_chains: {},
+            })
+          } else {
+            preservedModifiedCount++
+            importedItems.push(prev)
+          }
         } else {
           const srcText = fs.readFileSync(srcFile, 'utf8')
           try {
@@ -273,7 +336,7 @@ function importClashVergeProfiles({
             }
             continue
           }
-          atomicWriteFile(dstPath, srcText)
+          writeProfileTracked(dstPath, srcText)
           const { selected, proxy_chains } = mergeStandaloneSelections(
             prev,
             raw.selected,
@@ -288,7 +351,7 @@ function importClashVergeProfiles({
             desc: raw.desc || '导入自原 Clash Verge 订阅',
             file: dstFileName,
             updated: raw.updated || Math.floor(Date.now() / 1000),
-            selected,
+            ...(selected !== undefined ? { selected } : {}),
             proxy_chains,
           })
         }
@@ -337,20 +400,26 @@ function importClashVergeProfiles({
   if (!currentUid && runtimeUid) currentUid = runtimeUid
   if (!currentUid && items.length > 0) currentUid = items[0].uid
 
-  // Save our isolated profiles registry atomically
+  // Save our isolated profiles registry atomically; restore written YAML files on failure (R-P0-02)
   const registry = {
     current: currentUid,
     items,
   }
-  atomicWriteFile(
-    path.join(stateDir, 'profiles.json'),
-    JSON.stringify(registry, null, 2),
-  )
+  try {
+    writeRegistryFile(
+      path.join(stateDir, 'profiles.json'),
+      JSON.stringify(registry, null, 2),
+    )
+  } catch (err) {
+    rollbackWrittenProfiles()
+    throw err
+  }
 
   return {
     importedCount,
     preservedLocalCount,
     preservedModifiedCount,
+    preservedUnregisteredCount,
     skippedInvalidCount,
     currentUid,
     mixedPort: importedMixedPort,

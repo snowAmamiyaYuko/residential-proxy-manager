@@ -353,8 +353,10 @@ function createLineEngine({
   qualityLib,
   getActiveConfig,
   capturePublishBaseline,
+  verifyPublishBaseline,
   getReferencedCandidateFiles,
   onPublishExits,
+  onAddFavoriteAtomic,
   onEnsureExitInProfile,
   onRetireFavorite,
   writeLog = () => {},
@@ -1210,6 +1212,7 @@ function createLineEngine({
             baseline: publishBaseline,
             refs: publishRefs,
             exits: publishExits,
+            publishMode: cond.publishMode,
           })
           if (pubOutcome && typeof pubOutcome === 'object') {
             screenState.published = Number(pubOutcome.published || 0)
@@ -1217,6 +1220,13 @@ function createLineEngine({
           } else {
             screenState.published = publishExits.length
             screenState.publishSkipped = null
+          }
+        } else if (typeof verifyPublishBaseline === 'function') {
+          // R-P2-03: Even on 0-pass rounds with no publish callback, check baseline
+          // independently before pruning confirmed-bad candidates.
+          const baseCheck = verifyPublishBaseline(publishBaseline)
+          if (baseCheck && !baseCheck.valid) {
+            screenState.publishSkipped = baseCheck.reason || 'baseline_changed'
           }
         }
 
@@ -1430,10 +1440,6 @@ function createLineEngine({
     delete savedNode['dialer-proxy']
     savedNode.name = cleanLabel
     const finalHash = sha256(cleanLabel)
-    atomicWrite(
-      path.join(engineDir, 'favorites', `${finalHash}.json`),
-      JSON.stringify(savedNode, null, 2),
-    )
 
     // Ensure stable-labels.json records the label and remove any non-favorite cooldown
     const idInfo = qualityLib.extractNodeIdentity(savedNode)
@@ -1451,27 +1457,49 @@ function createLineEngine({
 
     let synced = true
     let syncError = ''
-    if (typeof onEnsureExitInProfile === 'function') {
-      try {
-        await onEnsureExitInProfile({
-          ref: {
-            name: cleanLabel,
-            sourceKind: 'favorite',
-            refKey: finalHash,
-          },
-          node: savedNode,
-        })
-      } catch (err) {
-        synced = false
-        syncError = err?.message || String(err)
-        writeLog(
-          'WARN',
-          `Favorite saved locally but failed to sync to runtime overlay: ${syncError}`,
-        )
+    if (typeof onAddFavoriteAtomic === 'function') {
+      // R-P0-04: Write favorite JSON + sync overlay inside the SAME serialized lock
+      const res = await onAddFavoriteAtomic({
+        refKey: finalHash,
+        node: savedNode,
+        ref: {
+          name: cleanLabel,
+          sourceKind: 'favorite',
+          refKey: finalHash,
+        },
+      })
+      synced = res?.synced !== false
+      syncError = res?.syncError || ''
+    } else {
+      atomicWrite(
+        path.join(engineDir, 'favorites', `${finalHash}.json`),
+        JSON.stringify(savedNode, null, 2),
+      )
+      if (typeof onEnsureExitInProfile === 'function') {
+        try {
+          await onEnsureExitInProfile({
+            ref: {
+              name: cleanLabel,
+              sourceKind: 'favorite',
+              refKey: finalHash,
+            },
+            node: savedNode,
+          })
+        } catch (err) {
+          synced = false
+          syncError = err?.message || String(err)
+          writeLog(
+            'WARN',
+            `Favorite saved locally but failed to sync to runtime overlay: ${syncError}`,
+          )
+        }
       }
     }
 
-    writeLog('INFO', `Added favorite line (${finalHash.slice(0, 8)}, synced=${synced}).`)
+    writeLog(
+      'INFO',
+      `Added favorite line (${finalHash.slice(0, 8)}, synced=${synced}).`,
+    )
     return {
       ok: true,
       favorite: true,

@@ -39,12 +39,16 @@ export function useLineArchive() {
   })
 
   const read = useCallback(
-    async (source: Source, mount?: MountedArchive) => {
+    async (
+      source: Source,
+      mount?: MountedArchive,
+      options?: { allowEmpty?: boolean },
+    ) => {
       setReading(true)
       try {
         const stamp = mount ? await mount.stamp() : undefined
         const archive = await loadArchive(source, {
-          allowEmpty: Boolean(mount),
+          allowEmpty: Boolean(options?.allowEmpty),
         })
         await mutate(
           (previous) => {
@@ -72,7 +76,8 @@ export function useLineArchive() {
     const hostMount = getMountedArchive()
     if (!hostMount) return
     autoMountedRef.current = true
-    void read(hostMount.read, hostMount)
+    // R-P1-07: Only allow empty state directory for the recognized built-in engine mount.
+    void read(hostMount.read, hostMount, { allowEmpty: true })
   }, [data, read])
 
   useEffect(() => {
@@ -89,7 +94,10 @@ export function useLineArchive() {
           failures = 0
           if (!cancelled) setFailed(false)
           if (!cancelled && stamp !== data.stamp) {
-            const archive = await loadArchive(mount.read, { allowEmpty: true })
+            const isBuiltInHost = mount === getMountedArchive()
+            const archive = await loadArchive(mount.read, {
+              allowEmpty: isBuiltInHost,
+            })
             if (cancelled) return
             await mutate(
               (previous) => {
