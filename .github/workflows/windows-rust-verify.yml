@@ -1,0 +1,51 @@
+name: Windows Rust Verify
+
+on:
+  workflow_dispatch:
+
+env:
+  HUSKY: 0
+
+permissions:
+  contents: read
+
+jobs:
+  windows-rust-verify:
+    name: Windows MSVC Clippy & Tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust Stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Add Windows MSVC Target
+        run: rustup target add x86_64-pc-windows-msvc
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: 'v1-win-verify'
+          workspaces: |
+            . -> target
+          cache-all-crates: true
+          cache-workspace-crates: true
+
+      - name: Isolation Guard Check
+        run: node scripts/check-isolation.mjs
+
+      - name: Run Clippy (all targets & features)
+        working-directory: ./src-tauri
+        run: cargo clippy-all
+
+      - name: Run sysopt.rs Async Ownership & Recovery Tests
+        working-directory: ./src-tauri
+        run: cargo test --all-features --target x86_64-pc-windows-msvc core::sysopt -- --nocapture
+
+      - name: Run Full src-tauri Windows Tests
+        working-directory: ./src-tauri
+        run: cargo test --all-features --target x86_64-pc-windows-msvc
