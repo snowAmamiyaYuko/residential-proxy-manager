@@ -169,6 +169,7 @@ async function httpGetViaProxy({
   host,
   reqPath,
   proxyPort,
+  authHeader,
   timeout = 6000,
   maxBytes = 65536,
   signal,
@@ -199,16 +200,19 @@ async function httpGetViaProxy({
     if (signal) signal.addEventListener('abort', onAbort, { once: true })
 
     timer = setTimeout(() => finish(new Error(`${host} timed out`)), timeout)
+    const headers = {
+      Host: host,
+      'User-Agent': 'ProxyManager/2.6',
+      Accept: 'application/json',
+      Connection: 'close',
+    }
+    if (authHeader) headers['Proxy-Authorization'] = authHeader
     req = http.get(
       {
         host: '127.0.0.1',
         port: proxyPort,
         path: `http://${host}${reqPath}`,
-        headers: {
-          Host: host,
-          'User-Agent': 'ProxyManager/2.6',
-          Connection: 'close',
-        },
+        headers,
         agent: false,
       },
       (res) => {

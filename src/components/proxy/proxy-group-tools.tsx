@@ -61,8 +61,7 @@ export const ProxyGroupTools = memo(function ProxyGroupTools(props: Props) {
 
   const { verge } = useVerge()
   const defaultLatencyUrl =
-    verge?.default_latency_test?.trim() ||
-    'http://cp.cloudflare.com/generate_204'
+    verge?.default_latency_test?.trim() || 'https://www.google.co.jp'
 
   const inputRef = useRef<HTMLInputElement>(null)
 

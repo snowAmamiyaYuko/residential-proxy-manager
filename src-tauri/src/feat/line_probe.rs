@@ -22,10 +22,7 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 static CANCEL: Notify = Notify::const_new();
 const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const STDERR_LIMIT: u64 = 512;
-const IP_ENDPOINTS: &[&str] = &[
-    "https://my.ippure.com/v1/info",
-    "https://api.ipify.org?format=json",
-];
+const IP_ENDPOINTS: &[&str] = &["http://ip-api.com/json/?fields=status,query"];
 
 async fn wait_cancelled(generation: u64) {
     loop {
@@ -49,7 +46,17 @@ async fn fetch_ip(client: &reqwest::Client, url: &str) -> Option<String> {
         bytes.extend_from_slice(&chunk);
     }
     let info: Value = serde_json::from_slice(&bytes).ok()?;
-    let ip = info.get("ip")?.as_str()?.parse::<IpAddr>().ok()?;
+    if let Some(status) = info.get("status").and_then(Value::as_str)
+        && status != "success"
+    {
+        return None;
+    }
+    let ip = info
+        .get("query")
+        .or_else(|| info.get("ip"))?
+        .as_str()?
+        .parse::<IpAddr>()
+        .ok()?;
     if ip.is_unspecified() || ip.is_loopback() {
         return None;
     }

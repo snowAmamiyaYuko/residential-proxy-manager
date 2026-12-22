@@ -48,15 +48,12 @@ function findGroup(view: ProxyViewV1, name: string) {
 }
 
 async function routeDelay(target: string) {
-  for (const url of [
-    'https://cp.cloudflare.com/generate_204',
-    'https://www.gstatic.com/generate_204',
-  ]) {
+  for (const url of ['https://www.google.co.jp']) {
     try {
       const { delay } = await delayProxyByName(target, url, 12000)
       if (Number.isFinite(delay) && delay > 0 && delay < 12000) return delay
     } catch {
-      // A single test site may be unavailable.
+      // Test site may be temporarily unavailable.
     }
   }
   return null

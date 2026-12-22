@@ -20,6 +20,7 @@ const {
   importClashVergeProfiles,
 } = require('./import-clash.cjs')
 const { createLineEngine } = require('./line-engine.cjs')
+const { httpGetViaProxy } = require('./ovpn-feed.cjs')
 const {
   DEFAULT_MAX_BODY_BYTES,
   LARGE_BODY_MAX_BYTES,
@@ -226,112 +227,25 @@ function applyRuntimeOverrides(
   return cfg
 }
 
-function decodeChunkedBody(raw) {
-  let out = ''
-  let offset = 0
-  while (offset < raw.length) {
-    const lineEnd = raw.indexOf('\r\n', offset)
-    if (lineEnd === -1) break
-    const size = parseInt(raw.slice(offset, lineEnd).split(';')[0].trim(), 16)
-    if (!Number.isFinite(size) || size <= 0) break
-    const start = lineEnd + 2
-    out += raw.slice(start, start + size)
-    offset = start + size + 2
-  }
-  return out
-}
-
-function httpsGetJsonViaProxy(proxyPort, authHeader, host, reqPath, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    let settled = false
-    let tlsSock = null
-    const timer = setTimeout(() => {
-      if (settled) return
-      settled = true
-      try {
-        tlsSock?.destroy()
-      } catch {}
-      reject(new Error(`Probe timeout for ${host}`))
-    }, timeoutMs)
-
-    const finish = (err, val) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      try {
-        tlsSock?.destroy()
-      } catch {}
-      if (err) reject(err)
-      else resolve(val)
-    }
-
-    const req = http.request({
-      host: '127.0.0.1',
-      port: proxyPort,
-      method: 'CONNECT',
-      path: `${host}:443`,
-      headers: {
-        Host: `${host}:443`,
-        'Proxy-Authorization': authHeader,
-      },
-    })
-    req.on('error', (err) => finish(err))
-    req.on('connect', (res, socket) => {
-      if (res.statusCode !== 200) {
-        socket.destroy()
-        return finish(new Error(`CONNECT failed: ${res.statusCode}`))
-      }
-      tlsSock = tls.connect({ socket, servername: host }, () => {
-        tlsSock.write(
-          `GET ${reqPath} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: ProxyManager/2.6\r\nAccept: application/json\r\nConnection: close\r\n\r\n`,
-        )
-      })
-      let raw = ''
-      tlsSock.setEncoding('utf8')
-      tlsSock.on('data', (chunk) => {
-        if (raw.length < 65536) raw += chunk
-      })
-      tlsSock.on('error', (err) => finish(err))
-      tlsSock.on('end', () => {
-        const sep = raw.indexOf('\r\n\r\n')
-        if (sep === -1) return finish(new Error('Invalid HTTP response'))
-        const head = raw.slice(0, sep)
-        let body = raw.slice(sep + 4)
-        if (/transfer-encoding:\s*chunked/i.test(head)) {
-          body = decodeChunkedBody(body)
-        }
-        try {
-          const parsed = JSON.parse(body.trim())
-          if (typeof parsed?.ip === 'string' && net.isIP(parsed.ip.trim())) {
-            return finish(null, parsed.ip.trim())
-          }
-          return finish(new Error('No valid ip field in response'))
-        } catch (err) {
-          return finish(err)
-        }
-      })
-    })
-    req.end()
-  })
-}
-
 async function queryPublicIpThroughProbe(proxyPort, authHeader) {
-  const endpoints = [
-    { host: 'my.ippure.com', path: '/v1/info' },
-    { host: 'api.ipify.org', path: '/?format=json' },
-  ]
-  for (const ep of endpoints) {
-    try {
-      const ip = await httpsGetJsonViaProxy(
-        proxyPort,
-        authHeader,
-        ep.host,
-        ep.path,
-        9000,
-      )
-      if (ip) return ip
-    } catch {}
-  }
+  // Unified exit IP lookup via ip-api.com (free JSON endpoint requires HTTP;
+  // HTTPS returns 403 SSL unavailable on free tier).
+  try {
+    const text = await httpGetViaProxy({
+      host: 'ip-api.com',
+      reqPath: '/json/?fields=status,query',
+      proxyPort,
+      authHeader,
+      timeout: 9000,
+      maxBytes: 32768,
+    })
+    const parsed = JSON.parse(String(text || '').trim())
+    const ip =
+      parsed?.status === 'success' && typeof parsed?.query === 'string'
+        ? parsed.query.trim()
+        : ''
+    if (net.isIP(ip)) return ip
+  } catch {}
   return ''
 }
 
@@ -2095,7 +2009,7 @@ async function startDesktopClient(options = {}) {
           (typeof args.testUrl === 'string' && args.testUrl) ||
           (typeof args.url === 'string' && args.url) ||
           ''
-        const testUrl = rawUrl || 'https://cp.cloudflare.com/generate_204'
+        const testUrl = rawUrl || 'https://www.google.co.jp'
         const timeout = Math.min(Number(args.timeout || 12000), 15000)
         return mihomoRequest(
           apiPort,

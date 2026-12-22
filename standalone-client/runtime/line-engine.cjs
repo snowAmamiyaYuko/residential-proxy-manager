@@ -17,7 +17,7 @@ const {
   loadCachedOvpnCandidates,
 } = require('./ovpn-feed.cjs')
 
-const DELAY_URL = 'https://cp.cloudflare.com/generate_204'
+const DELAY_URL = 'https://www.google.co.jp'
 const REPORT_FIELDS = [
   'Profile',
   'Status',
@@ -598,17 +598,22 @@ function createLineEngine({
   }
 
   async function readPublicIp(port, signal) {
-    const text = await httpsDownloadViaProxy({
-      host: 'my.ippure.com',
-      reqPath: '/v1/info',
+    // Unified IP confirmation via ip-api.com (free JSON endpoint uses HTTP;
+    // HTTPS returns 403 on free tier).
+    const text = await httpGetViaProxy({
+      host: 'ip-api.com',
+      reqPath: '/json/?fields=status,query',
       proxyPort: port,
       timeout: 12000,
-      maxBytes: 65536,
+      maxBytes: 32768,
       signal,
     })
     let ip = ''
     try {
-      ip = JSON.parse(text)?.ip || ''
+      const parsed = JSON.parse(text)
+      if (parsed?.status === 'success' && typeof parsed?.query === 'string') {
+        ip = parsed.query.trim()
+      }
     } catch {}
     if (!net.isIP(ip)) {
       const err = new Error('Missing exit IP')
@@ -641,19 +646,32 @@ function createLineEngine({
       body: { name: node.name },
       signal,
     })
-    const started = performance.now()
     let lookupError = false
     try {
       const ip = await readPublicIp(slot.port, signal)
-      return { ip, ms: Math.round(performance.now() - started) }
+      // Tunnel is now established; measure real latency to DELAY_URL (google.co.jp).
+      let ms
+      try {
+        const q = `/delay?url=${encodeURIComponent(DELAY_URL)}&timeout=12000`
+        const res = await mihomoApi(bench.endpoint, route(node.name) + q, {
+          timeout: 14000,
+          signal,
+        })
+        if (Number.isFinite(res?.delay) && res.delay > 0) {
+          ms = Math.round(res.delay)
+        }
+      } catch (delayErr) {
+        signal.throwIfAborted()
+      }
+      return ms !== undefined ? { ip, ms } : { ip }
     } catch (err) {
       signal.throwIfAborted()
       lookupError =
         err.code === 'INVALID_IP_REPLY' ||
-        String(err.message || '').startsWith('my.ippure.com HTTP ')
+        String(err.message || '').startsWith('ip-api.com HTTP ')
     }
     try {
-      const q = `/delay?url=${encodeURIComponent(DELAY_URL)}&timeout=6000&expected=204`
+      const q = `/delay?url=${encodeURIComponent(DELAY_URL)}&timeout=6000`
       const res = await mihomoApi(bench.endpoint, route(node.name) + q, {
         timeout: 8500,
         signal,
@@ -877,7 +895,7 @@ function createLineEngine({
       CheckedAt: new Date().toISOString(),
     }
     try {
-      const q = `?url=${encodeURIComponent(DELAY_URL)}&timeout=16000&expected=204`
+      const q = `?url=${encodeURIComponent(DELAY_URL)}&timeout=16000`
       const delayRes = await mihomoApi(
         bench.endpoint,
         `/proxies/${encodeURIComponent(node.name)}/delay${q}`,
@@ -907,6 +925,20 @@ function createLineEngine({
         quality.fraudScore > 100
       ) {
         throw new Error('IPPure 返回的数据不完整')
+      }
+      // Refresh DelayMs against google.co.jp once the tunnel is warmed up
+      try {
+        const warmQ = `?url=${encodeURIComponent(DELAY_URL)}&timeout=10000`
+        const warmRes = await mihomoApi(
+          bench.endpoint,
+          `/proxies/${encodeURIComponent(node.name)}/delay${warmQ}`,
+          { timeout: 12000, signal },
+        )
+        if (Number.isFinite(warmRes?.delay) && warmRes.delay > 0) {
+          row.DelayMs = warmRes.delay
+        }
+      } catch {
+        signal.throwIfAborted()
       }
       Object.assign(row, {
         ExitIP: quality.ip,

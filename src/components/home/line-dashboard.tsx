@@ -129,7 +129,9 @@ export function LineDashboard({ text: t, runtime }: Props) {
   const change = !!observedIp && !!lastIp && observedIp !== lastIp
   const delay =
     chain?.latency ??
-    (!change && current?.state !== 'failed' ? active?.delay : undefined)
+    (!change && current?.state !== 'failed'
+      ? (current?.ms ?? active?.delay)
+      : undefined)
   const recentPass = lines.reduce<typeof active>(
     (winner, item) =>
       item.measured > (winner?.measured ?? '') ? item : winner,
@@ -655,14 +657,14 @@ export function LineDashboard({ text: t, runtime }: Props) {
                                 data-latency={
                                   changed || check?.state === 'failed'
                                     ? undefined
-                                    : latencyTier(line.delay)
+                                    : latencyTier(check?.ms ?? line.delay)
                                 }
                               >
                                 {changed ||
                                 check?.state === 'failed' ||
-                                line.delay === null
+                                (check?.ms ?? line.delay) === null
                                   ? '—'
-                                  : line.delay + ' ms'}
+                                  : (check?.ms ?? line.delay) + ' ms'}
                               </td>
                             </tr>
                           )

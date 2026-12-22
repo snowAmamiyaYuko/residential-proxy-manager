@@ -122,7 +122,7 @@ export function useHomeChain(
             delay:
               latency && latency > 0 && latency < 16000
                 ? latency
-                : (line?.delay ?? undefined),
+                : (check?.ms ?? line?.delay ?? undefined),
             offline: check?.state === 'failed',
             type: tls.has(node.name) ? 'HTTPS' : node.type,
           },
