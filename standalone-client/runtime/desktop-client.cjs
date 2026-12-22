@@ -915,6 +915,11 @@ async function startDesktopClient(options = {}) {
         `Proxy group "${groupName}" not found in live Mihomo during compensation`,
       )
     }
+    if (!cur.type || cur.type !== baseline.type) {
+      throw new Error(
+        `Proxy group "${groupName}" type changed during compensation (expected "${baseline.type}", actual "${cur.type || '<none>'}"); refusing compensation write`,
+      )
+    }
     if (doesGroupStateMatchBaseline(cur, baseline)) {
       return
     }

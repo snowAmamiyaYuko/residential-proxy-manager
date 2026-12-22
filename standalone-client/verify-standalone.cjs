@@ -1739,12 +1739,72 @@ const yaml = require('js-yaml')
           .selected.find((s) => s.name === 'Auto-Group')?.now,
         'HK-01',
       )
+
+      // (7) R-P0-05 Round 7: Persistent group type change (URLTest -> Selector now=Relay-01)
+      //     during unfix MUST refuse compensation PUT/DELETE (total mutation calls === 1),
+      //     keep new Selector untouched on Relay-01, keep old registry on HK-01, and pause auto-publish!
+      let typeChangeMutationCalls = 0
+      let typeChangedSelectorNow = 'Relay-01'
+      let afterFirstDelete = false
+      mihomoFault = async (port, secret, method, reqPath, body, realReq) => {
+        if (method === 'DELETE' && reqPath === '/proxies/Auto-Group') {
+          typeChangeMutationCalls++
+          afterFirstDelete = true
+          return {}
+        }
+        if (afterFirstDelete && method === 'PUT' && reqPath === '/proxies/Auto-Group') {
+          typeChangeMutationCalls++
+          if (body?.name) typeChangedSelectorNow = body.name
+          return {}
+        }
+        if (afterFirstDelete && method === 'GET' && reqPath === '/proxies') {
+          const real = await realReq(port, secret, method, reqPath, body)
+          const copy = structuredClone(real)
+          copy.proxies['Auto-Group'] = {
+            ...copy.proxies['Auto-Group'],
+            type: 'Selector',
+            now: typeChangedSelectorNow,
+            fixed: '',
+          }
+          return copy
+        }
+        return undefined
+      }
+      const unfixTypeChanged = await r5Post('switch_proxy_node', {
+        groupName: 'Auto-Group',
+        proxyName: '',
+        unfix: true,
+      })
+      mihomoFault = null
+      assert.equal(unfixTypeChanged.status, 500)
+      assert.equal(
+        typeChangeMutationCalls,
+        1,
+        'Persistent group type change must refuse compensation write (only initial DELETE allowed)',
+      )
+      assert.equal(
+        typeChangedSelectorNow,
+        'Relay-01',
+        'New Selector group selection must NOT be overwritten by compensation PUT',
+      )
+      assert.equal(
+        (await r5Post('get_profiles', {})).json.result.items
+          .find((i) => i.uid === 'r5')
+          .selected.find((s) => s.name === 'Auto-Group')?.now,
+        'HK-01',
+        'Old registry selection must remain intact when group type changed',
+      )
+      assert.equal(
+        r5App.profilePublisher.isAutoPublishPaused().paused,
+        true,
+        'Refused type-mismatch compensation must mark state uncertain and pause auto-publish',
+      )
     } finally {
       await r5App.shutdown()
     }
 
     console.log(
-      '[PASS] Round 5 & 6 regression matrix (URLTest auto<->fixed mode+node compensation, baseline GET failure 0-write abort, unfix missing-group rejection, implicit GLOBAL rejection & mismatch, atomic runtime-config.yaml write-failure recovery) verified.',
+      '[PASS] Round 5/6/7 regression matrix (URLTest auto<->fixed mode+node compensation, baseline GET failure 0-write abort, unfix missing-group & persistent type-change 0-compensation-write rejection, implicit GLOBAL rejection & mismatch, atomic runtime-config.yaml write-failure recovery) verified.',
     )
 
     console.log(
