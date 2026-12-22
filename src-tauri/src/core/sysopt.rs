@@ -345,6 +345,7 @@ fn classify_os_ownership(
     }
 }
 
+#[cfg(test)]
 fn should_clear_owned_os_proxy(
     owned: Option<&OwnedProxyTarget>,
     current_global: Option<(bool, &str, u16)>,
@@ -353,7 +354,8 @@ fn should_clear_owned_os_proxy(
     classify_os_ownership(owned, current_global, current_pac) == OwnershipCheck::StillOwned
 }
 
-fn restoration_plan(snapshot: Option<&PreTakeoverProxySnapshot>) -> ([ProxyApplyStep; 2], bool, bool) {
+#[cfg(test)]
+const fn restoration_plan(snapshot: Option<&PreTakeoverProxySnapshot>) -> ([ProxyApplyStep; 2], bool, bool) {
     match snapshot {
         Some(prev) => (
             proxy_apply_steps(prev.global.enable, prev.pac.enable),
@@ -826,6 +828,69 @@ impl Sysopt {
         let _ = self.proxy_state_lock.lock().await;
     }
 
+    /// Handles the `!sys_enable` ownership check and pre-takeover restoration.
+    /// Returns `Ok(true)` if disable/restore completed or safely yielded;
+    /// returns `Ok(false)` only when still owned with no snapshot and caller
+    /// should fall through to clearing OS proxies.
+    async fn try_clear_owned_sysproxy(&self, guard: &mut GuardMonitor) -> Result<bool> {
+        self.externally_displaced.store(false, Ordering::Release);
+        // R-P0-01: Unconfirmed recovery ALWAYS takes precedence over any
+        // prior `owned_target` so half-written mode switches are verified
+        // consistently and never misclassified as external takeover.
+        if recover_unconfirmed_snapshot_with(
+            &self.owned_target,
+            &self.pre_takeover,
+            &self.unconfirmed_recovery,
+            &self.externally_displaced,
+            |unc, snap| async move { check_unconfirmed_recovery_safety(&unc, &snap).await },
+            restore_pre_takeover_os_proxy,
+        )
+        .await?
+        {
+            guard.set_guard_type(GuardType::None);
+            return Ok(true);
+        }
+        let mut owned = self.owned_target.lock().await;
+        let Some(prev_owned) = owned.as_ref() else {
+            guard.set_guard_type(GuardType::None);
+            return Ok(true);
+        };
+        match check_current_os_ownership(prev_owned).await {
+            OwnershipCheck::ExternallyTakenOver => {
+                logging!(
+                    info,
+                    Type::Core,
+                    "skipping OS proxy clear because another application took ownership"
+                );
+                *owned = None;
+                *self.pre_takeover.lock().await = None;
+                guard.set_guard_type(GuardType::None);
+                Ok(true)
+            }
+            OwnershipCheck::ReadFailed => {
+                logging!(
+                    warn,
+                    Type::Core,
+                    "failed to inspect OS proxy ownership before clear; aborting without overwriting"
+                );
+                guard.set_guard_type(GuardType::None);
+                anyhow::bail!("failed to verify OS proxy ownership before clearing");
+            }
+            OwnershipCheck::StillOwned => {
+                let prev_snapshot = { self.pre_takeover.lock().await.clone() };
+                if let Some(snapshot) = prev_snapshot {
+                    restore_pre_takeover_os_proxy(snapshot).await?;
+                    *owned = None;
+                    *self.pre_takeover.lock().await = None;
+                    guard.set_guard_type(GuardType::None);
+                    return Ok(true);
+                }
+                drop(owned);
+                Ok(false)
+            }
+        }
+    }
+
     /// init the sysproxy
     #[allow(
         clippy::significant_drop_tightening,
@@ -892,60 +957,8 @@ impl Sysopt {
         // unless this instance actually took ownership and still owns it; when
         // still owned, restore the pre-takeover OS snapshot if one was captured.
         if !sys_enable {
-            self.externally_displaced.store(false, Ordering::Release);
-            // R-P0-01: Unconfirmed recovery ALWAYS takes precedence over any
-            // prior `owned_target` so half-written mode switches are verified
-            // consistently and never misclassified as external takeover.
-            if recover_unconfirmed_snapshot_with(
-                &self.owned_target,
-                &self.pre_takeover,
-                &self.unconfirmed_recovery,
-                &self.externally_displaced,
-                |unc, snap| async move { check_unconfirmed_recovery_safety(&unc, &snap).await },
-                restore_pre_takeover_os_proxy,
-            )
-            .await?
-            {
-                guard.set_guard_type(GuardType::None);
+            if self.try_clear_owned_sysproxy(&mut guard).await? {
                 return Ok(());
-            }
-            let mut owned = self.owned_target.lock().await;
-            let Some(prev_owned) = owned.as_ref() else {
-                guard.set_guard_type(GuardType::None);
-                return Ok(());
-            };
-            match check_current_os_ownership(prev_owned).await {
-                OwnershipCheck::ExternallyTakenOver => {
-                    logging!(
-                        info,
-                        Type::Core,
-                        "skipping OS proxy clear because another application took ownership"
-                    );
-                    *owned = None;
-                    *self.pre_takeover.lock().await = None;
-                    guard.set_guard_type(GuardType::None);
-                    return Ok(());
-                }
-                OwnershipCheck::ReadFailed => {
-                    logging!(
-                        warn,
-                        Type::Core,
-                        "failed to inspect OS proxy ownership before clear; aborting without overwriting"
-                    );
-                    guard.set_guard_type(GuardType::None);
-                    anyhow::bail!("failed to verify OS proxy ownership before clearing");
-                }
-                OwnershipCheck::StillOwned => {
-                    let prev_snapshot = { self.pre_takeover.lock().await.clone() };
-                    if let Some(snapshot) = prev_snapshot {
-                        restore_pre_takeover_os_proxy(snapshot).await?;
-                        *owned = None;
-                        *self.pre_takeover.lock().await = None;
-                        guard.set_guard_type(GuardType::None);
-                        return Ok(());
-                    }
-                    drop(owned);
-                }
             }
         } else {
             // R-P0-01: Verify ownership & baseline before touching OS on enable
@@ -1166,6 +1179,7 @@ impl Sysopt {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic, reason = "tests assert by panicking")]
 mod tests {
     use super::{
         AtomicBool, AuthoritativeState, BYPASS_SEPARATOR, DEFAULT_BYPASS, Duration, Ordering, OsProxyState,
