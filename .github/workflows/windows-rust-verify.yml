@@ -24,7 +24,10 @@ jobs:
           components: clippy
 
       - name: Add Windows MSVC Target
-        run: rustup target add x86_64-pc-windows-msvc
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          rustc --version
+          cargo --version
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
