@@ -18,6 +18,12 @@ export type QualityStatus =
   | 'unverified'
   | 'invalidated_by_ip_change'
 
+export type RecheckReason =
+  | 'ip_changed'
+  | 'recovered_from_offline'
+  | 'incomplete_measurement'
+  | 'patrol_uncertain'
+
 export interface ScreeningConditions {
   maxFraudScore: number
   requireResidential: boolean
@@ -39,7 +45,7 @@ export interface QualityAssessment {
   status: QualityStatus
   exitIp?: string
   fraudScore?: number
-  residential?: boolean
+  residential?: boolean | null
   speedMbps?: number | null
   delayMs?: number | null
   measuredAt?: number
@@ -52,11 +58,14 @@ export interface QualityNodeEntry {
   source: string
   favorite: boolean
   liveStatus: LiveNodeStatus
+  recheckReason?: RecheckReason
+  inLatestRound?: boolean
   lastCheckedAt?: number
   lastLatencyMs?: number | null
   currentExitIp?: string
   exitHistory: ExitIpObservation[]
   quality: QualityAssessment
+  lastPassed?: QualityAssessment
   cooldownUntil?: number
 }
 
@@ -82,12 +91,48 @@ export interface PatrolOutcome {
   latencyMs?: number | null
 }
 
+export interface PublishSelectionInput {
+  entries: QualityNodeEntry[]
+  conditions: Pick<ScreeningConditions, 'publishMode' | 'publishLimit'>
+  /** Identities passed in the current screening round (for `tested` and `combined` new quota). */
+  currentRoundPassedIds?: ReadonlySet<string> | readonly string[]
+  /** Identities currently active in Mihomo / proxy chains (protected from eviction). */
+  activeProtectedIds?: ReadonlySet<string> | readonly string[]
+  /** Optional set of identities that have resolvable source files on disk. */
+  availableSourceIds?: ReadonlySet<string> | readonly string[]
+}
+
+export interface PublishPlan {
+  /** Eligible entries in canonical order before source availability filtering. */
+  eligible: QualityNodeEntry[]
+  /** Entries to publish (eligible & source available). */
+  selected: QualityNodeEntry[]
+  /** Eligible favorites included in `selected`. */
+  favorites: QualityNodeEntry[]
+  /** Newly passed entries included in `selected` (under `publishLimit`). */
+  testedAdded: QualityNodeEntry[]
+  /** Active protected entries kept outside the eligible set (e.g., active confirmed-bad favorite). */
+  activeProtectedExtras: QualityNodeEntry[]
+  /** Eligible entries missing persisted source files on disk. */
+  missingSource: QualityNodeEntry[]
+  /** Confirmed-bad favorites excluded under Option 1 (favorite mark & history preserved). */
+  excludedRejectedFavorites: QualityNodeEntry[]
+  counts: {
+    favorites: number
+    testedAdded: number
+    totalEligible: number
+    totalSelected: number
+    activeProtectedExtras: number
+    missingSource: number
+    excludedRejectedFavorites: number
+  }
+}
+
 const DEFAULT_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000
 
 const IPV4_PART = '(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)'
 const IPV4_RE = new RegExp(`^${IPV4_PART}(?:\\.${IPV4_PART}){3}$`)
-const IPV6_RE =
-  /^(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}$|^(?:[0-9a-f]{1,4}:){1,7}:$|^(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{1,4}$|^::(?:[0-9a-f]{1,4}:){0,5}[0-9a-f]{1,4}$|^::$/i
+const HEX_GROUP_RE = /^[0-9a-f]{1,4}$/i
 
 export function createDefaultScreeningConditions(): ScreeningConditions {
   return {
@@ -101,11 +146,103 @@ export function createDefaultScreeningConditions(): ScreeningConditions {
   }
 }
 
-export function isValidIp(value: unknown): value is string {
-  if (typeof value !== 'string') return false
+function parseIpv4Bytes(input: string): number[] | undefined {
+  if (!IPV4_RE.test(input)) return undefined
+  const parts = input.split('.').map((p) => Number(p))
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return undefined
+  }
+  return parts
+}
+
+function formatCanonicalIpv6(groups: number[]): string {
+  // RFC 5952 canonical lowercase shortest form: compress the longest run of >=2 zero groups.
+  let bestStart = -1
+  let bestLen = 0
+  let curStart = -1
+  let curLen = 0
+  for (let i = 0; i < 8; i++) {
+    if (groups[i] === 0) {
+      if (curStart === -1) curStart = i
+      curLen++
+      if (curLen > bestLen) {
+        bestStart = curStart
+        bestLen = curLen
+      }
+    } else {
+      curStart = -1
+      curLen = 0
+    }
+  }
+  if (bestLen < 2) {
+    return groups.map((g) => g.toString(16)).join(':')
+  }
+  const left = groups
+    .slice(0, bestStart)
+    .map((g) => g.toString(16))
+    .join(':')
+  const right = groups
+    .slice(bestStart + bestLen)
+    .map((g) => g.toString(16))
+    .join(':')
+  return `${left}::${right}`
+}
+
+function parseAndNormalizeIpv6(input: string): string | undefined {
+  if (!input.includes(':') || input.includes('%') || /\s/.test(input)) {
+    return undefined
+  }
+  const doubleColonParts = input.split('::')
+  if (doubleColonParts.length > 2) return undefined
+
+  const parseSide = (side: string, allowEmbeddedIpv4: boolean): number[] | undefined => {
+    if (!side) return []
+    const tokens = side.split(':')
+    const out: number[] = []
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]
+      if (!token) return undefined
+      if (allowEmbeddedIpv4 && i === tokens.length - 1 && token.includes('.')) {
+        const v4 = parseIpv4Bytes(token)
+        if (!v4) return undefined
+        out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3])
+      } else {
+        if (!HEX_GROUP_RE.test(token)) return undefined
+        out.push(Number.parseInt(token, 16))
+      }
+    }
+    return out
+  }
+
+  if (doubleColonParts.length === 1) {
+    const groups = parseSide(doubleColonParts[0], true)
+    if (!groups || groups.length !== 8) return undefined
+    return formatCanonicalIpv6(groups)
+  }
+
+  const left = parseSide(doubleColonParts[0], false)
+  const right = parseSide(doubleColonParts[1], true)
+  if (!left || !right) return undefined
+  const missing = 8 - (left.length + right.length)
+  if (missing < 1) return undefined
+  return formatCanonicalIpv6([...left, ...new Array<number>(missing).fill(0), ...right])
+}
+
+/**
+ * Validates and canonicalizes IPv4 or IPv6 addresses (RFC 5952 lowercase
+ * compressed form for IPv6, including embedded IPv4 such as `::ffff:192.0.2.1`)
+ * so equivalent textual representations are never misclassified as IP drift.
+ */
+export function normalizeIp(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
   const trimmed = value.trim()
-  if (!trimmed) return false
-  return IPV4_RE.test(trimmed) || IPV6_RE.test(trimmed)
+  if (!trimmed) return undefined
+  if (IPV4_RE.test(trimmed)) return trimmed
+  return parseAndNormalizeIpv6(trimmed)
+}
+
+export function isValidIp(value: unknown): value is string {
+  return normalizeIp(value) !== undefined
 }
 
 export function formatOpenVpnIdentity(
@@ -204,7 +341,7 @@ export function evaluateCoreQuality(
   conditions: ScreeningConditions,
 ): QualityVerdict {
   const reasons: string[] = []
-  const exitIp = isValidIp(measurement.exitIp) ? measurement.exitIp.trim() : ''
+  const exitIp = normalizeIp(measurement.exitIp) ?? ''
   const score = parseFraudScore(measurement.fraudScore)
   const residential = parseResidentialFlag(measurement.residential)
 
@@ -270,13 +407,15 @@ function recordExitObservation(
   location: string | undefined,
   now: number,
 ): ExitIpObservation[] {
-  if (!isValidIp(ip)) return history
-  const normalized = ip.trim()
+  const normalized = normalizeIp(ip)
+  if (!normalized) return history
   const next = history.map((item) => ({ ...item }))
-  const existing = next.find((item) => item.ip === normalized)
+  const existing = next.find((item) => normalizeIp(item.ip) === normalized)
   if (existing) {
+    existing.ip = normalized
+    existing.firstSeenAt = Math.min(existing.firstSeenAt, now)
     existing.lastSeenAt = Math.max(existing.lastSeenAt, now)
-    if (location) existing.location = location
+    if (location && now >= existing.lastSeenAt) existing.location = location
     return next
   }
   next.push({
@@ -307,28 +446,31 @@ export function createQualityEntry(params: {
   }
 }
 
+function latestAuthoritativeTimestamp(entry: QualityNodeEntry): number {
+  return Math.max(
+    typeof entry.lastCheckedAt === 'number' ? entry.lastCheckedAt : -Infinity,
+    typeof entry.quality.measuredAt === 'number'
+      ? entry.quality.measuredAt
+      : -Infinity,
+  )
+}
+
 export function recordPatrolOutcome(
   entry: QualityNodeEntry,
   outcome: PatrolOutcome,
   now: number,
 ): QualityNodeEntry {
+  const observedIp = normalizeIp(outcome.ip)
+  const latestKnownTs = latestAuthoritativeTimestamp(entry)
   const next: QualityNodeEntry = {
     ...entry,
-    lastCheckedAt: now,
     exitHistory: entry.exitHistory.map((item) => ({ ...item })),
     quality: { ...entry.quality },
+    ...(entry.lastPassed ? { lastPassed: { ...entry.lastPassed } } : {}),
   }
 
-  if (outcome.state !== 'ok') {
-    // Transient outage, timeout, or query failure never deletes or rejects a node.
-    next.liveStatus = outcome.state === 'offline' ? 'offline' : 'recheck_needed'
-    next.lastLatencyMs = null
-    return next
-  }
-
-  const observedIp = isValidIp(outcome.ip) ? outcome.ip.trim() : undefined
+  // Record historical IP observation even if this patrol arrived late.
   if (observedIp) {
-    next.currentExitIp = observedIp
     next.exitHistory = recordExitObservation(
       next.exitHistory,
       observedIp,
@@ -336,32 +478,72 @@ export function recordPatrolOutcome(
       now,
     )
   }
+
+  // A2 (P1-07): Stale/late patrol data must NEVER overwrite a newer screening or
+  // newer patrol observation. On an exact same-millisecond tie with a full
+  // screening (`quality.measuredAt === now`), the full screening remains authoritative.
+  if (now < latestKnownTs || entry.quality.measuredAt === now) {
+    return next
+  }
+
+  next.lastCheckedAt = now
+
+  if (outcome.state !== 'ok') {
+    // Transient outage, timeout, or query failure never deletes or rejects a node.
+    next.liveStatus = outcome.state === 'offline' ? 'offline' : 'recheck_needed'
+    if (outcome.state !== 'offline') {
+      next.recheckReason = next.recheckReason ?? 'patrol_uncertain'
+    }
+    next.lastLatencyMs = null
+    return next
+  }
+
+  if (observedIp) {
+    next.currentExitIp = observedIp
+  }
   next.lastLatencyMs =
     typeof outcome.latencyMs === 'number' && Number.isFinite(outcome.latencyMs)
       ? outcome.latencyMs
       : next.lastLatencyMs
 
+  const qualityIp = normalizeIp(entry.quality.exitIp)
   const ipChanged = Boolean(
-    observedIp &&
-      entry.quality.exitIp &&
-      observedIp !== entry.quality.exitIp &&
-      entry.quality.status === 'passed',
+    observedIp && qualityIp && observedIp !== qualityIp,
   )
 
   if (ipChanged) {
-    // A changed exit IP invalidates the prior quality score until full re-screening.
+    // A changed exit IP immediately invalidates any prior score until full re-screening.
     next.quality = {
       ...next.quality,
       status: 'invalidated_by_ip_change',
     }
     next.cooldownUntil = undefined
     next.liveStatus = 'recheck_needed'
+    next.recheckReason = 'ip_changed'
     return next
   }
 
   if (entry.liveStatus === 'offline') {
-    // Recovering from offline requires a full re-screen before trusting old status.
+    // Recovering from offline marks connectivity restored, NOT full quality passed.
     next.liveStatus = 'recheck_needed'
+    next.recheckReason = 'recovered_from_offline'
+    next.cooldownUntil = undefined
+    return next
+  }
+
+  if (
+    entry.liveStatus === 'recheck_needed' ||
+    entry.recheckReason !== undefined ||
+    entry.quality.status === 'invalidated_by_ip_change'
+  ) {
+    // A2 (P1-07): Consecutive plain patrol successes can NEVER clear a pending
+    // quality re-screen; only a complete `applyScreeningResult` restores trust.
+    next.liveStatus = 'recheck_needed'
+    next.recheckReason =
+      entry.recheckReason ??
+      (entry.quality.status === 'invalidated_by_ip_change'
+        ? 'ip_changed'
+        : 'recovered_from_offline')
     next.cooldownUntil = undefined
     return next
   }
@@ -377,13 +559,10 @@ export function applyScreeningResult(
   now: number,
 ): { entry: QualityNodeEntry; verdict: QualityVerdict } {
   const verdict = evaluateCoreQuality(measurement, conditions)
-  const observedIp = isValidIp(measurement.exitIp)
-    ? measurement.exitIp.trim()
-    : undefined
+  const observedIp = normalizeIp(measurement.exitIp)
 
   const next: QualityNodeEntry = {
     ...entry,
-    lastCheckedAt: now,
     exitHistory: recordExitObservation(
       entry.exitHistory,
       observedIp,
@@ -391,11 +570,44 @@ export function applyScreeningResult(
       now,
     ),
     quality: { ...entry.quality },
+    ...(entry.lastPassed ? { lastPassed: { ...entry.lastPassed } } : {}),
   }
+
+  // A2 (P1-07): Late screening data cannot overwrite a newer valid screening.
+  // At the exact same millisecond, a decisive screening beats an incomplete one.
+  const prevMeasuredAt = entry.quality.measuredAt
+  if (
+    typeof prevMeasuredAt === 'number' &&
+    (now < prevMeasuredAt ||
+      (now === prevMeasuredAt &&
+        verdict.verdict === 'incomplete' &&
+        entry.quality.status !== 'unverified'))
+  ) {
+    return { entry: next, verdict }
+  }
+
+  next.lastCheckedAt = Math.max(next.lastCheckedAt ?? -Infinity, now)
   if (observedIp) next.currentExitIp = observedIp
 
+  const qualityIp = normalizeIp(entry.quality.exitIp)
+  const ipChanged = Boolean(observedIp && qualityIp && observedIp !== qualityIp)
+
   if (verdict.verdict === 'incomplete') {
+    // A2 (P1-07): Even when quality fields are incomplete on a NEW exit IP, the
+    // old IP's score & cooldown MUST be invalidated immediately (keeping old
+    // quality fields strictly as dated historical evidence on `quality`).
+    if (ipChanged) {
+      next.quality = {
+        ...entry.quality,
+        status: 'invalidated_by_ip_change',
+      }
+      next.cooldownUntil = undefined
+      next.liveStatus = 'recheck_needed'
+      next.recheckReason = 'ip_changed'
+      return { entry: next, verdict }
+    }
     next.liveStatus = 'recheck_needed'
+    next.recheckReason = entry.recheckReason ?? 'incomplete_measurement'
     return { entry: next, verdict }
   }
 
@@ -407,24 +619,26 @@ export function applyScreeningResult(
       status: 'rejected',
       exitIp: observedIp,
       fraudScore: score,
-      residential,
+      residential: residential ?? null,
       speedMbps: measurement.speedMbps ?? null,
       delayMs: measurement.delayMs ?? null,
       measuredAt: now,
     }
     next.cooldownUntil = undefined
+    next.recheckReason = undefined
     next.liveStatus = 'online'
     return { entry: next, verdict }
   }
 
   if (verdict.verdict === 'below_threshold') {
     next.liveStatus = 'online'
+    next.recheckReason = undefined
     next.lastLatencyMs = measurement.delayMs ?? next.lastLatencyMs
     next.quality = {
       status: 'unverified',
       exitIp: observedIp,
       fraudScore: score,
-      residential,
+      residential: residential ?? null,
       speedMbps: measurement.speedMbps ?? null,
       delayMs: measurement.delayMs ?? null,
       measuredAt: now,
@@ -434,16 +648,19 @@ export function applyScreeningResult(
   }
 
   next.liveStatus = 'online'
+  next.recheckReason = undefined
   next.lastLatencyMs = measurement.delayMs ?? next.lastLatencyMs
-  next.quality = {
+  const passedAssessment: QualityAssessment = {
     status: 'passed',
     exitIp: observedIp,
     fraudScore: score,
-    residential,
+    residential: residential ?? null,
     speedMbps: measurement.speedMbps ?? null,
     delayMs: measurement.delayMs ?? null,
     measuredAt: now,
   }
+  next.quality = passedAssessment
+  next.lastPassed = { ...passedAssessment }
   next.cooldownUntil = entry.favorite
     ? undefined
     : now + conditions.retestCooldownMs
@@ -455,11 +672,12 @@ export function shouldSkipForCooldown(
   now: number,
 ): boolean {
   if (entry.favorite) return false
-  return (
-    entry.quality.status === 'passed' &&
-    typeof entry.cooldownUntil === 'number' &&
-    entry.cooldownUntil > now
-  )
+  if (entry.quality.status !== 'passed') return false
+  if (entry.liveStatus === 'recheck_needed' || entry.recheckReason) return false
+  const curIp = normalizeIp(entry.currentExitIp)
+  const scoredIp = normalizeIp(entry.quality.exitIp)
+  if (curIp && scoredIp && curIp !== scoredIp) return false
+  return typeof entry.cooldownUntil === 'number' && entry.cooldownUntil > now
 }
 
 export function planConfirmedQualityPrune(
@@ -480,47 +698,189 @@ export function planConfirmedQualityPrune(
   })
 }
 
+export function comparePublishCandidates(
+  a: QualityNodeEntry,
+  b: QualityNodeEntry,
+): number {
+  const onlineRank = (item: QualityNodeEntry) =>
+    item.liveStatus === 'online' ? 0 : item.liveStatus === 'offline' ? 2 : 1
+  return (
+    onlineRank(a) - onlineRank(b) ||
+    (a.quality.fraudScore ?? 101) - (b.quality.fraudScore ?? 101) ||
+    (b.quality.speedMbps ?? -1) - (a.quality.speedMbps ?? -1) ||
+    (a.quality.delayMs ?? Number.MAX_SAFE_INTEGER) -
+      (b.quality.delayMs ?? Number.MAX_SAFE_INTEGER) ||
+    a.identity.localeCompare(b.identity)
+  )
+}
+
+function toUpperIdSet(
+  ids?: ReadonlySet<string> | readonly string[],
+): Set<string> | undefined {
+  if (!ids) return undefined
+  const out = new Set<string>()
+  for (const id of ids) {
+    if (typeof id === 'string' && id.trim()) out.add(id.trim().toUpperCase())
+  }
+  return out
+}
+
+function deduplicateByIdentity(entries: QualityNodeEntry[]): QualityNodeEntry[] {
+  const byId = new Map<string, QualityNodeEntry>()
+  for (const entry of entries) {
+    const id = entry.identity.trim().toUpperCase()
+    if (!id) continue
+    const prev = byId.get(id)
+    if (!prev) {
+      byId.set(id, entry)
+      continue
+    }
+    const prevTs = latestAuthoritativeTimestamp(prev)
+    const curTs = latestAuthoritativeTimestamp(entry)
+    const newer = curTs >= prevTs ? entry : prev
+    const older = curTs >= prevTs ? prev : entry
+    byId.set(id, {
+      ...newer,
+      favorite: prev.favorite || entry.favorite,
+      inLatestRound: Boolean(prev.inLatestRound || entry.inLatestRound),
+      lastPassed: newer.lastPassed ?? older.lastPassed,
+    })
+  }
+  return [...byId.values()]
+}
+
+/**
+ * Shared side-effect-free publish planner used by BOTH frontend preview and
+ * background Node engine (A3 / P1-08):
+ * - Deduplicates by stable identity and ranks with `comparePublishCandidates`.
+ * - Option 1 (user-approved): Confirmed-bad (`quality.status === 'rejected'`)
+ *   entries — including non-active favorites — are excluded from the eligible
+ *   publish set while preserving the user's favorite file & history.
+ * - Independent favorite quota:
+ *   - `favorites`: ALL eligible favorites (including offline favorites; NEVER truncated by `publishLimit`).
+ *   - `tested`: ONLY current-round passed entries up to `publishLimit` (historical entries never backfill).
+ *   - `combined`: ALL eligible favorites FIRST + up to `publishLimit` non-duplicate current-round passes.
+ * - Active exits outside `selected` (e.g. an active confirmed-bad favorite) are
+ *   returned in `activeProtectedExtras` so traffic is never silently disrupted.
+ */
+export function selectPublishPlan(input: PublishSelectionInput): PublishPlan {
+  const limit = Math.max(
+    1,
+    Math.min(100, Math.floor(input.conditions.publishLimit || 12)),
+  )
+  const deduped = deduplicateByIdentity(input.entries)
+  const activeSet = toUpperIdSet(input.activeProtectedIds) ?? new Set<string>()
+  const sourceSet = toUpperIdSet(input.availableSourceIds)
+
+  const explicitRoundIds = toUpperIdSet(input.currentRoundPassedIds)
+  const roundPassedIds =
+    explicitRoundIds ??
+    new Set(
+      deduped
+        .filter((e) => e.inLatestRound === true)
+        .map((e) => e.identity.trim().toUpperCase()),
+    )
+
+  const excludedRejectedFavorites = deduped
+    .filter((entry) => entry.favorite && entry.quality.status === 'rejected')
+    .sort(comparePublishCandidates)
+
+  const eligibleFavorites = deduped
+    .filter((entry) => entry.favorite && entry.quality.status !== 'rejected')
+    .sort(comparePublishCandidates)
+
+  const currentRoundPassed = deduped
+    .filter(
+      (entry) =>
+        entry.quality.status === 'passed' &&
+        roundPassedIds.has(entry.identity.trim().toUpperCase()),
+    )
+    .sort(comparePublishCandidates)
+
+  const hasSource = (entry: QualityNodeEntry) =>
+    !sourceSet || sourceSet.has(entry.identity.trim().toUpperCase())
+
+  const eligible: QualityNodeEntry[] = []
+  const favorites: QualityNodeEntry[] = []
+  const testedAdded: QualityNodeEntry[] = []
+  const missingSource: QualityNodeEntry[] = []
+
+  if (
+    input.conditions.publishMode === 'favorites' ||
+    input.conditions.publishMode === 'combined'
+  ) {
+    for (const entry of eligibleFavorites) {
+      eligible.push(entry)
+      if (hasSource(entry)) favorites.push(entry)
+      else missingSource.push(entry)
+    }
+  }
+
+  if (
+    input.conditions.publishMode === 'tested' ||
+    input.conditions.publishMode === 'combined'
+  ) {
+    const includedFavIds = new Set(
+      eligibleFavorites.map((entry) => entry.identity.trim().toUpperCase()),
+    )
+    for (const entry of currentRoundPassed) {
+      if (testedAdded.length >= limit) break
+      const id = entry.identity.trim().toUpperCase()
+      if (
+        input.conditions.publishMode === 'combined' &&
+        includedFavIds.has(id)
+      ) {
+        continue
+      }
+      eligible.push(entry)
+      if (hasSource(entry)) testedAdded.push(entry)
+      else missingSource.push(entry)
+    }
+  }
+
+  const selected = [...favorites, ...testedAdded]
+
+  const selectedIdSet = new Set(
+    selected.map((entry) => entry.identity.trim().toUpperCase()),
+  )
+  const activeProtectedExtras = deduped
+    .filter(
+      (entry) =>
+        activeSet.has(entry.identity.trim().toUpperCase()) &&
+        !selectedIdSet.has(entry.identity.trim().toUpperCase()),
+    )
+    .sort(comparePublishCandidates)
+
+  return {
+    eligible,
+    selected,
+    favorites,
+    testedAdded,
+    activeProtectedExtras,
+    missingSource,
+    excludedRejectedFavorites,
+    counts: {
+      favorites: favorites.length,
+      testedAdded: testedAdded.length,
+      totalEligible: eligible.length,
+      totalSelected: selected.length,
+      activeProtectedExtras: activeProtectedExtras.length,
+      missingSource: missingSource.length,
+      excludedRejectedFavorites: excludedRejectedFavorites.length,
+    },
+  }
+}
+
 export function selectPublishableEntries(
   entries: QualityNodeEntry[],
   conditions: ScreeningConditions,
+  options?: Omit<PublishSelectionInput, 'entries' | 'conditions'>,
 ): QualityNodeEntry[] {
-  const limit = Math.max(1, Math.min(100, Math.floor(conditions.publishLimit)))
-  const nonRejected = entries.filter(
-    (entry) => entry.quality.status !== 'rejected',
-  )
-
-  const favorites = nonRejected.filter((entry) => entry.favorite)
-  const testedPassed = nonRejected.filter(
-    (entry) => !entry.favorite && entry.quality.status === 'passed',
-  )
-
-  const rank = (a: QualityNodeEntry, b: QualityNodeEntry) => {
-    const onlineRank = (item: QualityNodeEntry) =>
-      item.liveStatus === 'online' ? 0 : item.liveStatus === 'offline' ? 2 : 1
-    return (
-      onlineRank(a) - onlineRank(b) ||
-      (a.quality.fraudScore ?? 101) - (b.quality.fraudScore ?? 101) ||
-      (b.quality.speedMbps ?? -1) - (a.quality.speedMbps ?? -1) ||
-      (a.quality.delayMs ?? Number.MAX_SAFE_INTEGER) -
-        (b.quality.delayMs ?? Number.MAX_SAFE_INTEGER)
-    )
-  }
-
-  favorites.sort(rank)
-  testedPassed.sort(rank)
-
-  if (conditions.publishMode === 'favorites') {
-    // Offline favorites stay published so the user's pinned nodes remain selectable/inspectable.
-    return favorites.slice(0, limit)
-  }
-  if (conditions.publishMode === 'tested') {
-    return nonRejected
-      .filter((entry) => entry.quality.status === 'passed')
-      .sort(rank)
-      .slice(0, limit)
-  }
-  // Combined mode keeps favorites first (including offline favorites) and fills remaining slots with passed nodes.
-  return [...favorites, ...testedPassed].slice(0, limit)
+  return selectPublishPlan({
+    entries,
+    conditions,
+    ...options,
+  }).selected
 }
 
 function mapArchivePatrolState(state: Check['state']): PatrolOutcome['state'] {
@@ -535,12 +895,15 @@ export function entriesFromArchive(
   conditions: ScreeningConditions,
   now = Date.now(),
 ): QualityNodeEntry[] {
-  const latestCheckByKey = new Map<string, Check>()
+  const checksByKey = new Map<string, Check[]>()
   for (const check of archive.checks) {
-    const existing = latestCheckByKey.get(check.key)
-    if (!existing || check.at > existing.at) {
-      latestCheckByKey.set(check.key, check)
-    }
+    if (check.state === 'pending') continue
+    const list = checksByKey.get(check.key) ?? []
+    list.push(check)
+    checksByKey.set(check.key, list)
+  }
+  for (const list of checksByKey.values()) {
+    list.sort((a, b) => a.at - b.at)
   }
 
   return archive.lines.map((line) => {
@@ -554,7 +917,9 @@ export function entriesFromArchive(
       source: protocol === 'https' ? 'urnetwork' : 'archive',
       favorite: line.favorite,
     })
+    entry.inLatestRound = Boolean(line.inLatestRound)
 
+    // 1. Apply last-passed screening facts first (never guessing `residential` from `measured`).
     const measuredAt = line.measured ? Date.parse(line.measured) : Number.NaN
     if (line.ip || line.risk !== null) {
       const screened = applyScreeningResult(
@@ -563,7 +928,7 @@ export function entriesFromArchive(
           exitIp: line.ip || null,
           location: line.location !== '—' ? line.location : undefined,
           fraudScore: line.risk,
-          residential: line.measured ? true : null,
+          residential: line.residential ?? null,
           speedMbps: line.speed,
           delayMs: line.delay,
         },
@@ -573,16 +938,46 @@ export function entriesFromArchive(
       entry = screened.entry
     }
 
-    const latestCheck = latestCheckByKey.get(line.key)
-    if (latestCheck && latestCheck.state !== 'pending') {
+    // 2. Apply latest quality evidence (may be a newer confirmed rejection or timeout/incomplete).
+    const ev = line.latestEvidence
+    if (ev) {
+      const evAt = ev.measured ? Date.parse(ev.measured) : Number.NaN
+      const isDistinctLater =
+        !Number.isFinite(measuredAt) ||
+        !Number.isFinite(evAt) ||
+        evAt > measuredAt ||
+        (evAt === measuredAt && ev.status !== 'Passed')
+      if (isDistinctLater) {
+        const latestScreened = applyScreeningResult(
+          entry,
+          {
+            exitIp: ev.ip || null,
+            location: line.location !== '—' ? line.location : undefined,
+            fraudScore: ev.risk,
+            residential: ev.residential,
+            speedMbps: ev.speed,
+            delayMs: ev.delay,
+          },
+          conditions,
+          Number.isFinite(evAt) ? evAt : now,
+        )
+        entry = latestScreened.entry
+      }
+    }
+
+    // 3. Replay patrol observations chronologically so offline -> ok -> ok
+    //    never falsely clears `recheck_needed` and late patrol checks never
+    //    overwrite newer screening evidence.
+    const checks = checksByKey.get(line.key) ?? []
+    for (const check of checks) {
       entry = recordPatrolOutcome(
         entry,
         {
-          state: mapArchivePatrolState(latestCheck.state),
-          ip: latestCheck.ip,
-          latencyMs: latestCheck.ms ?? null,
+          state: mapArchivePatrolState(check.state),
+          ip: check.ip,
+          latencyMs: check.ms ?? null,
         },
-        latestCheck.at,
+        check.at,
       )
     }
 

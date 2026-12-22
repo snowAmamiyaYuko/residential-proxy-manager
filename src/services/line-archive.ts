@@ -3,6 +3,17 @@ import { lineLocation } from '@/utils/line-location'
 type TextFiles = Map<string, () => Promise<string>>
 type ReadArchive = () => Promise<TextFiles>
 
+export interface QualityEvidence {
+  status: string
+  ip: string
+  risk: number | null
+  residential: boolean | null
+  speed: number | null
+  delay: number | null
+  measured: string
+  detail?: string
+}
+
 export interface LineRecord {
   key: string
   label: string
@@ -10,11 +21,13 @@ export interface LineRecord {
   ip: string
   protocol: string
   risk: number | null
+  residential?: boolean | null
   speed: number | null
   delay: number | null
   measured: string
   favorite: boolean
   inLatestRound?: boolean
+  latestEvidence?: QualityEvidence
 }
 export interface Check {
   key: string
@@ -234,7 +247,34 @@ function* csvRows(csv: string) {
 const metric = (value?: string) =>
   value?.trim() && Number.isFinite(Number(value)) ? Number(value) : null
 
-function passes(csv: string) {
+export function parseResidentialTriState(value?: string): boolean | null {
+  if (typeof value !== 'string') return null
+  const normalized = value.trim().toLowerCase()
+  if (normalized === 'true') return true
+  if (normalized === 'false') return false
+  return null
+}
+
+function parseCheckedAtMs(value?: string): number {
+  if (!value) return Number.NaN
+  const parsed = Date.parse(value)
+  return Number.isFinite(parsed) ? parsed : Number.NaN
+}
+
+function isNewerReportRow(
+  candidate: Record<string, string>,
+  existing: Record<string, string> | undefined,
+): boolean {
+  if (!existing) return true
+  const candTs = parseCheckedAtMs(candidate.CheckedAt)
+  const prevTs = parseCheckedAtMs(existing.CheckedAt)
+  if (Number.isFinite(candTs) && Number.isFinite(prevTs)) {
+    return candTs > prevTs
+  }
+  return false
+}
+
+function parseReport(csv: string) {
   const rows = csvRows(csv)
   const fields: string[] = rows.next().value ?? []
   if (
@@ -244,14 +284,22 @@ function passes(csv: string) {
   )
     throw new Error('Missing fields')
   const passed = new Map<string, Record<string, string>>()
+  const allRows = new Map<string, Record<string, string>>()
   for (const row of rows) {
     if (row.length !== fields.length) throw new Error('Incomplete report')
-    if (row[fields.indexOf('Status')] !== 'Passed') continue
     const entry = Object.fromEntries(fields.map((field, i) => [field, row[i]]))
-    if (entry.Profile && entry.ExitIP)
-      passed.set(entry.Profile.toUpperCase(), entry)
+    const id = entry.Profile?.trim().toUpperCase()
+    if (!id) continue
+    if (isNewerReportRow(entry, allRows.get(id))) {
+      allRows.set(id, entry)
+    }
+    if (entry.Status === 'Passed' && entry.ExitIP?.trim()) {
+      if (isNewerReportRow(entry, passed.get(id))) {
+        passed.set(id, entry)
+      }
+    }
   }
-  return passed
+  return { passed, allRows }
 }
 
 function parseHistory(text: string) {
@@ -313,6 +361,7 @@ export async function loadArchive(
     if (match) favorites.add(match[1])
   }
   const latest = new Map<string, Record<string, string>>()
+  const latestAny = new Map<string, Record<string, string>>()
   const latestRoundProfiles = new Set<string>()
   let latestRound: string | undefined
   let unreadable = 0
@@ -324,13 +373,17 @@ export async function loadArchive(
   for (const path of reportPaths) {
     try {
       const text = await files.get(path)!()
-      const roundPasses = passes(text)
+      const { passed: roundPasses, allRows } = parseReport(text)
       if (!latestRound && roundPasses.size > 0) {
         latestRound = path.split('/')[1]
         for (const id of roundPasses.keys()) latestRoundProfiles.add(id)
       }
-      for (const [id, pass] of roundPasses)
-        if (!latest.has(id)) latest.set(id, pass)
+      for (const [id, pass] of roundPasses) {
+        if (isNewerReportRow(pass, latest.get(id))) latest.set(id, pass)
+      }
+      for (const [id, row] of allRows) {
+        if (isNewerReportRow(row, latestAny.get(id))) latestAny.set(id, row)
+      }
     } catch {
       unreadable++
     }
@@ -343,28 +396,53 @@ export async function loadArchive(
       labelsById.set(profile.toUpperCase(), label)
   }
   // Unpublished passes have no stable label, but still belong in test history.
-  for (const profile of new Set([...labelsById.keys(), ...latest.keys()])) {
+  for (const profile of new Set([
+    ...labelsById.keys(),
+    ...latest.keys(),
+    ...latestAny.keys(),
+  ])) {
     const label = labelsById.get(profile) ?? profile
     const key = await labelKey(label)
     const pinned = favorites.has(key)
     const row = latest.get(profile)
+    const recentRow = latestAny.get(profile)
     if (!row && !pinned) continue
     if (pinned) matched.add(key)
     const location = row
       ? lineLocation(row.Country || '', row.Region || '', row.City || '')
-      : '—'
+      : recentRow
+        ? lineLocation(
+            recentRow.Country || '',
+            recentRow.Region || '',
+            recentRow.City || '',
+          )
+        : '—'
+    const latestEvidence: QualityEvidence | undefined = recentRow
+      ? {
+          status: recentRow.Status || '',
+          ip: recentRow.ExitIP?.trim() || '',
+          risk: metric(recentRow.FraudScore),
+          residential: parseResidentialTriState(recentRow.Residential),
+          speed: metric(recentRow.Mbps),
+          delay: metric(recentRow.DelayMs),
+          measured: recentRow.CheckedAt || '',
+          ...(recentRow.Detail ? { detail: recentRow.Detail } : {}),
+        }
+      : undefined
     lines.push({
       key,
       label,
       location,
-      ip: row?.ExitIP || '',
+      ip: row?.ExitIP?.trim() || '',
       protocol: profile.split(' ')[1] || '',
-      speed: metric(row?.Mbps),
       risk: metric(row?.FraudScore),
+      residential: row ? parseResidentialTriState(row.Residential) : null,
+      speed: metric(row?.Mbps),
       delay: metric(row?.DelayMs),
       measured: row?.CheckedAt || '',
       favorite: pinned,
       inLatestRound: latestRoundProfiles.has(profile),
+      ...(latestEvidence ? { latestEvidence } : {}),
     })
   }
   const history = files.get('patrol-history.json')

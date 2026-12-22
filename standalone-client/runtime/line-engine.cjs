@@ -278,6 +278,432 @@ function rememberPassCooldown(engineDir, profileId, label, now = Date.now()) {
   )
 }
 
+function clearPassCooldown(engineDir, profileId) {
+  const normalized = String(profileId || '').trim().toUpperCase()
+  if (!normalized) return false
+  const file = path.join(
+    engineDir,
+    'retest-cooldown',
+    `${sha256(normalized)}.json`,
+  )
+  if (!fs.existsSync(file)) return false
+  fs.rmSync(file, { force: true })
+  return true
+}
+
+function readQualityState(engineDir) {
+  const file = path.join(engineDir, 'quality-state.json')
+  const raw = readJsonSafe(file, null)
+  if (raw && typeof raw === 'object' && raw.entries && typeof raw.entries === 'object') {
+    return { version: 1, entries: raw.entries }
+  }
+  return { version: 1, entries: {} }
+}
+
+function writeQualityState(engineDir, state) {
+  const file = path.join(engineDir, 'quality-state.json')
+  atomicWrite(
+    file,
+    JSON.stringify(
+      { version: 1, entries: state?.entries || {} },
+      null,
+      2,
+    ),
+  )
+}
+
+function resolveNodeIdentity(node, labels = {}, qualityLib) {
+  const extracted = qualityLib?.extractNodeIdentity?.(node)
+  if (extracted?.identity) {
+    return {
+      identity: extracted.identity.toUpperCase(),
+      protocol: extracted.protocol,
+    }
+  }
+  const name = typeof node?.name === 'string' ? node.name.trim() : ''
+  if (name && labels && typeof labels === 'object') {
+    for (const [id, mapped] of Object.entries(labels)) {
+      if (mapped === name || id.toUpperCase() === name.toUpperCase()) {
+        const upper = id.toUpperCase()
+        return {
+          identity: upper,
+          protocol: upper.startsWith('HTTPS ') ? 'https' : 'openvpn',
+        }
+      }
+    }
+  }
+  if (/^(?:OVPN (?:TCP|UDP)|HTTPS) /i.test(name)) {
+    const upper = name.toUpperCase()
+    return {
+      identity: upper,
+      protocol: upper.startsWith('HTTPS ') ? 'https' : 'openvpn',
+    }
+  }
+  return {
+    identity: sha256(name).toUpperCase(),
+    protocol: node?.type === 'http' && node?.tls === true ? 'https' : 'openvpn',
+  }
+}
+
+function mapEnginePatrolState(state) {
+  if (state === 'ok' || state === 'recovered') return 'ok'
+  if (state === 'failed') return 'offline'
+  if (state === 'noIp') return 'no_ip'
+  return 'error'
+}
+
+/**
+ * Persists patrol observations into `quality-state.json` (A2 / P1-07) using
+ * `qualityLib.recordPatrolOutcome`. Whenever IP drift or offline recovery
+ * invalidates a prior cooldown, the on-disk cooldown file is also removed so
+ * restarts faithfully preserve re-screen eligibility.
+ */
+function syncPatrolQualityState({
+  engineDir,
+  nodes,
+  rows,
+  labels = {},
+  favoriteIds = new Set(),
+  now = Date.now(),
+  qualityLib,
+}) {
+  const state = readQualityState(engineDir)
+  const rowByKey = new Map()
+  for (const row of rows || []) {
+    if (row?.key) rowByKey.set(row.key, row)
+  }
+  const updatedIds = []
+  const clearedCooldownIds = []
+
+  for (const node of nodes || []) {
+    if (!node?.name) continue
+    const row = rowByKey.get(sha256(node.name))
+    if (!row || row.state === 'pending') continue
+    const { identity, protocol } = resolveNodeIdentity(node, labels, qualityLib)
+    const existing = state.entries[identity]
+    const baseEntry = existing
+      ? {
+          ...structuredClone(existing),
+          identity,
+          displayName: node.name || existing.displayName,
+          favorite: favoriteIds.has(identity),
+        }
+      : qualityLib.createQualityEntry({
+          identity,
+          protocol,
+          displayName: node.name,
+          source: protocol === 'https' ? 'urnetwork' : 'engine',
+          favorite: favoriteIds.has(identity),
+        })
+
+    const updated = qualityLib.recordPatrolOutcome(
+      baseEntry,
+      {
+        state: mapEnginePatrolState(row.state),
+        ip: row.ip,
+        latencyMs: Number.isFinite(row.ms) ? row.ms : null,
+      },
+      now,
+    )
+    state.entries[identity] = updated
+    updatedIds.push(identity)
+
+    if (!qualityLib.shouldSkipForCooldown(updated, now)) {
+      if (clearPassCooldown(engineDir, identity)) {
+        clearedCooldownIds.push(identity)
+      }
+    }
+  }
+
+  writeQualityState(engineDir, state)
+  return { state, updatedIds, clearedCooldownIds }
+}
+
+/**
+ * Persists ALL screening rows (`Passed`, `Filtered`, `Failed` / incomplete)
+ * into `quality-state.json` (A1 + A2) via `qualityLib.applyScreeningResult`.
+ * - New IP with incomplete quality immediately invalidates old score & cooldown.
+ * - Confirmed-bad favorites record `quality.status === 'rejected'` while their
+ *   `favorites/<hash>.json` file remains untouched (Option 1).
+ */
+function syncScreeningQualityState({
+  engineDir,
+  rows,
+  labels = {},
+  favoriteIds = new Set(),
+  conditions,
+  now = Date.now(),
+  qualityLib,
+}) {
+  const state = readQualityState(engineDir)
+  for (const row of rows || []) {
+    const identity = String(row?.Profile || '').trim().toUpperCase()
+    if (!identity) continue
+    const protocol = identity.startsWith('HTTPS ') ? 'https' : 'openvpn'
+    const existing = state.entries[identity]
+    const baseEntry = existing
+      ? {
+          ...structuredClone(existing),
+          identity,
+          displayName: labels[identity] || existing.displayName || row.Profile,
+          favorite: favoriteIds.has(identity),
+        }
+      : qualityLib.createQualityEntry({
+          identity,
+          protocol,
+          displayName: labels[identity] || row.Profile,
+          source: protocol === 'https' ? 'urnetwork' : 'engine',
+          favorite: favoriteIds.has(identity),
+        })
+
+    const parsedTs = row.CheckedAt ? Date.parse(row.CheckedAt) : Number.NaN
+    const rowNow = Number.isFinite(parsedTs) ? parsedTs : now
+    const location =
+      [row.Country, row.Region, row.City].filter(Boolean).join(' ') || undefined
+
+    const { entry: updated } = qualityLib.applyScreeningResult(
+      baseEntry,
+      {
+        exitIp: row.ExitIP ?? null,
+        location,
+        fraudScore: row.FraudScore ?? null,
+        residential: row.Residential ?? null,
+        speedMbps: Number.isFinite(row.Mbps) ? row.Mbps : null,
+        delayMs: Number.isFinite(row.DelayMs) ? row.DelayMs : null,
+      },
+      conditions,
+      rowNow,
+    )
+    state.entries[identity] = updated
+
+    if (!qualityLib.shouldSkipForCooldown(updated, now)) {
+      clearPassCooldown(engineDir, identity)
+    }
+  }
+  writeQualityState(engineDir, state)
+  return { state }
+}
+
+/**
+ * Selects screening candidates respecting persisted `quality-state.json`
+ * re-screen markers (IP drift / offline recovery) AND 30-day cooldowns (A2).
+ */
+function planScreeningCandidates({
+  cached,
+  favoriteIds = new Set(),
+  cooldowns = new Set(),
+  qualityState,
+  now = Date.now(),
+  qualityLib,
+}) {
+  const toTest = []
+  const skippedByCooldown = []
+  const recheckForced = []
+  const entries = qualityState?.entries || {}
+
+  for (const item of cached || []) {
+    const id = String(item?.node?.name || '').trim().toUpperCase()
+    if (!id) continue
+    if (favoriteIds.has(id)) {
+      toTest.push(item.node)
+      continue
+    }
+    const existing = entries[id]
+    if (existing) {
+      const candidate = { ...existing, favorite: false }
+      if (
+        candidate.liveStatus === 'recheck_needed' ||
+        candidate.recheckReason ||
+        candidate.quality?.status === 'invalidated_by_ip_change'
+      ) {
+        recheckForced.push(id)
+        toTest.push(item.node)
+        continue
+      }
+      if (candidate.cooldownUntil === undefined && cooldowns.has(id)) {
+        candidate.cooldownUntil = now + COOLDOWN_MS
+      }
+      if (qualityLib.shouldSkipForCooldown(candidate, now)) {
+        skippedByCooldown.push(id)
+        continue
+      }
+      toTest.push(item.node)
+      continue
+    }
+    if (cooldowns.has(id)) {
+      skippedByCooldown.push(id)
+      continue
+    }
+    toTest.push(item.node)
+  }
+
+  return { toTest, skippedByCooldown, recheckForced }
+}
+
+function getExcludedFavoriteKeysFromQualityState({
+  favorites,
+  labels = {},
+  qualityState,
+  qualityLib,
+}) {
+  const excluded = new Set()
+  const entries = qualityState?.entries || {}
+  for (const fav of favorites || []) {
+    if (!fav?.name) continue
+    const { identity } = resolveNodeIdentity(fav, labels, qualityLib)
+    if (entries[identity]?.quality?.status === 'rejected') {
+      excluded.add(sha256(fav.name))
+    }
+  }
+  return excluded
+}
+
+/**
+ * Builds the Node engine publish payload using the EXACT shared
+ * `qualityLib.selectPublishPlan` used by frontend preview (A3 / P1-08).
+ */
+function buildEnginePublishPlan({
+  latestFavorites,
+  passedRows,
+  byProfileId,
+  labels = {},
+  qualityState,
+  conditions,
+  activeProtectedNames = [],
+  now = Date.now(),
+  qualityLib,
+}) {
+  const stateEntries = qualityState?.entries || {}
+  const entryById = new Map()
+  const sourceById = new Map()
+  const nameToIdentity = new Map()
+
+  for (const fav of latestFavorites || []) {
+    if (!fav?.name) continue
+    const { identity, protocol } = resolveNodeIdentity(fav, labels, qualityLib)
+    const existing = stateEntries[identity]
+    const entry = existing
+      ? {
+          ...structuredClone(existing),
+          identity,
+          displayName: fav.name,
+          favorite: true,
+        }
+      : qualityLib.createQualityEntry({
+          identity,
+          protocol,
+          displayName: fav.name,
+          source: protocol === 'https' ? 'urnetwork' : 'engine',
+          favorite: true,
+        })
+    entryById.set(identity, entry)
+    sourceById.set(identity, {
+      node: fav,
+      ref: {
+        name: fav.name,
+        sourceKind: 'favorite',
+        refKey: sha256(fav.name),
+      },
+    })
+    nameToIdentity.set(fav.name, identity)
+  }
+
+  const currentRoundPassedIds = new Set()
+  for (const row of passedRows || []) {
+    const identity = String(row?.Profile || '').trim().toUpperCase()
+    if (!identity) continue
+    const name = labels[identity] || formatDisplayLabel(row)
+    currentRoundPassedIds.add(identity)
+
+    let entry = entryById.get(identity)
+    if (!entry && stateEntries[identity]) {
+      entry = {
+        ...structuredClone(stateEntries[identity]),
+        identity,
+        displayName: name,
+      }
+    }
+    if (!entry) {
+      const protocol = identity.startsWith('HTTPS ') ? 'https' : 'openvpn'
+      const created = qualityLib.createQualityEntry({
+        identity,
+        protocol,
+        displayName: name,
+        source: protocol === 'https' ? 'urnetwork' : 'engine',
+        favorite: false,
+      })
+      const parsedTs = row.CheckedAt ? Date.parse(row.CheckedAt) : Number.NaN
+      entry = qualityLib.applyScreeningResult(
+        created,
+        {
+          exitIp: row.ExitIP ?? null,
+          fraudScore: row.FraudScore ?? null,
+          residential: row.Residential ?? null,
+          speedMbps: Number.isFinite(row.Mbps) ? row.Mbps : null,
+          delayMs: Number.isFinite(row.DelayMs) ? row.DelayMs : null,
+        },
+        conditions,
+        Number.isFinite(parsedTs) ? parsedTs : now,
+      ).entry
+    }
+    entry.inLatestRound = true
+    if (!entry.favorite) entry.displayName = name
+    entryById.set(identity, entry)
+    nameToIdentity.set(name, identity)
+
+    const item = byProfileId?.get?.(identity)
+    if (item && !sourceById.has(identity)) {
+      sourceById.set(identity, {
+        node: { ...item.node, name },
+        ref: {
+          name,
+          sourceKind: 'candidate',
+          refFile: path.basename(item.fullPath),
+        },
+      })
+    }
+  }
+
+  const activeProtectedIds = new Set()
+  for (const activeName of activeProtectedNames || []) {
+    if (!activeName) continue
+    const mapped =
+      nameToIdentity.get(activeName) ||
+      resolveNodeIdentity({ name: activeName }, labels, qualityLib).identity
+    if (mapped) activeProtectedIds.add(mapped)
+  }
+
+  const plan = qualityLib.selectPublishPlan({
+    entries: [...entryById.values()],
+    conditions,
+    currentRoundPassedIds,
+    activeProtectedIds,
+    availableSourceIds: new Set(sourceById.keys()),
+  })
+
+  const publishExits = []
+  const publishRefs = []
+  const seenNames = new Set()
+  for (const entry of plan.selected) {
+    const src = sourceById.get(entry.identity.trim().toUpperCase())
+    if (!src || !src.node?.name || seenNames.has(src.node.name)) continue
+    seenNames.add(src.node.name)
+    publishExits.push(src.node)
+    if (src.ref) publishRefs.push(src.ref)
+  }
+
+  const excludedFavoriteKeys = new Set(
+    plan.excludedRejectedFavorites.map((entry) => sha256(entry.displayName)),
+  )
+
+  return {
+    plan,
+    publishExits,
+    publishRefs,
+    excludedFavoriteKeys,
+  }
+}
+
 function formatDisplayLabel(row) {
   const parts = String(row.Profile || '').split(' ')
   const proto = parts[1] || 'TCP'
@@ -811,6 +1237,21 @@ function createLineEngine({
             history: [entry, ...prior.slice(0, 47)],
           }),
         )
+        const patrolLabels = readJsonSafe(labelsFile, {})
+        const patrolFavoriteIds = new Set(
+          readFavoriteNodes(engineDir).map(
+            (fav) => resolveNodeIdentity(fav, patrolLabels, qualityLib).identity,
+          ),
+        )
+        syncPatrolQualityState({
+          engineDir,
+          nodes,
+          rows,
+          labels: patrolLabels,
+          favoriteIds: patrolFavoriteIds,
+          now: entry.at,
+          qualityLib,
+        })
         patrolState.lastAt = entry.at
         patrolState.lastIssue = issue
         writeLog(
@@ -1074,22 +1515,31 @@ function createLineEngine({
         }
 
         const favorites = readFavoriteNodes(engineDir)
+        const preScreenLabels = readJsonSafe(labelsFile, {})
         const favIds = new Set(
           favorites
-            .map((n) => qualityLib.extractNodeIdentity(n)?.identity)
+            .map(
+              (n) =>
+                resolveNodeIdentity(n, preScreenLabels, qualityLib).identity,
+            )
             .filter(Boolean),
         )
         const cooldowns = readActiveCooldowns(engineDir)
+        const qualityStateBefore = readQualityState(engineDir)
         const cached = loadCachedOvpnCandidates(profilesDir)
 
-        const toTest = []
         const byProfileId = new Map()
         for (const item of cached) {
-          const id = item.node.name.toUpperCase()
-          byProfileId.set(id, item)
-          if (!favIds.has(id) && cooldowns.has(id)) continue
-          toTest.push(item.node)
+          byProfileId.set(item.node.name.toUpperCase(), item)
         }
+        const { toTest } = planScreeningCandidates({
+          cached,
+          favoriteIds: favIds,
+          cooldowns,
+          qualityState: qualityStateBefore,
+          now: Date.now(),
+          qualityLib,
+        })
         const limited =
           cond.maxProfiles > 0 ? toTest.slice(0, cond.maxProfiles) : toTest
 
@@ -1145,7 +1595,7 @@ function createLineEngine({
         const latestFavorites = readFavoriteNodes(engineDir)
         const latestFavIds = new Set(
           latestFavorites
-            .map((n) => qualityLib.extractNodeIdentity(n)?.identity?.toUpperCase())
+            .map((n) => resolveNodeIdentity(n, labels, qualityLib).identity)
             .filter(Boolean),
         )
         const autoFavorite = cond.favoriteMode === 'auto'
@@ -1169,10 +1619,7 @@ function createLineEngine({
               latestFavorites.push(savedNode)
               latestFavIds.add(id)
             }
-            fs.rmSync(
-              path.join(engineDir, 'retest-cooldown', `${sha256(id)}.json`),
-              { force: true },
-            )
+            clearPassCooldown(engineDir, id)
           } else if (!latestFavIds.has(id)) {
             // Manual mode (default): freeze passed non-favorites for 30 days until manually favorited
             rememberPassCooldown(engineDir, id, finalLabel)
@@ -1180,58 +1627,34 @@ function createLineEngine({
         }
         atomicWrite(labelsFile, JSON.stringify(labels, null, 2))
 
-        // Build publishable exit nodes & lightweight non-secret refs:
-        // - Always keep ALL favorites intact (never drop a favorite due to publishLimit)
-        // - Add up to publishLimit newly passed non-favorite nodes in tested/combined modes
-        const limit = Math.max(
-          1,
-          Math.min(100, Number(cond.publishLimit || 12)),
-        )
-        const publishExits = []
-        const publishRefs = []
-        const seenNames = new Set()
-        const pushExit = (node, ref) => {
-          if (!node || !node.name || seenNames.has(node.name)) return false
-          seenNames.add(node.name)
-          publishExits.push(node)
-          if (ref) publishRefs.push(ref)
-          return true
-        }
+        // Persist ALL screening evidence (Passed / Filtered / incomplete Failed)
+        // into `quality-state.json` before building the unified publish plan (A1 + A2).
+        const screenFinishedAt = Date.now()
+        const { state: qualityStateAfter } = syncScreeningQualityState({
+          engineDir,
+          rows,
+          labels,
+          favoriteIds: latestFavIds,
+          conditions: cond,
+          now: screenFinishedAt,
+          qualityLib,
+        })
 
-        if (
-          cond.publishMode === 'favorites' ||
-          cond.publishMode === 'combined'
-        ) {
-          for (const fav of latestFavorites) {
-            pushExit(fav, {
-              name: fav.name,
-              sourceKind: 'favorite',
-              refKey: sha256(fav.name),
-            })
-          }
-        }
-        let addedTested = 0
-        if (cond.publishMode === 'tested' || cond.publishMode === 'combined') {
-          for (const row of passedRows) {
-            if (addedTested >= limit) break
-            const id = row.Profile.toUpperCase()
-            const item = byProfileId.get(id)
-            if (!item) continue
-            const name = labels[id] || formatDisplayLabel(row)
-            if (
-              pushExit(
-                { ...item.node, name },
-                {
-                  name,
-                  sourceKind: 'candidate',
-                  refFile: path.basename(item.fullPath),
-                },
-              )
-            ) {
-              addedTested++
-            }
-          }
-        }
+        // Build publishable exit nodes & lightweight non-secret refs using the
+        // EXACT shared `qualityLib.selectPublishPlan` (A3 / P1-08):
+        // - Independent favorite quota (all eligible favorites + up to publishLimit new passes)
+        // - Option 1: confirmed-bad favorites exit the publish set while favorite JSON stays intact
+        const { publishExits, publishRefs, excludedFavoriteKeys } =
+          buildEnginePublishPlan({
+            latestFavorites,
+            passedRows,
+            byProfileId,
+            labels,
+            qualityState: qualityStateAfter,
+            conditions: cond,
+            now: screenFinishedAt,
+            qualityLib,
+          })
 
         const passedKeys = passedRows.map((row) => {
           const id = row.Profile.toUpperCase()
@@ -1240,12 +1663,16 @@ function createLineEngine({
         screenState.passedKeys = passedKeys
 
         // Stage & commit publish FIRST; only prune confirmed-bad cache files AFTER publish settles.
-        if (publishExits.length > 0 && typeof onPublishExits === 'function') {
+        const shouldPublish =
+          publishExits.length > 0 ||
+          (cond.publishMode !== 'tested' && excludedFavoriteKeys.size > 0)
+        if (shouldPublish && typeof onPublishExits === 'function') {
           const pubOutcome = await onPublishExits({
             baseline: publishBaseline,
             refs: publishRefs,
             exits: publishExits,
             publishMode: cond.publishMode,
+            excludedFavoriteKeys,
           })
           if (pubOutcome && typeof pubOutcome === 'object') {
             screenState.published = Number(pubOutcome.published || 0)
@@ -1420,6 +1847,16 @@ function createLineEngine({
       } else {
         fs.rmSync(favFile, { force: true })
       }
+      // Keep quality-state.json favorite flag in sync on unfavorite
+      const qState = readQualityState(engineDir)
+      let qChanged = false
+      for (const entry of Object.values(qState.entries)) {
+        if (entry?.displayName && sha256(entry.displayName) === hash) {
+          entry.favorite = false
+          qChanged = true
+        }
+      }
+      if (qChanged) writeQualityState(engineDir, qState)
       writeLog(
         'INFO',
         `Removed favorite line (${hash.slice(0, 8)}, synced=${synced}, keptForActiveChain=${keptForActiveChain}${skipped ? `, skipped=${skipped}` : ''}).`,
@@ -1490,10 +1927,14 @@ function createLineEngine({
         labels[profileKey] = cleanLabel
         atomicWrite(labelsFile, JSON.stringify(labels, null, 2))
       }
-      fs.rmSync(
-        path.join(engineDir, 'retest-cooldown', `${sha256(profileKey)}.json`),
-        { force: true },
-      )
+      clearPassCooldown(engineDir, profileKey)
+      // Keep quality-state.json favorite flag in sync & thaw any non-favorite cooldown
+      const qState = readQualityState(engineDir)
+      if (qState.entries[profileKey]) {
+        qState.entries[profileKey].favorite = true
+        qState.entries[profileKey].cooldownUntil = undefined
+        writeQualityState(engineDir, qState)
+      }
     }
 
     let synced = true
@@ -1626,4 +2067,12 @@ module.exports = {
   createLineEngine,
   combinePatrolObservation,
   seedEngineDirFromPredecessor,
+  readQualityState,
+  writeQualityState,
+  resolveNodeIdentity,
+  syncPatrolQualityState,
+  syncScreeningQualityState,
+  planScreeningCandidates,
+  getExcludedFavoriteKeysFromQualityState,
+  buildEnginePublishPlan,
 }

@@ -2198,11 +2198,17 @@ async function startDesktopClient(options = {}) {
       profilePublisher.verifyBaseline(baseline),
     getReferencedCandidateFiles: () =>
       profilePublisher.getReferencedCandidateFiles(),
-    onPublishExits: async ({ baseline, refs, publishMode }) =>
+    onPublishExits: async ({
+      baseline,
+      refs,
+      publishMode,
+      excludedFavoriteKeys,
+    }) =>
       profilePublisher.publishOverlay({
         baseline,
         refs,
         publishMode,
+        excludedFavoriteKeys,
       }),
     onAddFavoriteAtomic: async ({ refKey, node, ref, targetUid }) =>
       profilePublisher.addFavoriteAtomic({ refKey, node, ref, targetUid }),

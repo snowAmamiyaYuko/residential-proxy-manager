@@ -512,6 +512,7 @@ export interface TranslationResources {
           saveFailed: string
           saveProfile: string
           selectProfile: string
+          statExcludedBadFav: string
           statOfflineFav: string
           statPrune: string
           statPublishable: string

@@ -113,6 +113,7 @@ function createProfilePublisher({
   readBaseProfileYaml,
   getProtectedActiveNodeNames,
   getActiveChainNodeNames,
+  getExcludedFavoriteKeys,
   reloadCoreConfig,
   runSerialized = (fn) => fn(),
   writeManifestJson = atomicWriteJson,
@@ -437,6 +438,7 @@ function createProfilePublisher({
     refs,
     publishMode = 'combined',
     mergeLatestFavorites = publishMode !== 'tested',
+    excludedFavoriteKeys,
     isAutoPublish = true,
   }) {
     return runSerialized(async () => {
@@ -457,6 +459,18 @@ function createProfilePublisher({
       const currentBaseYaml = readBaseProfileYaml(targetUid)
       const currentFingerprint = sha256Text(currentBaseYaml)
       const protectedNodes = await collectProtectedNodeNames(targetUid)
+      const excludedFavKeySet = new Set()
+      if (excludedFavoriteKeys) {
+        for (const k of excludedFavoriteKeys) {
+          if (typeof k === 'string' && k) excludedFavKeySet.add(path.basename(k))
+        }
+      } else if (typeof getExcludedFavoriteKeys === 'function') {
+        const dynamicKeys = await getExcludedFavoriteKeys()
+        for (const k of dynamicKeys || []) {
+          if (typeof k === 'string' && k) excludedFavKeySet.add(path.basename(k))
+        }
+      }
+
       const prevEntry = manifest.byProfile[targetUid]
       const nextRefs = []
       const seen = new Set()
@@ -470,6 +484,7 @@ function createProfilePublisher({
 
       if (mergeLatestFavorites) {
         for (const favRef of listCurrentDiskFavoriteRefs()) {
+          if (favRef?.refKey && excludedFavKeySet.has(favRef.refKey)) continue
           pushRef(favRef)
         }
       }

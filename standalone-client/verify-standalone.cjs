@@ -11,7 +11,15 @@ const {
   parseOvpnToMihomoNode,
   parseVpnGateCsv,
 } = require('./runtime/ovpn-feed.cjs')
-const { combinePatrolObservation } = require('./runtime/line-engine.cjs')
+const { pathToFileURL } = require('node:url')
+const {
+  buildEnginePublishPlan,
+  combinePatrolObservation,
+  planScreeningCandidates,
+  readQualityState,
+  syncPatrolQualityState,
+  syncScreeningQualityState,
+} = require('./runtime/line-engine.cjs')
 const {
   applyProxyChainsToConfig,
   detectLegacyUnselectedChains,
@@ -1802,6 +1810,398 @@ const yaml = require('js-yaml')
     } finally {
       await r5App.shutdown()
     }
+
+    // Batch A (A1 / A2 / A3) Node engine + publisher integration verification:
+    // Verify REAL line-engine.cjs functions + profile-publisher.cjs against
+    // the EXACT same shared quality-library.ts used by frontend preview.
+    const qualityLib = await import(
+      pathToFileURL(
+        path.resolve(__dirname, '..', 'src', 'services', 'quality-library.ts'),
+      ).href
+    )
+    const batchADir = path.join(tmpRoot, 'batch-a-engine')
+    fs.mkdirSync(path.join(batchADir, 'favorites'), { recursive: true })
+    fs.mkdirSync(path.join(batchADir, 'profiles'), { recursive: true })
+    fs.mkdirSync(path.join(batchADir, 'retest-cooldown'), { recursive: true })
+
+    const batchACond = {
+      ...qualityLib.createDefaultScreeningConditions(),
+      publishMode: 'combined',
+      publishLimit: 12,
+    }
+    const tBatch = 1_760_000_000_000
+
+    // (A2) Non-favorite passes -> enters 30d cooldown -> patrol observes IP change & offline->ok->ok
+    //      -> survives reload of quality-state.json -> cooldown file deleted & re-screen unblocked!
+    const a2Id = 'OVPN TCP 198.51.100.77:1194 AA223344'
+    const a2Label = 'OVPN TCP | 60.0 Mbps / 80 ms | 住宅·风险2 | JP Tokyo | 203.0.113.77 | AA223344'
+    const a2Labels = { [a2Id]: a2Label }
+    const a2Node = {
+      name: a2Id,
+      type: 'openvpn',
+      server: '198.51.100.77',
+      port: 1194,
+      proto: 'tcp',
+    }
+    syncScreeningQualityState({
+      engineDir: batchADir,
+      rows: [
+        {
+          Profile: a2Id,
+          Status: 'Passed',
+          ExitIP: '203.0.113.77',
+          FraudScore: 2,
+          Residential: true,
+          Mbps: 60,
+          DelayMs: 80,
+          CheckedAt: new Date(tBatch).toISOString(),
+        },
+      ],
+      labels: a2Labels,
+      favoriteIds: new Set(),
+      conditions: batchACond,
+      now: tBatch,
+      qualityLib,
+    })
+    const a2CooldownPath = path.join(
+      batchADir,
+      'retest-cooldown',
+      `${sha256Text(a2Id)}.json`,
+    )
+    fs.writeFileSync(
+      a2CooldownPath,
+      JSON.stringify({
+        profile: a2Id,
+        until: tBatch + 30 * 24 * 60 * 60 * 1000,
+        label: a2Label,
+      }),
+      'utf8',
+    )
+
+    // Before patrol drift: candidate is skipped by cooldown
+    const planBeforeDrift = planScreeningCandidates({
+      cached: [{ node: a2Node, fullPath: path.join(batchADir, 'profiles', 'a2.ovpn') }],
+      favoriteIds: new Set(),
+      cooldowns: new Set([a2Id]),
+      qualityState: readQualityState(batchADir),
+      now: tBatch + 10_000,
+      qualityLib,
+    })
+    assert.equal(planBeforeDrift.toTest.length, 0)
+    assert.deepEqual(planBeforeDrift.skippedByCooldown, [a2Id])
+
+    // Patrol observes exit IP drift -> invalidates score, deletes cooldown file, persists quality-state.json
+    const patrolRes = syncPatrolQualityState({
+      engineDir: batchADir,
+      nodes: [{ ...a2Node, name: a2Label }],
+      rows: [{ key: sha256Text(a2Label), state: 'ok', ip: '203.0.113.200', ms: 95 }],
+      labels: a2Labels,
+      favoriteIds: new Set(),
+      now: tBatch + 60_000,
+      qualityLib,
+    })
+    assert.deepEqual(patrolRes.clearedCooldownIds, [a2Id])
+    assert.equal(
+      fs.existsSync(a2CooldownPath),
+      false,
+      'IP drift during patrol must remove on-disk cooldown file',
+    )
+
+    // Re-read quality-state.json fresh (simulating process restart) -> must force re-screen!
+    const reloadedStateAfterDrift = readQualityState(batchADir)
+    assert.equal(
+      reloadedStateAfterDrift.entries[a2Id].quality.status,
+      'invalidated_by_ip_change',
+    )
+    const planAfterRestart = planScreeningCandidates({
+      cached: [{ node: a2Node, fullPath: path.join(batchADir, 'profiles', 'a2.ovpn') }],
+      favoriteIds: new Set(),
+      cooldowns: new Set([a2Id]), // even if a stale cooldown set was passed, quality-state recheck wins
+      qualityState: reloadedStateAfterDrift,
+      now: tBatch + 70_000,
+      qualityLib,
+    })
+    assert.equal(planAfterRestart.toTest.length, 1)
+    assert.deepEqual(planAfterRestart.recheckForced, [a2Id])
+
+    // Offline -> 2 consecutive plain patrol ok's must STILL require full re-screen across restarts
+    const a2RecId = 'OVPN TCP 198.51.100.78:1194 BB223344'
+    const a2RecLabel = 'OVPN TCP | 55.0 Mbps / 85 ms | 住宅·风险1 | JP Osaka | 203.0.113.78 | BB223344'
+    const a2RecNode = {
+      name: a2RecLabel,
+      type: 'openvpn',
+      server: '198.51.100.78',
+      port: 1194,
+      proto: 'tcp',
+    }
+    syncScreeningQualityState({
+      engineDir: batchADir,
+      rows: [
+        {
+          Profile: a2RecId,
+          Status: 'Passed',
+          ExitIP: '203.0.113.78',
+          FraudScore: 1,
+          Residential: true,
+          Mbps: 55,
+          DelayMs: 85,
+          CheckedAt: new Date(tBatch).toISOString(),
+        },
+      ],
+      labels: { [a2RecId]: a2RecLabel },
+      favoriteIds: new Set(),
+      conditions: batchACond,
+      now: tBatch,
+      qualityLib,
+    })
+    syncPatrolQualityState({
+      engineDir: batchADir,
+      nodes: [a2RecNode],
+      rows: [{ key: sha256Text(a2RecLabel), state: 'failed' }],
+      labels: { [a2RecId]: a2RecLabel },
+      favoriteIds: new Set(),
+      now: tBatch + 10_000,
+      qualityLib,
+    })
+    syncPatrolQualityState({
+      engineDir: batchADir,
+      nodes: [a2RecNode],
+      rows: [{ key: sha256Text(a2RecLabel), state: 'ok', ip: '203.0.113.78', ms: 88 }],
+      labels: { [a2RecId]: a2RecLabel },
+      favoriteIds: new Set(),
+      now: tBatch + 20_000,
+      qualityLib,
+    })
+    syncPatrolQualityState({
+      engineDir: batchADir,
+      nodes: [a2RecNode],
+      rows: [{ key: sha256Text(a2RecLabel), state: 'ok', ip: '203.0.113.78', ms: 84 }],
+      labels: { [a2RecId]: a2RecLabel },
+      favoriteIds: new Set(),
+      now: tBatch + 30_000,
+      qualityLib,
+    })
+    const recPersisted = readQualityState(batchADir).entries[a2RecId]
+    assert.equal(recPersisted.liveStatus, 'recheck_needed')
+    assert.equal(recPersisted.recheckReason, 'recovered_from_offline')
+
+    // (A3) Engine vs Frontend preview parity + Option 1 confirmed-bad favorite handling
+    const pubDir = path.join(tmpRoot, 'batch-a-pub')
+    fs.mkdirSync(path.join(pubDir, 'favorites'), { recursive: true })
+    fs.mkdirSync(path.join(pubDir, 'profiles'), { recursive: true })
+    const pubLabels = {}
+    const pubFavNodes = []
+    const pubFavIds = new Set()
+    const pubRows = []
+    const byProfileId = new Map()
+
+    // 13 retainable favorites (including 2 offline) + 1 confirmed-bad non-active fav + 1 confirmed-bad active fav
+    for (let i = 1; i <= 15; i++) {
+      const id = `OVPN TCP 198.51.110.${i}:1194 FA0000${String(i).padStart(2, '0')}`
+      const name = `OVPN TCP | ${60 - i}.0 Mbps | JP Tokyo | 203.0.113.${i} | FA0000${String(i).padStart(2, '0')}`
+      pubLabels[id] = name
+      pubFavIds.add(id)
+      const favNode = {
+        name,
+        type: 'openvpn',
+        server: `198.51.110.${i}`,
+        port: 1194,
+        proto: 'tcp',
+      }
+      pubFavNodes.push(favNode)
+      fs.writeFileSync(
+        path.join(pubDir, 'favorites', `${sha256Text(name)}.json`),
+        JSON.stringify(favNode, null, 2),
+        'utf8',
+      )
+      const isBad = i >= 14
+      pubRows.push({
+        Profile: id,
+        Status: isBad ? 'Filtered' : 'Passed',
+        ExitIP: `203.0.113.${i}`,
+        FraudScore: isBad ? 88 : (i % 4),
+        Residential: !isBad,
+        Mbps: isBad ? null : 60 - i,
+        DelayMs: 90 + i,
+        CheckedAt: new Date(tBatch).toISOString(),
+      })
+    }
+    // 14 current-round newly passed non-favorites
+    const currentRoundNewPassedRows = []
+    for (let i = 1; i <= 14; i++) {
+      const digest8 = `EE0000${String(i).padStart(2, '0')}`
+      const id = `OVPN TCP 198.51.120.${i}:1194 ${digest8}`
+      const name = `OVPN TCP | ${75 - i}.0 Mbps | JP Osaka | 203.0.114.${i} | ${digest8}`
+      pubLabels[id] = name
+      const fileName = `198.51.120.${i}-1194-tcp-client-${digest8}00000000.ovpn`
+      const fullPath = path.join(pubDir, 'profiles', fileName)
+      fs.writeFileSync(
+        fullPath,
+        fakeOvpn
+          .replace('proto tcp', 'proto tcp-client')
+          .replace('198.51.100.42', `198.51.120.${i}`),
+        'utf8',
+      )
+      const candNode = {
+        name: id,
+        type: 'openvpn',
+        server: `198.51.120.${i}`,
+        port: 1194,
+        proto: 'tcp',
+      }
+      byProfileId.set(id, { node: candNode, fullPath })
+      const row = {
+        Profile: id,
+        Status: 'Passed',
+        ExitIP: `203.0.114.${i}`,
+        FraudScore: i % 3,
+        Residential: true,
+        Mbps: 75 - i,
+        DelayMs: 80 + i,
+        CheckedAt: new Date(tBatch).toISOString(),
+      }
+      pubRows.push(row)
+      currentRoundNewPassedRows.push(row)
+    }
+
+    syncScreeningQualityState({
+      engineDir: pubDir,
+      rows: pubRows,
+      labels: pubLabels,
+      favoriteIds: pubFavIds,
+      conditions: batchACond,
+      now: tBatch,
+      qualityLib,
+    })
+    // Mark favorites #12 and #13 as offline via patrol
+    syncPatrolQualityState({
+      engineDir: pubDir,
+      nodes: [pubFavNodes[11], pubFavNodes[12]],
+      rows: [
+        { key: sha256Text(pubFavNodes[11].name), state: 'failed' },
+        { key: sha256Text(pubFavNodes[12].name), state: 'failed' },
+      ],
+      labels: pubLabels,
+      favoriteIds: pubFavIds,
+      now: tBatch + 5_000,
+      qualityLib,
+    })
+
+    const pubQualityState = readQualityState(pubDir)
+    const badInactiveFavName = pubFavNodes[13].name
+    const badActiveFavName = pubFavNodes[14].name
+
+    for (const [mode, expectedCount] of [
+      ['combined', 25], // 13 eligible favs (incl. 2 offline) + 12 current-round new passes
+      ['favorites', 13], // ALL 13 eligible favs, NOT truncated to 12
+      ['tested', 12], // ONLY 12 current-round passes
+    ]) {
+      const modeCond = { ...batchACond, publishMode: mode, publishLimit: 12 }
+      const engineRes = buildEnginePublishPlan({
+        latestFavorites: pubFavNodes,
+        passedRows: currentRoundNewPassedRows,
+        byProfileId,
+        labels: pubLabels,
+        qualityState: pubQualityState,
+        conditions: modeCond,
+        activeProtectedNames: [badActiveFavName],
+        now: tBatch + 10_000,
+        qualityLib,
+      })
+      assert.equal(
+        engineRes.publishRefs.length,
+        expectedCount,
+        `Engine publishRefs length for mode=${mode} must equal ${expectedCount}`,
+      )
+      assert.equal(
+        engineRes.plan.counts.excludedRejectedFavorites,
+        2,
+        'Both confirmed-bad favorites must be flagged as excludedRejectedFavorites',
+      )
+      assert.equal(
+        engineRes.publishRefs.some(
+          (r) => r.name === badInactiveFavName || r.name === badActiveFavName,
+        ),
+        false,
+        'Confirmed-bad favorites must not enter eligible publishRefs',
+      )
+    }
+
+    // Verify profilePublisher Option 1:
+    // - mergeLatestFavorites=true MUST NOT merge back non-active confirmed-bad favorite
+    // - active confirmed-bad favorite (already in overlay + active in Mihomo) MUST stay protected!
+    // - both favorite JSON files MUST remain untouched on disk!
+    const combinedEngine = buildEnginePublishPlan({
+      latestFavorites: pubFavNodes,
+      passedRows: currentRoundNewPassedRows,
+      byProfileId,
+      labels: pubLabels,
+      qualityState: pubQualityState,
+      conditions: { ...batchACond, publishMode: 'combined', publishLimit: 12 },
+      activeProtectedNames: [badActiveFavName],
+      now: tBatch + 10_000,
+      qualityLib,
+    })
+    const opt1Pub = createProfilePublisher({
+      engineDir: pubDir,
+      composerLib: {
+        composeChainProfile: (b) => ({ yaml: yaml.dump(b) }),
+        parseProfileYaml: (t) => yaml.load(t),
+      },
+      getCurrentUid: () => 'p-opt1',
+      readBaseProfileYaml: () => 'proxies: []\n',
+      getProtectedActiveNodeNames: async () => [badActiveFavName],
+      reloadCoreConfig: async () => {},
+    })
+    // Seed previous overlay containing the active bad favorite
+    await opt1Pub.publishOverlay({
+      baseline: opt1Pub.captureBaseline(),
+      refs: [
+        {
+          name: badActiveFavName,
+          sourceKind: 'favorite',
+          refKey: sha256Text(badActiveFavName),
+        },
+      ],
+      mergeLatestFavorites: false,
+    })
+    // Now publish combined plan with mergeLatestFavorites=true and excludedFavoriteKeys
+    const opt1Res = await opt1Pub.publishOverlay({
+      baseline: opt1Pub.captureBaseline(),
+      refs: combinedEngine.publishRefs,
+      publishMode: 'combined',
+      mergeLatestFavorites: true,
+      excludedFavoriteKeys: combinedEngine.excludedFavoriteKeys,
+    })
+    assert.equal(opt1Res.ok, true)
+    const finalOverlayNames = opt1Pub
+      .getRefsForProfile('p-opt1')
+      .map((r) => r.name)
+    assert.equal(
+      finalOverlayNames.includes(badInactiveFavName),
+      false,
+      'Non-active confirmed-bad favorite must NOT be merged back from disk under Option 1',
+    )
+    assert.equal(
+      finalOverlayNames.includes(badActiveFavName),
+      true,
+      'Active confirmed-bad favorite must remain protected in overlay to prevent silent disconnect',
+    )
+    assert.equal(
+      finalOverlayNames.length,
+      26,
+      'Overlay must contain 13 eligible favs + 12 current-round passes + 1 active protected bad fav = 26',
+    )
+    assert.equal(
+      fs.existsSync(
+        path.join(pubDir, 'favorites', `${sha256Text(badInactiveFavName)}.json`),
+      ),
+      true,
+      'User favorite file on disk must remain untouched under Option 1',
+    )
+    console.log(
+      '[PASS] Batch A (A1/A2/A3) Node engine & Option 1 publisher parity verified (quality-state.json persistence across restarts, 13+12=25/13/12 publish modes, Option 1 bad-favorite exclusion + active protection).',
+    )
 
     console.log(
       '[PASS] Round 5/6/7 regression matrix (URLTest auto<->fixed mode+node compensation, baseline GET failure 0-write abort, unfix missing-group & persistent type-change 0-compensation-write rejection, implicit GLOBAL rejection & mismatch, atomic runtime-config.yaml write-failure recovery) verified.',

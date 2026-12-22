@@ -462,6 +462,7 @@ export const translationKeys = [
   'profiles.modals.chainCompose.publishLimit',
   'profiles.modals.chainCompose.statTotal',
   'profiles.modals.chainCompose.statPublishable',
+  'profiles.modals.chainCompose.statExcludedBadFav',
   'profiles.modals.chainCompose.statOfflineFav',
   'profiles.modals.chainCompose.statRecheck',
   'profiles.modals.chainCompose.statPrune',

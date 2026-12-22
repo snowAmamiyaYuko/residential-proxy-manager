@@ -48,7 +48,7 @@ import {
   createDefaultScreeningConditions,
   entriesFromArchive,
   planConfirmedQualityPrune,
-  selectPublishableEntries,
+  selectPublishPlan,
   type PublishMode,
   type ScreeningConditions,
 } from '@/services/quality-library'
@@ -127,10 +127,16 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
   const qualitySummary = useMemo(() => {
     if (!archiveState?.archive) return null
     const entries = entriesFromArchive(archiveState.archive, conditions)
-    const publishable = selectPublishableEntries(entries, conditions)
+    const plan = selectPublishPlan({
+      entries,
+      conditions,
+      currentRoundPassedIds: archiveState.archive.lines
+        .filter((line) => line.inLatestRound)
+        .map((line) => line.key),
+    })
     const pruneCandidates = planConfirmedQualityPrune(entries, conditions)
-    const offlineFavorites = publishable.filter(
-      (item) => item.favorite && item.liveStatus === 'offline',
+    const offlineFavorites = plan.favorites.filter(
+      (item) => item.liveStatus === 'offline',
     )
     const recheckCount = entries.filter(
       (item) =>
@@ -139,7 +145,10 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
     ).length
     return {
       total: entries.length,
-      publishable: publishable.length,
+      publishable: plan.counts.totalSelected,
+      publishFavorites: plan.counts.favorites,
+      publishTested: plan.counts.testedAdded,
+      excludedBadFavorites: plan.counts.excludedRejectedFavorites,
       offlineFavorites: offlineFavorites.length,
       recheckCount,
       pruneCount: pruneCandidates.length,
@@ -396,8 +405,20 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
                 size="small"
                 color="success"
                 variant="outlined"
-                label={`${t('profiles.modals.chainCompose.statPublishable')}: ${qualitySummary.publishable}`}
+                label={
+                  conditions.publishMode === 'combined'
+                    ? `${t('profiles.modals.chainCompose.statPublishable')}: ${qualitySummary.publishable} (${qualitySummary.publishFavorites}+${qualitySummary.publishTested})`
+                    : `${t('profiles.modals.chainCompose.statPublishable')}: ${qualitySummary.publishable}`
+                }
               />
+              {qualitySummary.excludedBadFavorites > 0 ? (
+                <Chip
+                  size="small"
+                  color="warning"
+                  variant="outlined"
+                  label={`${t('profiles.modals.chainCompose.statExcludedBadFav')}: ${qualitySummary.excludedBadFavorites}`}
+                />
+              ) : null}
               <Chip
                 size="small"
                 color="primary"

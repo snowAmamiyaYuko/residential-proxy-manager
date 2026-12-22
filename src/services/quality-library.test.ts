@@ -7,10 +7,13 @@ import {
   entriesFromArchive,
   evaluateCoreQuality,
   extractNodeIdentity,
+  normalizeIp,
   planConfirmedQualityPrune,
   recordPatrolOutcome,
+  selectPublishPlan,
   selectPublishableEntries,
   shouldSkipForCooldown,
+  type QualityNodeEntry,
 } from './quality-library'
 
 describe('quality-library', () => {
@@ -217,6 +220,7 @@ describe('quality-library', () => {
             ip: '203.0.113.20',
             protocol: 'TCP',
             risk: 2,
+            residential: true,
             speed: 68.4,
             delay: 86,
             measured: '2026-12-19T08:00:00Z',
@@ -229,6 +233,7 @@ describe('quality-library', () => {
             ip: '203.0.113.21',
             protocol: 'HTTPS',
             risk: 3,
+            residential: true,
             speed: 55.1,
             delay: 99,
             measured: '2026-12-19T08:00:00Z',
@@ -241,6 +246,7 @@ describe('quality-library', () => {
             ip: '203.0.113.25',
             protocol: 'UDP',
             risk: 4,
+            residential: true,
             speed: 40.0,
             delay: 112,
             measured: '2026-12-19T08:00:00Z',
@@ -251,12 +257,12 @@ describe('quality-library', () => {
           {
             key: 'k-offline-fav',
             state: 'failed',
-            at: 1_700_000_100_000,
+            at: Date.parse('2026-12-19T09:00:00Z'),
           },
           {
             key: 'k-ip-changed',
             state: 'ok',
-            at: 1_700_000_200_000,
+            at: Date.parse('2026-12-19T09:05:00Z'),
             ip: '203.0.113.99',
             ms: 120,
           },
@@ -283,5 +289,451 @@ describe('quality-library', () => {
       selectPublishableEntries(entries, conditions).map((e) => e.identity),
     ).toEqual(['k-ok', 'k-offline-fav'])
     expect(planConfirmedQualityPrune(entries, conditions)).toEqual([])
+  })
+
+  it('enforces real Residential tri-state and boundary conditions without falsely passing or pruning (A1 / P1-06)', () => {
+    const defaultCond = createDefaultScreeningConditions() // maxFraudScore=7, requireResidential=true
+    const nonResOk = { ...defaultCond, requireResidential: false }
+    const scoreEight = { ...defaultCond, maxFraudScore: 8 }
+
+    // Risk 2 + Residential=false -> rejected & pruneEligible when requireResidential=true, passed when false
+    expect(
+      evaluateCoreQuality(
+        { exitIp: '203.0.113.10', fraudScore: 2, residential: false },
+        defaultCond,
+      ),
+    ).toMatchObject({ verdict: 'rejected', pruneEligible: true })
+    expect(
+      evaluateCoreQuality(
+        { exitIp: '203.0.113.10', fraudScore: 2, residential: false },
+        nonResOk,
+      ),
+    ).toMatchObject({ verdict: 'passed', pruneEligible: false })
+
+    // Missing/blank/invalid Residential or invalid risk -> incomplete, never pruneEligible
+    for (const bad of [
+      { exitIp: '203.0.113.10', fraudScore: 2, residential: null },
+      { exitIp: '203.0.113.10', fraudScore: 2, residential: '' },
+      { exitIp: '203.0.113.10', fraudScore: 2, residential: 'maybe' },
+      { exitIp: '203.0.113.10', fraudScore: -1, residential: true },
+      { exitIp: '203.0.113.10', fraudScore: 101, residential: true },
+      { exitIp: '203.0.113.10', fraudScore: Number.NaN, residential: true },
+    ]) {
+      expect(evaluateCoreQuality(bad, defaultCond)).toMatchObject({
+        verdict: 'incomplete',
+        pruneEligible: false,
+      })
+    }
+
+    // Score boundary: 7 passes and 8 rejects at maxFraudScore=7; 8 passes when raised to 8
+    expect(
+      evaluateCoreQuality(
+        { exitIp: '203.0.113.10', fraudScore: 7, residential: true },
+        defaultCond,
+      ),
+    ).toMatchObject({ verdict: 'passed', pruneEligible: false })
+    expect(
+      evaluateCoreQuality(
+        { exitIp: '203.0.113.10', fraudScore: 8, residential: true },
+        defaultCond,
+      ),
+    ).toMatchObject({ verdict: 'rejected', pruneEligible: true })
+    expect(
+      evaluateCoreQuality(
+        { exitIp: '203.0.113.10', fraudScore: 8, residential: true },
+        scoreEight,
+      ),
+    ).toMatchObject({ verdict: 'passed', pruneEligible: false })
+
+    // entriesFromArchive: missing Residential column never masquerades as residential=true;
+    // newer Filtered vs newer Failed after earlier Passed yield distinct outcomes
+    const entries = entriesFromArchive(
+      {
+        lines: [
+          {
+            key: 'k-legacy-no-res',
+            label: 'OVPN TCP | Legacy | 0000000A',
+            location: '东京都',
+            ip: '203.0.113.30',
+            protocol: 'TCP',
+            risk: 2,
+            residential: null,
+            speed: 50,
+            delay: 80,
+            measured: '2026-12-19T08:00:00Z',
+            favorite: false,
+          },
+          {
+            key: 'k-passed-then-filtered',
+            label: 'OVPN TCP | BadLater | 0000000B',
+            location: '东京都',
+            ip: '203.0.113.31',
+            protocol: 'TCP',
+            risk: 2,
+            residential: true,
+            speed: 55,
+            delay: 85,
+            measured: '2026-12-19T08:00:00Z',
+            favorite: false,
+            latestEvidence: {
+              status: 'Filtered',
+              ip: '203.0.113.31',
+              risk: 2,
+              residential: false,
+              speed: null,
+              delay: 90,
+              measured: '2026-12-20T08:00:00Z',
+            },
+          },
+          {
+            key: 'k-passed-then-timeout',
+            label: 'OVPN TCP | TimeoutLater | 0000000C',
+            location: '大阪府',
+            ip: '203.0.113.32',
+            protocol: 'TCP',
+            risk: 3,
+            residential: true,
+            speed: 45,
+            delay: 92,
+            measured: '2026-12-19T08:00:00Z',
+            favorite: false,
+            latestEvidence: {
+              status: 'Failed',
+              ip: '',
+              risk: null,
+              residential: null,
+              speed: null,
+              delay: null,
+              measured: '2026-12-20T08:00:00Z',
+            },
+          },
+        ],
+        checks: [],
+        unreadable: 0,
+        unmatched: 0,
+        checking: false,
+      },
+      defaultCond,
+    )
+
+    // Legacy missing Residential -> unverified + recheck_needed, never pruned
+    expect(entries[0].quality.status).toBe('unverified')
+    expect(entries[0].liveStatus).toBe('recheck_needed')
+    expect(planConfirmedQualityPrune([entries[0]], defaultCond)).toEqual([])
+
+    // Passed then confirmed Filtered -> rejected + pruneEligible, lastPassed preserved
+    expect(entries[1].quality.status).toBe('rejected')
+    expect(entries[1].quality.residential).toBe(false)
+    expect(entries[1].lastPassed?.status).toBe('passed')
+    expect(planConfirmedQualityPrune([entries[1]], defaultCond)).toHaveLength(1)
+
+    // Passed then timeout Failed -> recheck_needed, NOT rejected, NEVER pruned
+    expect(entries[2].quality.status).toBe('passed')
+    expect(entries[2].liveStatus).toBe('recheck_needed')
+    expect(entries[2].recheckReason).toBe('incomplete_measurement')
+    expect(planConfirmedQualityPrune([entries[2]], defaultCond)).toEqual([])
+  })
+
+  it('handles IPv6 normalization, immediate invalidation on new-IP incomplete screening, late observations, and persistent recovery recheck (A2 / P1-07)', () => {
+    const conditions = createDefaultScreeningConditions()
+    const t0 = 1_750_000_000_000
+
+    // 1. Canonical IPv6 normalization (RFC 5952 + embedded IPv4 + invalid rejection)
+    expect(normalizeIp('2001:0DB8:0000:0000:0000:0000:0000:0001')).toBe(
+      '2001:db8::1',
+    )
+    expect(normalizeIp('2001:db8::1')).toBe('2001:db8::1')
+    expect(normalizeIp('2001:0db8::0001:0002:0003')).toBe('2001:db8::1:2:3')
+    expect(normalizeIp('::ffff:192.0.2.1')).toBe('::ffff:c000:201')
+    expect(normalizeIp('0000:0000:0000:0000:0000:ffff:192.0.2.1')).toBe(
+      '::ffff:c000:201',
+    )
+    expect(normalizeIp('2001:db8:::1')).toBeUndefined()
+    expect(normalizeIp('2001:db8::zzzz')).toBeUndefined()
+    expect(normalizeIp('2001:db8::1::2')).toBeUndefined()
+
+    const base = createQualityEntry({
+      identity: 'OVPN TCP 198.51.100.50:1194 AAAA1111',
+      protocol: 'openvpn',
+      displayName: 'OVPN TCP | IPv6 | AAAA1111',
+      source: 'vpngate',
+      favorite: false,
+    })
+
+    // Screen on expanded IPv6; patrol on compressed equivalent must NOT trigger IP drift
+    const { entry: v6Passed } = applyScreeningResult(
+      base,
+      {
+        exitIp: '2001:0DB8:0000:0000:0000:0000:0000:0001',
+        fraudScore: 1,
+        residential: true,
+        speedMbps: 60,
+        delayMs: 80,
+      },
+      conditions,
+      t0,
+    )
+    expect(v6Passed.currentExitIp).toBe('2001:db8::1')
+    expect(shouldSkipForCooldown(v6Passed, t0 + 1000)).toBe(true)
+
+    const v6PatrolSame = recordPatrolOutcome(
+      v6Passed,
+      { state: 'ok', ip: '2001:db8::1', latencyMs: 82 },
+      t0 + 10_000,
+    )
+    expect(v6PatrolSame.liveStatus).toBe('online')
+    expect(v6PatrolSame.quality.status).toBe('passed')
+    expect(shouldSkipForCooldown(v6PatrolSame, t0 + 15_000)).toBe(true)
+
+    // 2. IP1 passed -> IP2 incomplete screening immediately invalidates IP1 score & cooldown
+    const { entry: ip2Incomplete, verdict: ip2Verdict } = applyScreeningResult(
+      v6Passed,
+      {
+        exitIp: '2001:db8::2',
+        fraudScore: null,
+        residential: null,
+      },
+      conditions,
+      t0 + 20_000,
+    )
+    expect(ip2Verdict.verdict).toBe('incomplete')
+    expect(ip2Incomplete.quality.status).toBe('invalidated_by_ip_change')
+    expect(ip2Incomplete.currentExitIp).toBe('2001:db8::2')
+    expect(ip2Incomplete.liveStatus).toBe('recheck_needed')
+    expect(ip2Incomplete.recheckReason).toBe('ip_changed')
+    expect(ip2Incomplete.cooldownUntil).toBeUndefined()
+    expect(shouldSkipForCooldown(ip2Incomplete, t0 + 21_000)).toBe(false)
+
+    // 3. Late/out-of-order patrol with old IP1 must NOT overwrite newer IP2 state
+    const afterLatePatrol = recordPatrolOutcome(
+      ip2Incomplete,
+      { state: 'ok', ip: '2001:db8::1', latencyMs: 75 },
+      t0 + 5_000,
+    )
+    expect(afterLatePatrol.currentExitIp).toBe('2001:db8::2')
+    expect(afterLatePatrol.quality.status).toBe('invalidated_by_ip_change')
+    expect(afterLatePatrol.liveStatus).toBe('recheck_needed')
+
+    // Late screening must NOT overwrite newer valid screening
+    const { entry: newerPass } = applyScreeningResult(
+      ip2Incomplete,
+      {
+        exitIp: '2001:db8::2',
+        fraudScore: 2,
+        residential: true,
+        speedMbps: 55,
+        delayMs: 85,
+      },
+      conditions,
+      t0 + 30_000,
+    )
+    const { entry: afterLateScreen } = applyScreeningResult(
+      newerPass,
+      {
+        exitIp: '2001:db8::1',
+        fraudScore: 99,
+        residential: false,
+      },
+      conditions,
+      t0 + 15_000,
+    )
+    expect(afterLateScreen.quality.status).toBe('passed')
+    expect(afterLateScreen.quality.exitIp).toBe('2001:db8::2')
+
+    // 4. offline -> patrol ok #1 -> patrol ok #2 MUST stay recheck_needed until full screening
+    const off = recordPatrolOutcome(newerPass, { state: 'offline' }, t0 + 40_000)
+    expect(off.liveStatus).toBe('offline')
+
+    const ok1 = recordPatrolOutcome(
+      off,
+      { state: 'ok', ip: '2001:db8::2', latencyMs: 88 },
+      t0 + 50_000,
+    )
+    expect(ok1.liveStatus).toBe('recheck_needed')
+    expect(ok1.recheckReason).toBe('recovered_from_offline')
+    expect(shouldSkipForCooldown(ok1, t0 + 51_000)).toBe(false)
+
+    const ok2 = recordPatrolOutcome(
+      ok1,
+      { state: 'ok', ip: '2001:db8::2', latencyMs: 84 },
+      t0 + 60_000,
+    )
+    expect(ok2.liveStatus).toBe('recheck_needed')
+    expect(ok2.recheckReason).toBe('recovered_from_offline')
+    expect(shouldSkipForCooldown(ok2, t0 + 61_000)).toBe(false)
+
+    // Only full screening restores online + passed
+    const { entry: reVerified } = applyScreeningResult(
+      ok2,
+      {
+        exitIp: '2001:db8::2',
+        fraudScore: 2,
+        residential: true,
+        speedMbps: 58,
+        delayMs: 82,
+      },
+      conditions,
+      t0 + 70_000,
+    )
+    expect(reVerified.liveStatus).toBe('online')
+    expect(reVerified.recheckReason).toBeUndefined()
+    expect(reVerified.quality.status).toBe('passed')
+  })
+
+  it('enforces shared selectPublishPlan independent favorite quota and Option 1 bad-favorite handling (A3 / P1-08)', () => {
+    const baseCond = createDefaultScreeningConditions() // publishLimit=12
+    const t0 = 1_750_000_000_000
+
+    const makeEntry = (
+      id: string,
+      opts: {
+        favorite?: boolean
+        offline?: boolean
+        rejected?: boolean
+        inLatestRound?: boolean
+        fraudScore?: number
+        speedMbps?: number
+      } = {},
+    ): QualityNodeEntry => {
+      let entry = createQualityEntry({
+        identity: id,
+        protocol: 'openvpn',
+        displayName: `Display ${id}`,
+        source: 'vpngate',
+        favorite: Boolean(opts.favorite),
+      })
+      entry.inLatestRound = Boolean(opts.inLatestRound)
+      entry = applyScreeningResult(
+        entry,
+        {
+          exitIp: '203.0.113.10',
+          fraudScore: opts.rejected ? 90 : (opts.fraudScore ?? 2),
+          residential: opts.rejected ? false : true,
+          speedMbps: opts.speedMbps ?? 50,
+          delayMs: 90,
+        },
+        baseCond,
+        t0,
+      ).entry
+      if (opts.offline) {
+        entry = recordPatrolOutcome(entry, { state: 'offline' }, t0 + 10_000)
+      }
+      return entry
+    }
+
+    // 13 eligible favorites (including 2 offline) + 1 confirmed-bad favorite (Option 1)
+    // + 14 current-round newly passed non-favorites + 3 older historical passed non-favorites
+    const entries: QualityNodeEntry[] = []
+    for (let i = 1; i <= 13; i++) {
+      entries.push(
+        makeEntry(`OVPN TCP 198.51.100.${i}:1194 FAV000${String(i).padStart(2, '0')}`, {
+          favorite: true,
+          offline: i >= 12,
+          fraudScore: i % 5,
+          speedMbps: 70 - i,
+        }),
+      )
+    }
+    const badFavId = 'OVPN TCP 198.51.100.99:1194 BADFAV01'
+    entries.push(makeEntry(badFavId, { favorite: true, rejected: true }))
+
+    const roundPassedIds: string[] = []
+    for (let i = 1; i <= 14; i++) {
+      const id = `OVPN TCP 198.51.101.${i}:1194 NEW000${String(i).padStart(2, '0')}`
+      roundPassedIds.push(id)
+      entries.push(
+        makeEntry(id, {
+          favorite: false,
+          inLatestRound: true,
+          fraudScore: i % 4,
+          speedMbps: 80 - i,
+        }),
+      )
+    }
+    // Historical non-favorite passes NOT in current round
+    for (let i = 1; i <= 3; i++) {
+      entries.push(
+        makeEntry(`OVPN TCP 198.51.102.${i}:1194 OLD000${String(i).padStart(2, '0')}`, {
+          favorite: false,
+          inLatestRound: false,
+          fraudScore: 0,
+          speedMbps: 99,
+        }),
+      )
+    }
+    // Duplicate of fav #1 also passed in current round (must dedupe & not consume tested quota)
+    const fav1Id = 'OVPN TCP 198.51.100.1:1194 FAV00001'
+    roundPassedIds.push(fav1Id)
+
+    // 1. combined (publishLimit=12): 13 eligible favorites + 12 non-dup current-round passes = 25
+    const combinedPlan = selectPublishPlan({
+      entries,
+      conditions: { publishMode: 'combined', publishLimit: 12 },
+      currentRoundPassedIds: roundPassedIds,
+      activeProtectedIds: [badFavId],
+    })
+    expect(combinedPlan.counts.favorites).toBe(13)
+    expect(combinedPlan.counts.testedAdded).toBe(12)
+    expect(combinedPlan.counts.totalSelected).toBe(25)
+    expect(combinedPlan.counts.excludedRejectedFavorites).toBe(1)
+    expect(combinedPlan.excludedRejectedFavorites.map((e) => e.identity)).toEqual([
+      badFavId,
+    ])
+    expect(combinedPlan.activeProtectedExtras.map((e) => e.identity)).toEqual([
+      badFavId,
+    ])
+    expect(
+      combinedPlan.selected.some((e) => e.identity.includes('OLD000')),
+    ).toBe(false)
+
+    // 2. favorites (publishLimit=12): ALL 13 eligible favorites incl. offline (never truncated to 12!)
+    const favPlan = selectPublishPlan({
+      entries,
+      conditions: { publishMode: 'favorites', publishLimit: 12 },
+      currentRoundPassedIds: roundPassedIds,
+    })
+    expect(favPlan.counts.favorites).toBe(13)
+    expect(favPlan.counts.testedAdded).toBe(0)
+    expect(favPlan.counts.totalSelected).toBe(13)
+    expect(favPlan.favorites.filter((e) => e.liveStatus === 'offline')).toHaveLength(2)
+    expect(favPlan.excludedRejectedFavorites.map((e) => e.identity)).toEqual([
+      badFavId,
+    ])
+
+    // 3. tested (publishLimit=12): ONLY current-round passes up to 12 (zero historical backfill!)
+    const testedPlan = selectPublishPlan({
+      entries,
+      conditions: { publishMode: 'tested', publishLimit: 12 },
+      currentRoundPassedIds: roundPassedIds,
+    })
+    expect(testedPlan.counts.favorites).toBe(0)
+    expect(testedPlan.counts.testedAdded).toBe(12)
+    expect(testedPlan.counts.totalSelected).toBe(12)
+    expect(
+      testedPlan.selected.every((e) => roundPassedIds.includes(e.identity)),
+    ).toBe(true)
+
+    // 4. tested with 0 current-round passes -> 0 selected (no historical backfill)
+    const emptyTested = selectPublishPlan({
+      entries,
+      conditions: { publishMode: 'tested', publishLimit: 12 },
+      currentRoundPassedIds: [],
+    })
+    expect(emptyTested.counts.totalSelected).toBe(0)
+
+    // 5. missingSource tracking and backfill to publishLimit
+    const topTestedId = testedPlan.selected[0].identity
+    const allWithSource = new Set(entries.map((e) => e.identity))
+    allWithSource.delete(topTestedId)
+    const missingPlan = selectPublishPlan({
+      entries,
+      conditions: { publishMode: 'tested', publishLimit: 12 },
+      currentRoundPassedIds: roundPassedIds,
+      availableSourceIds: allWithSource,
+    })
+    expect(missingPlan.missingSource.map((e) => e.identity)).toEqual([
+      topTestedId,
+    ])
+    expect(missingPlan.counts.testedAdded).toBe(12)
   })
 })
