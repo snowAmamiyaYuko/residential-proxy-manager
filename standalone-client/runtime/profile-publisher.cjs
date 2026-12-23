@@ -123,22 +123,130 @@ function isConcreteExitNodeValid(node) {
   return false
 }
 
-function hasUniqueStableLabelMapping(engineDir, expectedIdentity, displayName) {
-  const labels = readJsonSafe(path.join(engineDir, 'stable-labels.json'), null)
-  if (!labels || typeof labels !== 'object' || Array.isArray(labels)) {
+function doesNodeMatchParsedProfileIdentity(node, parsedId) {
+  if (!parsedId || !isConcreteExitNodeValid(node)) return false
+  const actualServer = String(node.server || '').trim().toUpperCase()
+  const actualPort = Number(node.port)
+  if (actualServer !== parsedId.server || actualPort !== parsedId.port) {
     return false
   }
-  let matchedExpected = false
-  let otherMappings = 0
+  if (parsedId.kind === 'openvpn') {
+    const actualProto = String(node.proto || '').trim().toUpperCase()
+    return (
+      String(node.type || '').toLowerCase() === 'openvpn' &&
+      actualProto === parsedId.proto
+    )
+  }
+  if (parsedId.kind === 'https') {
+    return String(node.type || '').toLowerCase() === 'http' && node.tls === true
+  }
+  return false
+}
+
+/**
+ * Shared pure constructor for persisted favorite overlay references (A3-1).
+ * Used identically by manual `toggleFavorite` / `addFavoriteAtomic`, background
+ * `buildEnginePublishPlan`, and disk merge `listCurrentDiskFavoriteRefs`.
+ *
+ * Grouping keys (such as `"HTTPS | TOKYO"` or 64-hex label hashes) stay strictly
+ * separate from persisted verification fields:
+ * - Only verified canonical Profile IDs (`OVPN TCP|UDP <server>:<port> <8HEX>`
+ *   or `HTTPS <server>:<port> <8HEX>`) matching the concrete node are written
+ *   into `ref.identity`.
+ * - Plain-name nodes without an 8-hex Profile ID persist their verified
+ *   `endpoint` signature instead and omit `ref.identity`.
+ */
+function buildFavoriteRef(node, opts = {}) {
+  const name =
+    typeof opts.name === 'string' && opts.name.trim()
+      ? opts.name.trim()
+      : typeof node?.name === 'string'
+        ? node.name.trim()
+        : ''
+  if (!name) return null
+  const refKey =
+    typeof opts.refKey === 'string' && opts.refKey.trim()
+      ? path.basename(opts.refKey.trim())
+      : sha256Text(name)
+  const declaredId =
+    typeof opts.identity === 'string' && opts.identity.trim()
+      ? opts.identity.trim().toUpperCase()
+      : ''
+  const parsedDeclared = parseDeclaredProfileIdentity(declaredId)
+  const concreteFromNode = extractConcreteNodeIdentity(node)
+  let verifiedIdentity = ''
+  if (
+    parsedDeclared &&
+    (!node || doesNodeMatchParsedProfileIdentity(node, parsedDeclared))
+  ) {
+    verifiedIdentity = parsedDeclared.canonical
+  } else if (concreteFromNode) {
+    verifiedIdentity = concreteFromNode
+  }
+  const endpointSig = isConcreteExitNodeValid(node)
+    ? concreteNodeEndpointSignature(node)
+    : ''
+  const ref = {
+    name,
+    sourceKind: 'favorite',
+    refKey,
+  }
+  if (verifiedIdentity) {
+    ref.identity = verifiedIdentity
+  } else if (endpointSig) {
+    ref.endpoint = endpointSig
+  }
+  return ref
+}
+
+function inspectStableLabelMappings(engineDir, displayName) {
+  const labels = readJsonSafe(path.join(engineDir, 'stable-labels.json'), null)
+  if (!labels || typeof labels !== 'object' || Array.isArray(labels)) {
+    return []
+  }
+  const matched = []
   for (const [id, mapped] of Object.entries(labels)) {
     if (mapped !== displayName) continue
-    if (String(id).trim().toUpperCase() === expectedIdentity) {
-      matchedExpected = true
-    } else {
-      otherMappings++
+    const upper = String(id || '').trim().toUpperCase()
+    if (upper && !matched.includes(upper)) {
+      matched.push(upper)
     }
   }
-  return matchedExpected && otherMappings === 0
+  return matched
+}
+
+function hasUniqueStableLabelMapping(engineDir, expectedIdentity, displayName) {
+  const matched = inspectStableLabelMappings(engineDir, displayName)
+  return matched.length === 1 && matched[0] === expectedIdentity
+}
+
+const LEGACY_UPPERCASE_DISPLAY_PREFIX_RE = /^(?:OVPN (?:TCP|UDP)|HTTPS) /i
+
+function isLegacyLabelConsistentWithBindings(engineDir, parsed, ref) {
+  // Check refKey === sha256(ref.name) and disk node name matches ref.name.
+  const expectedKey = sha256Text(ref.name).toLowerCase()
+  if (path.basename(String(ref.refKey || '')).toLowerCase() !== expectedKey) {
+    return false
+  }
+  if (typeof parsed.name !== 'string' || parsed.name.trim() !== ref.name.trim()) {
+    return false
+  }
+  // If disk node carries an explicit 8-hex Profile ID, it must NOT be accepted
+  // through a legacy non-Profile-ID fallback.
+  if (extractConcreteNodeIdentity(parsed)) {
+    return false
+  }
+  // Check historical stable-labels.json bindings: reject ambiguous multi-source
+  // bindings or bindings that contradict the concrete disk node.
+  const mappedIds = inspectStableLabelMappings(engineDir, ref.name)
+  if (mappedIds.length > 1) return false
+  if (mappedIds.length === 1) {
+    const parsedMapped = parseDeclaredProfileIdentity(mappedIds[0])
+    if (!parsedMapped || !doesNodeMatchParsedProfileIdentity(parsed, parsedMapped)) {
+      return false
+    }
+  }
+  return true
 }
 
 function doesDiskFavoriteMatchDeclaredIdentity(
@@ -159,10 +267,11 @@ function doesDiskFavoriteMatchDeclaredIdentity(
     if (!actualEndpoint || actualEndpoint !== expectedEndpoint) return false
   }
 
-  // Case 1: Legacy 64-hex SHA-256 label hash stored in older manifests (e.g. `HTTPS | Tokyo` from 423f1ac)
+  // Case 1: Legacy 64-hex SHA-256 label hash stored in older manifests (e.g. `Tokyo` from 423f1ac)
   if (LEGACY_HASH_IDENTITY_RE.test(expectedIdentity)) {
     const expectedHash = sha256Text(ref.name).toUpperCase()
-    return expectedIdentity === expectedHash
+    if (expectedIdentity !== expectedHash) return false
+    return isLegacyLabelConsistentWithBindings(engineDir, parsed, ref)
   }
 
   // Case 2: Concrete Profile identity (`OVPN ... <8HEX>` or `HTTPS ... <8HEX>`)
@@ -178,22 +287,37 @@ function doesDiskFavoriteMatchDeclaredIdentity(
   // to this display name (proving same provenance without accepting corrupt or
   // wrong-endpoint files).
   const parsedExpected = parseDeclaredProfileIdentity(expectedIdentity)
-  if (!parsedExpected) return false
-  const actualServer = String(parsed.server || '').trim().toUpperCase()
-  const actualPort = Number(parsed.port)
-  if (actualServer !== parsedExpected.server || actualPort !== parsedExpected.port) {
-    return false
-  }
-  if (parsedExpected.kind === 'openvpn') {
-    const actualProto = String(parsed.proto || '').trim().toUpperCase()
-    if (String(parsed.type || '').toLowerCase() !== 'openvpn') return false
-    if (actualProto !== parsedExpected.proto) return false
-  } else if (parsedExpected.kind === 'https') {
-    if (String(parsed.type || '').toLowerCase() !== 'http' || parsed.tls !== true) {
+  if (parsedExpected) {
+    if (!doesNodeMatchParsedProfileIdentity(parsed, parsedExpected)) {
       return false
     }
+    return hasUniqueStableLabelMapping(engineDir, parsedExpected.canonical, ref.name)
   }
-  return hasUniqueStableLabelMapping(engineDir, parsedExpected.canonical, ref.name)
+
+  // Case 4: Legacy 423f1ac uppercase display name (`HTTPS | TOKYO`, `OVPN TCP | ...`)
+  // emitted by old `resolveNodeIdentity` name-prefix fallback before A3-1 separated
+  // grouping keys from persisted ref verification fields.
+  const upperRefName = ref.name.trim().toUpperCase()
+  if (
+    expectedIdentity === upperRefName &&
+    LEGACY_UPPERCASE_DISPLAY_PREFIX_RE.test(ref.name.trim())
+  ) {
+    if (!isLegacyLabelConsistentWithBindings(engineDir, parsed, ref)) {
+      return false
+    }
+    const kind = String(parsed.type || '').toLowerCase()
+    if (expectedIdentity.startsWith('HTTPS ')) {
+      return kind === 'http' && parsed.tls === true
+    }
+    if (expectedIdentity.startsWith('OVPN TCP ')) {
+      return kind === 'openvpn' && String(parsed.proto || '').toUpperCase() === 'TCP'
+    }
+    if (expectedIdentity.startsWith('OVPN UDP ')) {
+      return kind === 'openvpn' && String(parsed.proto || '').toUpperCase() === 'UDP'
+    }
+  }
+
+  return false
 }
 
 /**
@@ -242,6 +366,7 @@ function resolveSingleExitRefWithMeta(engineDir, ref) {
     }
 
     if (expectedIdentity) {
+      const matchedNodes = []
       for (const parsed of candidates) {
         if (
           doesDiskFavoriteMatchDeclaredIdentity(
@@ -254,10 +379,23 @@ function resolveSingleExitRefWithMeta(engineDir, ref) {
           const withRefName = structuredClone(parsed)
           delete withRefName['dialer-proxy']
           withRefName.name = ref.name
-          return { node: withRefName, reason: 'ok' }
+          matchedNodes.push(withRefName)
         }
       }
-      return { node: null, reason: 'identity_mismatch' }
+      if (matchedNodes.length === 0) {
+        return { node: null, reason: 'identity_mismatch' }
+      }
+      // For legacy non-Profile-ID refs without an explicit endpoint, fail closed
+      // if multiple distinct endpoints exist on disk and cannot be disambiguated.
+      if (!parseDeclaredProfileIdentity(expectedIdentity) && !expectedEndpoint) {
+        const distinctEndpoints = new Set(
+          matchedNodes.map((n) => concreteNodeEndpointSignature(n)).filter(Boolean),
+        )
+        if (distinctEndpoints.size > 1) {
+          return { node: null, reason: 'identity_mismatch' }
+        }
+      }
+      return { node: matchedNodes[0], reason: 'ok' }
     }
 
     if (expectedEndpoint) {
@@ -438,11 +576,18 @@ function createProfilePublisher({
         const key = file.slice(0, -5)
         const parsed = readJsonSafe(path.join(favDir, file), null)
         if (parsed && typeof parsed.name === 'string' && parsed.name) {
-          refs.push({
+          const baseRef = {
             name: parsed.name,
             sourceKind: 'favorite',
             refKey: key,
+          }
+          const resolvedId = resolveIdentityForRef(baseRef, parsed)
+          const built = buildFavoriteRef(parsed, {
+            name: parsed.name,
+            refKey: key,
+            identity: resolvedId,
           })
+          if (built) refs.push(built)
         }
       }
     } catch {}
@@ -550,10 +695,11 @@ function createProfilePublisher({
       const prevMeta = resolveSingleExitRefWithMeta(engineDir, prevRef)
       const prevNode = prevMeta.node
       const prevId =
-        (typeof prevRef.identity === 'string' &&
-          prevRef.identity.trim().toUpperCase()) ||
+        parseDeclaredProfileIdentity(prevRef.identity)?.canonical ||
         extractConcreteNodeIdentity(prevNode)
-      const prevEndpoint = concreteNodeEndpointSignature(prevNode)
+      const prevEndpoint =
+        (typeof prevRef.endpoint === 'string' && prevRef.endpoint.trim().toLowerCase()) ||
+        concreteNodeEndpointSignature(prevNode)
       protectedPrevByName.set(prevRef.name, {
         ref: prevRef,
         id: prevId,
@@ -566,8 +712,7 @@ function createProfilePublisher({
       const incMeta = resolveSingleExitRefWithMeta(engineDir, incomingRef)
       if (!incMeta.node) return false
       const incId =
-        (typeof incomingRef.identity === 'string' &&
-          incomingRef.identity.trim().toUpperCase()) ||
+        parseDeclaredProfileIdentity(incomingRef.identity)?.canonical ||
         extractConcreteNodeIdentity(incMeta.node)
       const incEndpoint = concreteNodeEndpointSignature(incMeta.node)
       if (prevInfo.id && incId) {
@@ -880,10 +1025,12 @@ function createProfilePublisher({
         protectedPrevMap.set(prevRef.name, {
           ref: prevRef,
           id:
-            (typeof prevRef.identity === 'string' &&
-              prevRef.identity.trim().toUpperCase()) ||
+            parseDeclaredProfileIdentity(prevRef.identity)?.canonical ||
             extractConcreteNodeIdentity(prevNode),
-          endpoint: concreteNodeEndpointSignature(prevNode),
+          endpoint:
+            (typeof prevRef.endpoint === 'string' &&
+              prevRef.endpoint.trim().toLowerCase()) ||
+            concreteNodeEndpointSignature(prevNode),
         })
         requiredRefNames.add(prevRef.name)
       }
@@ -894,8 +1041,7 @@ function createProfilePublisher({
         const incNode = resolveSingleExitRef(engineDir, ref)
         if (!incNode) return true
         const incId =
-          (typeof ref.identity === 'string' &&
-            ref.identity.trim().toUpperCase()) ||
+          parseDeclaredProfileIdentity(ref.identity)?.canonical ||
           extractConcreteNodeIdentity(incNode)
         const incEndpoint = concreteNodeEndpointSignature(incNode)
         if (prevInfo.id && incId) {
@@ -982,9 +1128,13 @@ function createProfilePublisher({
     incomingNode,
     incomingRef,
   }) {
-    const incomingId =
+    const rawIncomingId =
       extractConcreteNodeIdentity(incomingNode) ||
       resolveIdentityForRef(incomingRef, incomingNode)
+    const incomingId =
+      parseDeclaredProfileIdentity(rawIncomingId)?.canonical ||
+      extractConcreteNodeIdentity(incomingNode) ||
+      ''
     const incomingEndpoint = concreteNodeEndpointSignature(incomingNode)
 
     const compareAgainstNode = (existingNode, sourceLabel) => {
@@ -1054,16 +1204,33 @@ function createProfilePublisher({
             (typeof heldRef?.name === 'string' &&
               heldRef.name === incomingRef?.name)
           if (!sameKey) continue
+          const heldNode = resolveSingleExitRef(engineDir, heldRef)
           const heldId =
-            (typeof heldRef.identity === 'string' &&
-              heldRef.identity.trim().toUpperCase()) ||
-            extractConcreteNodeIdentity(resolveSingleExitRef(engineDir, heldRef))
+            parseDeclaredProfileIdentity(heldRef.identity)?.canonical ||
+            extractConcreteNodeIdentity(heldNode) ||
+            ''
+          const heldEndpoint =
+            (typeof heldRef.endpoint === 'string' &&
+              heldRef.endpoint.trim().toLowerCase()) ||
+            concreteNodeEndpointSignature(heldNode)
           if (incomingId && heldId && incomingId !== heldId) {
             return {
               conflict: true,
               source: `profile:${profileUid}`,
               existingIdentity: heldId,
               incomingIdentity: incomingId,
+            }
+          }
+          if (
+            incomingEndpoint &&
+            heldEndpoint &&
+            incomingEndpoint !== heldEndpoint
+          ) {
+            return {
+              conflict: true,
+              source: `profile:${profileUid}`,
+              existingIdentity: heldId || heldEndpoint,
+              incomingIdentity: incomingId || incomingEndpoint,
             }
           }
         }
@@ -1126,18 +1293,17 @@ function createProfilePublisher({
       const excludedFavKeySet = await collectExcludedFavoriteKeys()
       const excludedIdSet = await collectExcludedIdentities()
       const rawResolvedId = resolveIdentityForRef(ref, node)
-      // A3-1: Only persist genuine Profile identities (`OVPN ...` / `HTTPS ...`)
-      // in `ref.identity` — never stamp a 64-hex label hash as a Profile identity.
-      const concreteId = parseDeclaredProfileIdentity(rawResolvedId)
-        ? rawResolvedId
-        : ''
-      const endpointSig = concreteNodeEndpointSignature(node)
-      const enrichedRef = {
-        ...ref,
-        ...(concreteId ? { identity: concreteId } : {}),
-        ...(!concreteId && endpointSig ? { endpoint: endpointSig } : {}),
-      }
-      if (!concreteId) delete enrichedRef.identity
+      // A3-1: Build canonical favorite ref through the single shared pure helper.
+      const enrichedRef =
+        buildFavoriteRef(node, {
+          name: ref.name,
+          refKey: safeKey,
+          identity: rawResolvedId,
+        }) || {
+          name: ref.name,
+          sourceKind: 'favorite',
+          refKey: safeKey,
+        }
 
       // A3-1 Option 1: Always verify quality eligibility BEFORE `alreadyPresent`
       // so a rejected candidate/favorite ref never slips through as `synced: true`.
@@ -1156,41 +1322,55 @@ function createProfilePublisher({
         return { ok: true, synced: false, skipped: 'quality_rejected' }
       }
 
-      const incomingId = concreteId || rawResolvedId
-
+      const targetEndpoint = concreteNodeEndpointSignature(node)
       const existingIdx = existingRefs.findIndex((r) => r.name === ref.name)
       if (existingIdx >= 0) {
         const existingRef = existingRefs[existingIdx]
-        const existingId = resolveIdentityForRef(existingRef)
-        // If same-identity ref was previously published as `candidate`, upgrade it
-        // cleanly to `favorite` so lifecycle/GC tracks it uniformly.
-        if (
-          existingRef.sourceKind === 'candidate' &&
-          (!incomingId || !existingId || existingId === incomingId)
-        ) {
-          const upgradedRefs = existingRefs.map((r, i) =>
-            i === existingIdx ? enrichedRef : r,
-          )
-          const currentBaseYaml = readBaseProfileYaml(uid)
-          const currentFingerprint = sha256Text(currentBaseYaml)
-          try {
-            await commitOverlayUnlocked({
-              targetUid: uid,
-              currentFingerprint,
-              nextRefs: upgradedRefs,
-              requiredRefNames: new Set([enrichedRef.name]),
-              isAutoPublish: false,
-            })
-            return { ok: true, synced: true, upgradedFromCandidate: true }
-          } catch (err) {
-            return {
-              ok: true,
-              synced: false,
-              syncError: err?.message || String(err),
-            }
+        const existingMeta = resolveSingleExitRefWithMeta(engineDir, existingRef)
+        const existingEndpoint = concreteNodeEndpointSignature(existingMeta.node)
+        const resolvesToTarget = Boolean(
+          existingMeta.node &&
+            (!targetEndpoint || existingEndpoint === targetEndpoint),
+        )
+        const matchesCanonicalFormat =
+          existingRef.sourceKind === 'favorite' &&
+          existingRef.refKey === enrichedRef.refKey &&
+          (existingRef.identity || '') === (enrichedRef.identity || '') &&
+          (existingRef.endpoint || '') === (enrichedRef.endpoint || '')
+
+        if (resolvesToTarget && matchesCanonicalFormat) {
+          return { ok: true, synced: true, alreadyPresent: true }
+        }
+
+        // Repair/upgrade candidate, unresolvable, or legacy-format refs inside
+        // this same serialized transaction (conflict guard already verified above).
+        const upgradedRefs = existingRefs.map((r, i) =>
+          i === existingIdx ? enrichedRef : r,
+        )
+        const currentBaseYaml = readBaseProfileYaml(uid)
+        const currentFingerprint = sha256Text(currentBaseYaml)
+        try {
+          await commitOverlayUnlocked({
+            targetUid: uid,
+            currentFingerprint,
+            nextRefs: upgradedRefs,
+            requiredRefNames: new Set([enrichedRef.name]),
+            isAutoPublish: false,
+          })
+          return {
+            ok: true,
+            synced: true,
+            ...(existingRef.sourceKind === 'candidate'
+              ? { upgradedFromCandidate: true }
+              : { repairedRef: true }),
+          }
+        } catch (err) {
+          return {
+            ok: true,
+            synced: false,
+            syncError: err?.message || String(err),
           }
         }
-        return { ok: true, synced: true, alreadyPresent: true }
       }
       const currentBaseYaml = readBaseProfileYaml(uid)
       const currentFingerprint = sha256Text(currentBaseYaml)
@@ -1391,6 +1571,7 @@ function createProfilePublisher({
 
 module.exports = {
   sha256Text,
+  buildFavoriteRef,
   resolveSingleExitRef,
   resolveExitRefs,
   createProfilePublisher,

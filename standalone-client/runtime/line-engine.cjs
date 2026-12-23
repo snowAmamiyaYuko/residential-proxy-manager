@@ -16,6 +16,7 @@ const {
   httpsDownloadViaProxy,
   loadCachedOvpnCandidates,
 } = require('./ovpn-feed.cjs')
+const { buildFavoriteRef } = require('./profile-publisher.cjs')
 
 const DELAY_URL = 'https://www.google.co.jp'
 const REPORT_FIELDS = [
@@ -1153,12 +1154,11 @@ function buildEnginePublishPlan({
     entryById.set(identity, entry)
     sourceById.set(identity, {
       node: fav,
-      ref: {
+      ref: buildFavoriteRef(fav, {
         name: fav.name,
-        sourceKind: 'favorite',
         refKey: sha256(fav.name),
         identity,
-      },
+      }),
     })
     nameToIdentity.set(fav.name, identity)
   }
@@ -2320,12 +2320,15 @@ function createLineEngine({
     let synced = true
     let syncError = ''
     let skipped = ''
-    const favRefPayload = {
+    const favRefPayload = buildFavoriteRef(savedNode, {
+      name: cleanLabel,
+      refKey: finalHash,
+      identity: profileKey,
+    }) || {
       name: cleanLabel,
       sourceKind: 'favorite',
       refKey: finalHash,
-      ...(profileKey ? { identity: profileKey } : {}),
-      ...(!profileKey && endpointSig ? { endpoint: endpointSig } : {}),
+      ...(endpointSig ? { endpoint: endpointSig } : {}),
     }
     try {
       if (typeof onAddFavoriteAtomic === 'function') {

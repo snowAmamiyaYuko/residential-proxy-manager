@@ -1,5 +1,7 @@
 import { lineLocation } from '@/utils/line-location'
 
+import { isValidIp } from './quality-library'
+
 type TextFiles = Map<string, () => Promise<string>>
 type ReadArchive = () => Promise<TextFiles>
 
@@ -316,7 +318,7 @@ function parseCheckedAtMs(value?: string): number {
 }
 
 function isCompleteQualityRow(row: Record<string, string>): boolean {
-  const hasIp = Boolean(row.ExitIP?.trim())
+  const hasIp = isValidIp(row.ExitIP)
   const score = metric(row.FraudScore)
   const hasValidScore = score !== null && score >= 0 && score <= 100
   const res = parseResidentialTriState(row.Residential)
@@ -455,7 +457,7 @@ function parseReport(csv: string) {
     if (isDecisiveReportRow(entry) && isNewerReportRow(entry, decisive.get(id))) {
       decisive.set(id, entry)
     }
-    if (entry.Status === 'Passed' && entry.ExitIP?.trim()) {
+    if (entry.Status === 'Passed' && isValidIp(entry.ExitIP)) {
       if (isNewerReportRow(entry, passed.get(id))) {
         passed.set(id, entry)
       }

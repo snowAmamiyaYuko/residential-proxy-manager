@@ -2684,11 +2684,23 @@ const yaml = require('js-yaml')
     const nodeModule = require('node:module')
     if (typeof nodeModule.registerHooks === 'function') {
       const srcRoot = path.resolve(__dirname, '..', 'src')
+      const { fileURLToPath } = require('node:url')
       nodeModule.registerHooks({
         resolve(specifier, context, nextResolve) {
           if (specifier.startsWith('@/')) {
             const rel = specifier.slice(2)
             const candidate = path.join(srcRoot, `${rel}.ts`)
+            if (fs.existsSync(candidate)) {
+              return nextResolve(pathToFileURL(candidate).href, context)
+            }
+          }
+          if (
+            (specifier.startsWith('./') || specifier.startsWith('../')) &&
+            !path.extname(specifier) &&
+            context.parentURL?.startsWith('file:')
+          ) {
+            const parentDir = path.dirname(fileURLToPath(context.parentURL))
+            const candidate = path.resolve(parentDir, `${specifier}.ts`)
             if (fs.existsSync(candidate)) {
               return nextResolve(pathToFileURL(candidate).href, context)
             }
@@ -3935,10 +3947,12 @@ const yaml = require('js-yaml')
       '[PASS] Round 12 Batch A final closure matrix (A3-1 all 6 auto/manual x combined/favorites/tested protected-X cells, domain HTTPS favorite + mixed publish, corrupt-fav vs valid-retired & candidate mismatch fail-closed) verified.',
     )
 
-    // Round 13 Codex A3-1 legacy no-8-hex-suffix favorite upgrade & creation compatibility:
-    // Fix all 3 samples from Codex Round 12 table (`OVPN TCP | JP Tokyo`, `OVPN TCP | JP Tokyo | AABBCCDD`,
-    // and `HTTPS | Tokyo`), covering BOTH upgrade from 423f1ac manifests AND fresh toggleFavorite,
-    // plus retire->re-add, mixed publish, and same-name different-endpoint conflict!
+    // Round 13/14 Codex A3-1 legacy upgrade & unified favorite ref closure matrix:
+    // Covers ALL 4 real 423f1ac legacy formats (`OVPN TCP | JP Tokyo`, `OVPN TCP | JP Tokyo | AABBCCDD`,
+    // plain HTTPS `Tokyo` with 64-hex hash, AND `HTTPS | Tokyo` with uppercase display name `HTTPS | TOKYO`),
+    // plus re-favorite in-place ref repair, next-round background `settleScreeningRound` in BOTH
+    // `combined` (2 exits) and `favorites` (1 exit) modes, ambiguous multi-source fail-closed,
+    // and same-name different-endpoint conflict guard!
     const upgDir = path.join(tmpRoot, 'r13-legacy-upgrade')
     fs.mkdirSync(path.join(upgDir, 'favorites'), { recursive: true })
     fs.mkdirSync(path.join(upgDir, 'profiles'), { recursive: true })
@@ -3969,6 +3983,15 @@ const yaml = require('js-yaml')
       port: 443,
       tls: true,
     }
+    const bareHttpsLabel = 'Tokyo'
+    const bareHttpsKey = sha256Text(bareHttpsLabel)
+    const bareHttpsNode = {
+      name: bareHttpsLabel,
+      type: 'http',
+      server: 'tokyo-bare.example.test',
+      port: 443,
+      tls: true,
+    }
     const suffixOvpnLabel = 'OVPN TCP | JP Tokyo | AABBCCDD'
     const suffixOvpnKey = sha256Text(suffixOvpnLabel)
     const suffixOvpnId = 'OVPN TCP 198.51.190.11:1194 AABBCCDD'
@@ -3987,7 +4010,11 @@ const yaml = require('js-yaml')
       }),
       'utf8',
     )
-    // Simulate persisted 423f1ac favorites & manifest (including 64-hex legacy hash on `HTTPS | Tokyo`!)
+    // Simulate ALL 4 real 423f1ac legacy disk favorites & manifest formats:
+    // - `OVPN TCP | JP Tokyo` -> canonical Profile ID from unique stable-labels
+    // - `OVPN TCP | JP Tokyo | AABBCCDD` -> canonical Profile ID
+    // - `Tokyo` -> 64-hex SHA-256 label hash
+    // - `HTTPS | Tokyo` -> REAL 423f1ac uppercase display name `HTTPS | TOKYO`!
     fs.writeFileSync(
       path.join(upgDir, 'favorites', `${noSuffixOvpnKey}.json`),
       JSON.stringify(noSuffixOvpnNode, null, 2),
@@ -3996,6 +4023,11 @@ const yaml = require('js-yaml')
     fs.writeFileSync(
       path.join(upgDir, 'favorites', `${suffixOvpnKey}.json`),
       JSON.stringify(suffixOvpnNode, null, 2),
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(upgDir, 'favorites', `${bareHttpsKey}.json`),
+      JSON.stringify(bareHttpsNode, null, 2),
       'utf8',
     )
     fs.writeFileSync(
@@ -4027,10 +4059,16 @@ const yaml = require('js-yaml')
                   identity: suffixOvpnId,
                 },
                 {
+                  name: bareHttpsLabel,
+                  sourceKind: 'favorite',
+                  refKey: bareHttpsKey,
+                  identity: bareHttpsKey.toUpperCase(), // real 423f1ac 64-hex hash for `Tokyo`
+                },
+                {
                   name: plainHttpsLabel,
                   sourceKind: 'favorite',
                   refKey: plainHttpsKey,
-                  identity: plainHttpsKey.toUpperCase(), // exact 423f1ac legacy 64-hex label hash!
+                  identity: 'HTTPS | TOKYO', // real 423f1ac uppercase display name for `HTTPS | Tokyo`!
                 },
               ],
             },
@@ -4057,9 +4095,9 @@ const yaml = require('js-yaml')
         reloadCoreConfig: async () => {},
       })
     const upgPub = makeUpgPub()
-    // Upgrade verification: ALL 3 legacy refs must resolve AND synthesize exact original endpoints!
+    // Upgrade verification: ALL 4 real 423f1ac legacy refs must resolve AND synthesize exact original endpoints!
     const upgExits = upgPub.getOverlayExitsForProfile('prof-upg')
-    assert.equal(upgExits.length, 3, 'All 3 upgraded legacy favorites must resolve')
+    assert.equal(upgExits.length, 4, 'All 4 upgraded 423f1ac legacy favorites must resolve')
     const upgComposed = upgPub.applyOverlayToParsedBase(
       composerLib.parseProfileYaml(baseYamlProfileA),
       'prof-upg',
@@ -4073,11 +4111,65 @@ const yaml = require('js-yaml')
       '198.51.190.11',
     )
     assert.equal(
+      upgComposed.proxies.find((p) => p.name === bareHttpsLabel)?.server,
+      'tokyo-bare.example.test',
+    )
+    assert.equal(
       upgComposed.proxies.find((p) => p.name === plainHttpsLabel)?.server,
       'tokyo-legacy.example.test',
     )
+    assert.equal(
+      upgComposed.proxies.find((p) => p.name === plainHttpsLabel)?.port,
+      443,
+    )
 
-    // Fresh toggleFavorite on current version for BOTH no-suffix OpenVPN & plain-name HTTPS
+    // Re-favoriting `HTTPS | Tokyo` on an upgraded 423f1ac manifest repairs the legacy
+    // uppercase `identity: "HTTPS | TOKYO"` ref in-place to verified `endpoint`!
+    const repairRes = await upgPub.addFavoriteAtomic({
+      refKey: plainHttpsKey,
+      node: plainHttpsNode,
+      ref: { name: plainHttpsLabel, sourceKind: 'favorite', refKey: plainHttpsKey },
+      targetUid: 'prof-upg',
+    })
+    assert.equal(repairRes.ok, true)
+    assert.equal(repairRes.synced, true)
+    assert.equal(repairRes.repairedRef, true)
+    const repairedRef = makeUpgPub()
+      .getRefsForProfile('prof-upg')
+      .find((r) => r.name === plainHttpsLabel)
+    assert.equal(repairedRef?.identity, undefined, 'Repaired plain HTTPS ref must not carry raw uppercase display name identity')
+    assert.equal(repairedRef?.endpoint, 'http||tokyo-legacy.example.test:443')
+
+    // Ambiguous multi-source disk files (different endpoints in favorites/ vs retired-favorites/)
+    // under a legacy non-Profile-ID ref without endpoint must fail closed!
+    const ambigDir = path.join(tmpRoot, 'r14-legacy-ambig')
+    fs.mkdirSync(path.join(ambigDir, 'favorites'), { recursive: true })
+    fs.mkdirSync(path.join(ambigDir, 'retired-favorites'), { recursive: true })
+    fs.writeFileSync(
+      path.join(ambigDir, 'favorites', `${plainHttpsKey}.json`),
+      JSON.stringify(plainHttpsNode, null, 2),
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(ambigDir, 'retired-favorites', `${plainHttpsKey}.json`),
+      JSON.stringify({ ...plainHttpsNode, server: 'other-tokyo.example.test' }, null, 2),
+      'utf8',
+    )
+    assert.equal(
+      resolveExitRefs(ambigDir, [
+        {
+          name: plainHttpsLabel,
+          sourceKind: 'favorite',
+          refKey: plainHttpsKey,
+          identity: 'HTTPS | TOKYO',
+        },
+      ]).length,
+      0,
+      'Legacy display-name ref with two distinct valid endpoints on disk must fail closed',
+    )
+
+    // Fresh toggleFavorite + duplicate favorite + leave inactive + next-round settleScreeningRound
+    // in BOTH `combined` (2 exits) AND `favorites` (1 exit) modes!
     const freshUpgDir = path.join(tmpRoot, 'r13-fresh-no-suffix')
     fs.mkdirSync(path.join(freshUpgDir, 'favorites'), { recursive: true })
     fs.mkdirSync(path.join(freshUpgDir, 'profiles'), { recursive: true })
@@ -4086,6 +4178,16 @@ const yaml = require('js-yaml')
       fakeOvpn
         .replace('proto tcp', 'proto tcp-client')
         .replace('198.51.100.42', '198.51.190.10'),
+      'utf8',
+    )
+    const nextRoundOvpnId = 'OVPN TCP 198.51.191.20:1194 EE112233'
+    const nextRoundOvpnFile = '198.51.191.20-1194-tcp-client-EE11223300000000.ovpn'
+    const nextRoundOvpnPath = path.join(freshUpgDir, 'profiles', nextRoundOvpnFile)
+    fs.writeFileSync(
+      nextRoundOvpnPath,
+      fakeOvpn
+        .replace('proto tcp', 'proto tcp-client')
+        .replace('198.51.100.42', '198.51.191.20'),
       'utf8',
     )
     fs.writeFileSync(
@@ -4099,7 +4201,7 @@ const yaml = require('js-yaml')
         composerLib,
         getCurrentUid: () => 'prof-fresh',
         readBaseProfileYaml: () => baseYamlProfileA,
-        getProtectedActiveNodeNames: async () => [],
+        getProtectedActiveNodeNames: async () => [], // HTTPS is NOT active/protected!
         resolveRefIdentity: (ref, node) =>
           resolveNodeIdentity(
             node || { name: ref?.name || '' },
@@ -4136,6 +4238,14 @@ const yaml = require('js-yaml')
       assert.equal(f2.ok, true)
       assert.equal(f2.synced, true)
 
+      // Duplicate favorite call on same endpoint must stay synced and keep exact endpoint
+      const f2Dup = await freshUpgEngine.toggleFavorite({
+        label: plainHttpsLabel,
+        favorite: true,
+      })
+      assert.equal(f2Dup.ok, true)
+      assert.equal(f2Dup.synced, true)
+
       const rebuiltFresh = makeFreshUpgPub()
       assert.equal(rebuiltFresh.getOverlayExitsForProfile('prof-fresh').length, 2)
       assert.equal(
@@ -4149,6 +4259,102 @@ const yaml = require('js-yaml')
           .getOverlayExitsForProfile('prof-fresh')
           .find((n) => n.name === plainHttpsLabel)?.server,
         'tokyo-legacy.example.test',
+      )
+
+      // Remove no-suffix OVPN favorite so ONLY inactive `HTTPS | Tokyo` favorite remains,
+      // then run real `settleScreeningRound` with a brand-new OpenVPN candidate in BOTH
+      // `combined` (must publish 2 exits!) and `favorites` (must publish 1 exit, zero abort!).
+      await freshUpgEngine.toggleFavorite({
+        label: noSuffixOvpnLabel,
+        favorite: false,
+      })
+      const nextRoundRows = [
+        {
+          Profile: nextRoundOvpnId,
+          Status: 'Passed',
+          ExitIP: '203.0.119.20',
+          FraudScore: 1,
+          Residential: true,
+          Mbps: 62,
+          DelayMs: 80,
+          Country: 'JP',
+          Region: 'Osaka',
+          City: 'Osaka',
+          CheckedAt: new Date(tBatch + 60_000).toISOString(),
+          IpObservedAt: new Date(tBatch + 60_000).toISOString(),
+        },
+      ]
+      const nextRoundByProfile = new Map([
+        [
+          nextRoundOvpnId,
+          {
+            fullPath: nextRoundOvpnPath,
+            node: {
+              name: nextRoundOvpnId,
+              type: 'openvpn',
+              proto: 'tcp',
+              server: '198.51.191.20',
+              port: 1194,
+            },
+          },
+        ],
+      ])
+
+      const combinedSettled = await settleScreeningRound({
+        engineDir: freshUpgDir,
+        rows: nextRoundRows,
+        byProfileId: nextRoundByProfile,
+        conditions: { ...a21Cond, publishMode: 'combined', publishLimit: 12 },
+        publishBaseline: freshUpgPub.captureBaseline(),
+        onPublishExits: (payload) => freshUpgPub.publishOverlay(payload),
+        now: tBatch + 60_000,
+        qualityLib,
+      })
+      assert.equal(combinedSettled.published, 2, 'Next-round combined publish MUST retain inactive HTTPS | Tokyo + new OVPN (2 exits)')
+      const rebuiltAfterCombined = makeFreshUpgPub()
+      const composedCombined = rebuiltAfterCombined.applyOverlayToParsedBase(
+        composerLib.parseProfileYaml(baseYamlProfileA),
+        'prof-fresh',
+      )
+      assert.equal(rebuiltAfterCombined.getOverlayExitsForProfile('prof-fresh').length, 2)
+      assert.equal(
+        composedCombined.proxies.find((p) => p.name === plainHttpsLabel)?.server,
+        'tokyo-legacy.example.test',
+      )
+      assert.equal(
+        composedCombined.proxies.find((p) => p.name === plainHttpsLabel)?.port,
+        443,
+      )
+      const persistedHttpsRef = rebuiltAfterCombined
+        .getRefsForProfile('prof-fresh')
+        .find((r) => r.name === plainHttpsLabel)
+      assert.equal(persistedHttpsRef?.identity, undefined)
+      assert.equal(persistedHttpsRef?.endpoint, 'http||tokyo-legacy.example.test:443')
+
+      const favOnlySettled = await settleScreeningRound({
+        engineDir: freshUpgDir,
+        rows: nextRoundRows,
+        byProfileId: nextRoundByProfile,
+        conditions: { ...a21Cond, publishMode: 'favorites', publishLimit: 12 },
+        publishBaseline: freshUpgPub.captureBaseline(),
+        onPublishExits: (payload) => freshUpgPub.publishOverlay(payload),
+        now: tBatch + 120_000,
+        qualityLib,
+      })
+      assert.equal(favOnlySettled.published, 1, 'Next-round favorites-only publish MUST publish inactive HTTPS | Tokyo (1 exit, zero abort)')
+      const rebuiltAfterFavOnly = makeFreshUpgPub()
+      const composedFavOnly = rebuiltAfterFavOnly.applyOverlayToParsedBase(
+        composerLib.parseProfileYaml(baseYamlProfileA),
+        'prof-fresh',
+      )
+      assert.equal(rebuiltAfterFavOnly.getOverlayExitsForProfile('prof-fresh').length, 1)
+      assert.equal(
+        composedFavOnly.proxies.find((p) => p.name === plainHttpsLabel)?.server,
+        'tokyo-legacy.example.test',
+      )
+      assert.equal(
+        composedFavOnly.proxies.find((p) => p.name === plainHttpsLabel)?.port,
+        443,
       )
 
       // Same-name different-endpoint conflict on plain-name HTTPS must still be blocked!
@@ -4169,12 +4375,22 @@ const yaml = require('js-yaml')
         true,
         'Different endpoint under same plain HTTPS label must throw FAVORITE_IDENTITY_CONFLICT',
       )
+      assert.equal(
+        JSON.parse(
+          fs.readFileSync(
+            path.join(freshUpgDir, 'favorites', `${plainHttpsKey}.json`),
+            'utf8',
+          ),
+        ).server,
+        'tokyo-legacy.example.test',
+        'Conflict rejection must leave original favorite disk file completely untouched',
+      )
     } finally {
       freshUpgEngine.dispose()
     }
 
     console.log(
-      '[PASS] Round 13 Batch A closure matrix (A3-1 legacy no-8-hex-suffix OpenVPN & plain HTTPS upgrade + fresh toggleFavorite + endpoint conflict guard) verified.',
+      '[PASS] Round 13/14 Batch A closure matrix (A3-1 all 4 real 423f1ac legacy formats, re-favorite repair, next-round combined=2 & favorites=1 publish, ambiguous fail-closed, endpoint conflict guard) verified.',
     )
 
     console.log(

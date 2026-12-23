@@ -1626,5 +1626,113 @@ describe('quality-library', () => {
     )
     expect(earlierUnreadableControl.taskRoundSource).toBe('report_estimate')
     expect(earlierUnreadableControl.lines[0].inLatestTaskRound).toBe(true)
+
+    // Round 14 Codex A3-2: ExitIP validity parity between line-archive & quality-library
+    // Covers blank, malformed IPv4 (`192.0.2.999`), non-IP text, valid IPv4 (`192.0.2.7`),
+    // and valid compressed IPv6 (`2001:db8::7`) across ALL 3 historical variants (risk 2 / 6 / none)
+    // AND ALL 3 summary paths (matched v2 summary, no summary, older v2 summary).
+    const r14IpCases = [
+      { ip: '', valid: false },
+      { ip: '192.0.2.999', valid: false },
+      { ip: 'not-an-ip', valid: false },
+      { ip: '192.0.2.7', valid: true },
+      { ip: '2001:db8::7', valid: true },
+    ] as const
+    const r14R1Ts = Date.parse('2026-12-23T09:00:00Z')
+    const r14R2Ts = Date.parse('2026-12-23T11:00:00Z')
+
+    for (const summaryMode of ['matched', 'none', 'older'] as const) {
+      for (const { ip, valid } of r14IpCases) {
+        for (const oldRisk of [2, 6, null] as const) {
+          const r2Row = `"${idX2}","Passed","${ip}","2","true","50","88","JP","Tokyo","Chuo","2026-12-23T11:00:00Z",""`
+          const files = new Map<string, () => Promise<string>>([
+            ['stable-labels.json', async () => JSON.stringify({ [idX2]: lblX2 })],
+            [
+              'reports/2026-12-23_11-00-00_222222/results.csv',
+              async () => [hdr, r2Row].join('\r\n'),
+            ],
+          ])
+          if (oldRisk !== null) {
+            files.set(
+              'reports/2026-12-23_09-00-00_111111/results.csv',
+              async () =>
+                [
+                  hdr,
+                  `"${idX2}","Passed","192.0.2.7","${oldRisk}","true","50","88","JP","Tokyo","Chuo","2026-12-23T09:00:00Z",""`,
+                ].join('\r\n'),
+            )
+          }
+          if (summaryMode === 'matched') {
+            files.set(
+              'last-screen.json',
+              async () =>
+                JSON.stringify({
+                  version: 2,
+                  taskId: '2026-12-23_11-00-00_222222',
+                  reportRound: '2026-12-23_11-00-00_222222',
+                  lastAt: Date.parse('2026-12-23T11:01:00Z'),
+                  status: 'completed',
+                  total: 1,
+                  passed: 1,
+                  passedIds: [idX2],
+                }),
+            )
+          } else if (summaryMode === 'older') {
+            files.set(
+              'last-screen.json',
+              async () =>
+                JSON.stringify({
+                  version: 2,
+                  taskId: '2026-12-23_09-00-00_111111',
+                  reportRound: '2026-12-23_09-00-00_111111',
+                  lastAt: Date.parse('2026-12-23T09:01:00Z'),
+                  status: 'completed',
+                  total: 1,
+                  passed: oldRisk !== null ? 1 : 0,
+                  passedIds: oldRisk !== null ? [idX2] : [],
+                }),
+            )
+          }
+
+          const arc = await loadArchive(async () => files)
+          const ents = entriesFromArchive(arc, preflightCond)
+          const roundIds = arc.lines
+            .filter((l) => l.inLatestTaskRound === true)
+            .map((l) => (l.profileId || l.key).trim().toUpperCase())
+          const testedPlan = selectPublishPlan({
+            entries: ents,
+            conditions: { publishMode: 'tested', publishLimit: 12 },
+            currentRoundPassedIds: roundIds,
+          })
+          const combinedPlan = selectPublishPlan({
+            entries: ents,
+            conditions: { publishMode: 'combined', publishLimit: 12 },
+            currentRoundPassedIds: roundIds,
+          })
+
+          if (!valid) {
+            expect(testedPlan.counts.totalSelected).toBe(0)
+            expect(combinedPlan.counts.testedAdded).toBe(0)
+            expect(roundIds).toEqual([])
+            if (summaryMode === 'matched') {
+              expect(arc.missingCurrentRoundEvidenceCount).toBe(1)
+              expect(arc.taskRoundSource).toBe('settled_without_report')
+            }
+            // Historical evidence from Round 1 remains intact when present
+            if (oldRisk !== null) {
+              const e = ents.find((item) => item.identity === idX2)
+              expect(e?.quality.measuredAt).toBe(r14R1Ts)
+            }
+          } else {
+            expect(testedPlan.counts.totalSelected).toBe(1)
+            expect(combinedPlan.counts.testedAdded).toBe(1)
+            expect(roundIds).toEqual([idX2])
+            expect(arc.missingCurrentRoundEvidenceCount).toBeUndefined()
+            const e = ents.find((item) => item.identity === idX2)
+            expect(e?.quality.measuredAt).toBe(r14R2Ts)
+          }
+        }
+      }
+    }
   })
 })
