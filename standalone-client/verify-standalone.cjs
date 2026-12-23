@@ -3663,6 +3663,278 @@ const yaml = require('js-yaml')
       '[PASS] Round 11 Batch A final closure matrix (A3-1 cross-profile same-name identity conflict guard + synthesized server verification, A3-2 desktop readArchiveSnapshot missing/oversized/same-second reconciliation, A2-2 reverse-order ipObservedAt) verified.',
     )
 
+    // Round 12 Codex Batch A closure verification:
+    // (1) A3-1 ALL 6 cells (auto/manual x combined/favorites/tested) for BOTH retired-protected
+    //     and still-favorited active X (192.0.2.1) vs colliding same-name candidate Y (192.0.2.2)
+    for (const xRetired of [true, false]) {
+      for (const favMode of ['auto', 'manual']) {
+        for (const pubMode of ['combined', 'favorites', 'tested']) {
+          const cellDir = path.join(
+            tmpRoot,
+            `r12-cell-${xRetired ? 'ret' : 'fav'}-${favMode}-${pubMode}`,
+          )
+          fs.mkdirSync(path.join(cellDir, 'favorites'), { recursive: true })
+          fs.mkdirSync(path.join(cellDir, 'profiles'), { recursive: true })
+          const cellDigest = '11223344'
+          const cellLabel = `OVPN TCP | 50.0 Mbps | JP Tokyo | 203.0.113.1 | ${cellDigest}`
+          const cellKey = sha256Text(cellLabel)
+          const cellNodeX = {
+            name: cellLabel,
+            type: 'openvpn',
+            server: '192.0.2.1',
+            port: 1194,
+            proto: 'tcp',
+          }
+          const cellIdX = `OVPN TCP 192.0.2.1:1194 ${cellDigest}`
+          const cellIdY = `OVPN TCP 192.0.2.2:1194 ${cellDigest}`
+          const yFileName = `192.0.2.2-1194-tcp-client-${cellDigest}00000000.ovpn`
+          const yFullPath = path.join(cellDir, 'profiles', yFileName)
+          const yOvpnText = fakeOvpn
+            .replace('proto tcp', 'proto tcp-client')
+            .replace('198.51.100.42', '192.0.2.2')
+          fs.writeFileSync(yFullPath, yOvpnText, 'utf8')
+          const parsedY = parseOvpnToMihomoNode(yFileName, yOvpnText)
+          assert.equal(parsedY.name, cellIdY)
+
+          // Historical stable-labels.json maps candidate Y's identity to the shared label L!
+          fs.writeFileSync(
+            path.join(cellDir, 'stable-labels.json'),
+            JSON.stringify({ [cellIdY]: cellLabel }),
+            'utf8',
+          )
+
+          let cellProtected = [cellLabel]
+          const makeCellPub = () =>
+            createProfilePublisher({
+              engineDir: cellDir,
+              composerLib,
+              getCurrentUid: () => 'prof-A',
+              readBaseProfileYaml: () => baseYamlProfileA,
+              getProtectedActiveNodeNames: async () => cellProtected,
+              getExcludedFavoriteKeys: () =>
+                readExcludedFavoriteKeysForEngine(cellDir, qualityLib),
+              getExcludedIdentities: () =>
+                readExcludedIdentitiesForEngine(cellDir, qualityLib),
+              reloadCoreConfig: async () => {},
+            })
+          const cellPub = makeCellPub()
+          await cellPub.addFavoriteAtomic({
+            refKey: cellKey,
+            node: cellNodeX,
+            ref: {
+              name: cellLabel,
+              sourceKind: 'favorite',
+              refKey: cellKey,
+              identity: cellIdX,
+            },
+            targetUid: 'prof-A',
+          })
+          if (xRetired) {
+            const retRes = await cellPub.retireFavoriteFromOverlay({
+              refKey: cellKey,
+              targetUid: 'prof-A',
+            })
+            assert.equal(retRes.keptForActiveChain, true)
+          }
+
+          // Now run real settleScreeningRound where candidate Y passes!
+          await settleScreeningRound({
+            engineDir: cellDir,
+            rows: [
+              {
+                Profile: cellIdY,
+                Status: 'Passed',
+                ExitIP: '203.0.113.2',
+                FraudScore: 1,
+                Residential: true,
+                Mbps: 65,
+                DelayMs: 75,
+                CheckedAt: new Date(tBatch + 5000).toISOString(),
+              },
+            ],
+            byProfileId: new Map([[cellIdY, { node: parsedY, fullPath: yFullPath }]]),
+            conditions: {
+              ...a21Cond,
+              favoriteMode: favMode,
+              publishMode: pubMode,
+              publishLimit: 12,
+            },
+            publishBaseline: cellPub.captureBaseline(),
+            onPublishExits: async ({ baseline, refs, publishMode, excludedFavoriteKeys }) =>
+              cellPub.publishOverlay({
+                baseline,
+                refs,
+                publishMode,
+                excludedFavoriteKeys,
+              }),
+            now: tBatch + 5000,
+            qualityLib,
+          })
+
+          // Verify reconstructed publisher & synthesized config STILL route L to 192.0.2.1 (X)!
+          const rebuilt = makeCellPub()
+          const heldRefs = rebuilt.getRefsForProfile('prof-A')
+          assert.equal(heldRefs.length, 1)
+          assert.equal(heldRefs[0].identity, cellIdX)
+          assert.equal(heldRefs[0].sourceKind, 'favorite')
+          assert.equal(
+            rebuilt.getOverlayExitsForProfile('prof-A')[0]?.server,
+            '192.0.2.1',
+            `A3-1 (${xRetired ? 'retired' : 'fav'}/${favMode}/${pubMode}): active X must stay 192.0.2.1`,
+          )
+          const composed = rebuilt.applyOverlayToParsedBase(
+            composerLib.parseProfileYaml(baseYamlProfileA),
+            'prof-A',
+          )
+          assert.equal(
+            composed.proxies.find((p) => p.name === cellLabel)?.server,
+            '192.0.2.1',
+          )
+          // In auto mode, colliding Y must NOT be marked favorite=true in quality-state.json!
+          if (favMode === 'auto') {
+            assert.equal(
+              readQualityState(cellDir).entries[cellIdY]?.favorite,
+              false,
+              'Conflicting auto-favorite candidate Y must NOT be marked favorite=true',
+            )
+          }
+          // After leaving retired X, cleanupRetiredUnlocked cleans it cleanly
+          if (xRetired) {
+            cellProtected = []
+            const cleaned = await cellPub.cleanupRetiredUnlocked('prof-A')
+            assert.equal(cleaned.cleaned, 1)
+          }
+        }
+      }
+    }
+
+    // (2) A3-1 Domain HTTPS favorite regression + IPv4 control + mixed publish (2 exits)
+    const httpsDir = path.join(tmpRoot, 'r12-domain-https')
+    fs.mkdirSync(path.join(httpsDir, 'favorites'), { recursive: true })
+    fs.mkdirSync(path.join(httpsDir, 'profiles'), { recursive: true })
+    const httpsName = 'HTTPS | JP Tokyo | 203.0.113.22 | 5678EF01'
+    const httpsKey = sha256Text(httpsName)
+    const httpsNode = {
+      name: httpsName,
+      type: 'http',
+      server: 'jp-edge.example.test',
+      port: 443,
+      tls: true,
+    }
+    const httpsIdUpper = 'HTTPS JP-EDGE.EXAMPLE.TEST:443 5678EF01'
+    const ovpnDigestH = '99AABBCC'
+    const ovpnNameH = `OVPN TCP | 60.0 Mbps | JP Osaka | 203.0.113.33 | ${ovpnDigestH}`
+    const ovpnIdH = `OVPN TCP 198.51.180.1:1194 ${ovpnDigestH}`
+    const ovpnFileH = `198.51.180.1-1194-tcp-client-${ovpnDigestH}00000000.ovpn`
+    fs.writeFileSync(
+      path.join(httpsDir, 'profiles', ovpnFileH),
+      fakeOvpn
+        .replace('proto tcp', 'proto tcp-client')
+        .replace('198.51.100.42', '198.51.180.1'),
+      'utf8',
+    )
+    const makeHttpsPub = () =>
+      createProfilePublisher({
+        engineDir: httpsDir,
+        composerLib,
+        getCurrentUid: () => 'prof-https',
+        readBaseProfileYaml: () => baseYamlProfileA,
+        getProtectedActiveNodeNames: async () => [],
+        reloadCoreConfig: async () => {},
+      })
+    const httpsPub = makeHttpsPub()
+    const addHttpsRes = await httpsPub.addFavoriteAtomic({
+      refKey: httpsKey,
+      node: httpsNode,
+      ref: {
+        name: httpsName,
+        sourceKind: 'favorite',
+        refKey: httpsKey,
+        identity: httpsIdUpper,
+      },
+      targetUid: 'prof-https',
+    })
+    assert.equal(addHttpsRes.ok, true)
+    assert.equal(addHttpsRes.synced, true, 'Domain HTTPS favorite must sync cleanly')
+    const rebuiltHttps = makeHttpsPub()
+    assert.equal(rebuiltHttps.getOverlayExitsForProfile('prof-https').length, 1)
+    assert.equal(
+      rebuiltHttps.getOverlayExitsForProfile('prof-https')[0]?.server,
+      'jp-edge.example.test',
+    )
+    const mixedHttpsPub = await httpsPub.publishOverlay({
+      baseline: httpsPub.captureBaseline(),
+      refs: [
+        {
+          name: httpsName,
+          sourceKind: 'favorite',
+          refKey: httpsKey,
+          identity: httpsIdUpper,
+        },
+        {
+          name: ovpnNameH,
+          sourceKind: 'candidate',
+          refFile: ovpnFileH,
+          identity: ovpnIdH,
+        },
+      ],
+      publishMode: 'combined',
+      mergeLatestFavorites: true,
+    })
+    assert.equal(mixedHttpsPub.ok, true)
+    assert.equal(mixedHttpsPub.published, 2, 'Combined publish with domain HTTPS + OpenVPN must publish 2 exits')
+
+    // (3) A3-1 Corrupt favorites/ (missing proto) vs valid retired-favorites/ + mismatched candidate identity
+    const corruptDir = path.join(tmpRoot, 'r12-corrupt-read-guard')
+    fs.mkdirSync(path.join(corruptDir, 'favorites'), { recursive: true })
+    fs.mkdirSync(path.join(corruptDir, 'retired-favorites'), { recursive: true })
+    fs.mkdirSync(path.join(corruptDir, 'profiles'), { recursive: true })
+    const cDigest = 'DD112233'
+    const cName = `OVPN TCP | 50.0 Mbps | JP Tokyo | 203.0.113.88 | ${cDigest}`
+    const cKey = sha256Text(cName)
+    const cIdX = `OVPN TCP 192.0.2.10:1194 ${cDigest}`
+    // Corrupt favorites/ file (missing proto, wrong server 192.0.2.99)
+    fs.writeFileSync(
+      path.join(corruptDir, 'favorites', `${cKey}.json`),
+      JSON.stringify({ name: cName, type: 'openvpn', server: '192.0.2.99', port: 1194 }),
+      'utf8',
+    )
+    // Valid matching retired-favorites/ file (192.0.2.10, proto tcp)
+    fs.writeFileSync(
+      path.join(corruptDir, 'retired-favorites', `${cKey}.json`),
+      JSON.stringify({ name: cName, type: 'openvpn', proto: 'tcp', server: '192.0.2.10', port: 1194 }),
+      'utf8',
+    )
+    const resolvedFromValidRetired = resolveExitRefs(corruptDir, [
+      { name: cName, sourceKind: 'favorite', refKey: cKey, identity: cIdX },
+    ])
+    assert.equal(resolvedFromValidRetired.length, 1)
+    assert.equal(
+      resolvedFromValidRetired[0].server,
+      '192.0.2.10',
+      'Matching retired-favorites file must beat unverifiable/corrupt favorites file',
+    )
+    // Mismatched candidate identity must fail closed!
+    const mismatchOvpnFile = `192.0.2.77-1194-tcp-client-${cDigest}00000000.ovpn`
+    fs.writeFileSync(
+      path.join(corruptDir, 'profiles', mismatchOvpnFile),
+      fakeOvpn
+        .replace('proto tcp', 'proto tcp-client')
+        .replace('198.51.100.42', '192.0.2.77'),
+      'utf8',
+    )
+    assert.equal(
+      resolveExitRefs(corruptDir, [
+        { name: cName, sourceKind: 'candidate', refFile: mismatchOvpnFile, identity: cIdX },
+      ]).length,
+      0,
+      'Candidate ref whose .ovpn parses to a different server/identity must fail closed',
+    )
+
+    console.log(
+      '[PASS] Round 12 Batch A final closure matrix (A3-1 all 6 auto/manual x combined/favorites/tested protected-X cells, domain HTTPS favorite + mixed publish, corrupt-fav vs valid-retired & candidate mismatch fail-closed) verified.',
+    )
+
     console.log(
       '[PASS] Round 5/6/7 regression matrix (URLTest auto<->fixed mode+node compensation, baseline GET failure 0-write abort, unfix missing-group & persistent type-change 0-compensation-write rejection, implicit GLOBAL rejection & mismatch, atomic runtime-config.yaml write-failure recovery) verified.',
     )

@@ -245,6 +245,7 @@
       "statTotal": "Archived",
       "statPublishable": "Est. Publishable",
       "statExcludedBadFav": "Rejected Favorites Excluded",
+      "statMissingRoundEvidence": "Round Report Missing",
       "statOfflineFav": "Offline Favorites Kept",
       "statRecheck": "Recheck / IP Changed",
       "statPrune": "Confirmed Prune",

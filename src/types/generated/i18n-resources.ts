@@ -513,6 +513,7 @@ export interface TranslationResources {
           saveProfile: string
           selectProfile: string
           statExcludedBadFav: string
+          statMissingRoundEvidence: string
           statOfflineFav: string
           statPrune: string
           statPublishable: string

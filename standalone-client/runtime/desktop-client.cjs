@@ -356,13 +356,14 @@ function readArchiveSnapshot(archiveDir) {
     for (const round of rounds) {
       const relPath = `reports/${round}/results.csv`
       const fullPath = path.join(root, 'reports', round, 'results.csv')
+      let mtimeMs
       try {
         const st = fs.statSync(fullPath)
         if (!st.isFile()) {
           reportMeta.push({ round, readable: false, reason: 'missing' })
           continue
         }
-        const mtimeMs = Math.floor(st.mtimeMs)
+        mtimeMs = Math.floor(st.mtimeMs)
         if (st.size > ARCHIVE_MAX_BYTES) {
           reportMeta.push({
             round,
@@ -381,6 +382,7 @@ function readArchiveSnapshot(archiveDir) {
           round,
           readable: false,
           reason: err?.code === 'ENOENT' ? 'missing' : 'read_error',
+          ...(mtimeMs !== undefined ? { mtimeMs } : {}),
         })
       }
     }

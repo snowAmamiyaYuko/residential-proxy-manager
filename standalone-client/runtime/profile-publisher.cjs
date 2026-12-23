@@ -37,11 +37,19 @@ function extractConcreteNodeIdentity(node) {
   const digest =
     /(?: \| |^(?:OVPN (?:TCP|UDP)|HTTPS) \S+ )([a-f0-9]{8})$/i.exec(name)?.[1]
   if (digest && typeof node.server === 'string' && node.port !== undefined) {
+    const server = node.server.trim().toUpperCase()
+    const port = Number(node.port)
+    if (!server || !Number.isInteger(port) || port < 1 || port > 65535) {
+      return ''
+    }
     if (kind === 'openvpn' && typeof node.proto === 'string') {
-      return `OVPN ${node.proto.toUpperCase()} ${node.server}:${Number(node.port)} ${digest.toUpperCase()}`
+      const proto = node.proto.trim().toUpperCase()
+      if (proto === 'TCP' || proto === 'UDP') {
+        return `OVPN ${proto} ${server}:${port} ${digest.toUpperCase()}`
+      }
     }
     if (kind === 'http' && node.tls === true) {
-      return `HTTPS ${node.server.trim().toLowerCase()}:${Number(node.port)} ${digest.toUpperCase()}`
+      return `HTTPS ${server}:${port} ${digest.toUpperCase()}`
     }
   }
   return ''
@@ -57,24 +65,28 @@ function concreteNodeEndpointSignature(node) {
   return `${type}|${proto}|${server}:${port}`
 }
 
-function doesDiskNodeMatchExpectedIdentity(parsedNode, expectedIdentity) {
-  const expected = String(expectedIdentity || '').trim().toUpperCase()
-  if (!expected) return true
-  const actual = extractConcreteNodeIdentity(parsedNode)
-  if (actual) return actual === expected
-  return true
-}
-
 /**
  * Resolves a single lightweight non-secret overlay reference strictly from
- * persisted files on disk (`favorites/`, `retired-favorites/`, or `profiles/`).
- * Never relies on transient in-memory objects so restarts always restore the
- * exact same node set (R-P1-06). When `ref.identity` is present, verifies the
- * disk node matches `ref.identity` so a same-name node from another profile can
- * never silently hijack an existing reference (A3-1).
+ * persisted files on disk (`favorites/`, `retired-favorites/`, or `profiles/`),
+ * returning both the resolved node and an explicit diagnostic reason
+ * (`ok` | `missing` | `identity_mismatch`).
+ *
+ * When `ref.identity` is declared:
+ * - Both OpenVPN and domain/IPv4 HTTPS identities are compared in canonical
+ *   uppercase form so valid domain HTTPS favorites never fail verification.
+ * - Exact matching backing files (including `retired-favorites/` when a
+ *   corrupted/unverifiable `favorites/` copy exists) take precedence.
+ * - Both `favorite` AND `candidate` refs fail closed on identity mismatch or
+ *   unverifiable disk files when an expected identity was explicitly declared.
  */
-function resolveSingleExitRef(engineDir, ref) {
-  if (!ref || typeof ref.name !== 'string' || !ref.name) return null
+function resolveSingleExitRefWithMeta(engineDir, ref) {
+  if (!ref || typeof ref.name !== 'string' || !ref.name) {
+    return { node: null, reason: 'missing' }
+  }
+  const expectedIdentity =
+    typeof ref.identity === 'string' && ref.identity.trim()
+      ? ref.identity.trim().toUpperCase()
+      : ''
 
   if (ref.sourceKind === 'favorite' && typeof ref.refKey === 'string') {
     const safeKey = path.basename(ref.refKey)
@@ -89,38 +101,58 @@ function resolveSingleExitRef(engineDir, ref) {
       readJsonSafe(retiredPath, null),
     ].filter((item) => item && typeof item === 'object')
 
-    const expectedIdentity =
-      typeof ref.identity === 'string' && ref.identity.trim()
-        ? ref.identity.trim().toUpperCase()
-        : ''
-    for (const parsed of candidates) {
-      const node = structuredClone(parsed)
-      delete node['dialer-proxy']
-      node.name = ref.name
-      if (doesDiskNodeMatchExpectedIdentity(node, expectedIdentity)) {
-        return node
-      }
+    if (candidates.length === 0) {
+      return { node: null, reason: 'missing' }
     }
-    return null
+
+    if (expectedIdentity) {
+      for (const parsed of candidates) {
+        const rawActual = extractConcreteNodeIdentity(parsed)
+        const withRefName = structuredClone(parsed)
+        delete withRefName['dialer-proxy']
+        withRefName.name = ref.name
+        const actual = rawActual || extractConcreteNodeIdentity(withRefName)
+        if (actual && actual === expectedIdentity) {
+          return { node: withRefName, reason: 'ok' }
+        }
+      }
+      return { node: null, reason: 'identity_mismatch' }
+    }
+
+    const first = structuredClone(candidates[0])
+    delete first['dialer-proxy']
+    first.name = ref.name
+    return { node: first, reason: 'ok' }
   }
 
   if (ref.sourceKind === 'candidate' && typeof ref.refFile === 'string') {
     const candPath = path.join(engineDir, 'profiles', path.basename(ref.refFile))
-    if (fs.existsSync(candPath)) {
-      try {
-        const text = fs.readFileSync(candPath, 'utf8')
-        const parsed = parseOvpnToMihomoNode(path.basename(candPath), text)
-        if (parsed) {
-          delete parsed['dialer-proxy']
-          parsed.name = ref.name
-          return parsed
-        }
-      } catch {}
+    if (!fs.existsSync(candPath)) {
+      return { node: null, reason: 'missing' }
     }
-    return null
+    try {
+      const text = fs.readFileSync(candPath, 'utf8')
+      const parsed = parseOvpnToMihomoNode(path.basename(candPath), text)
+      if (!parsed) return { node: null, reason: 'missing' }
+      if (expectedIdentity) {
+        const actual = extractConcreteNodeIdentity(parsed)
+        if (!actual || actual !== expectedIdentity) {
+          return { node: null, reason: 'identity_mismatch' }
+        }
+      }
+      delete parsed['dialer-proxy']
+      parsed.name = ref.name
+      return { node: parsed, reason: 'ok' }
+    } catch {
+      return { node: null, reason: 'missing' }
+    }
   }
 
-  return null
+  return { node: null, reason: 'missing' }
+}
+
+function resolveSingleExitRef(engineDir, ref) {
+  return resolveSingleExitRefWithMeta(engineDir, ref).node
 }
 
 function resolveExitRefs(engineDir, refs = []) {
@@ -351,55 +383,135 @@ function createProfilePublisher({
       )
     }
 
-    // R-P0-05 + R-P1-06: Protect ALL active single-hop/fixed/chain exits inside
-    // commitOverlayUnlocked itself so NO caller (publish, addFavorite, retire,
-    // cleanup) can ever silently drop an active exit whose backing file is missing.
+    // R-P0-05 + R-P1-06 + A3-1: Reserve ALL active protected single-hop/fixed/chain
+    // exits FIRST with their verified identity & endpoint so NO incoming same-name
+    // candidate or favorite for a different node can ever hijack an active exit!
     const prevManifest = structuredClone(manifest)
     const prevEntry = prevManifest.byProfile[targetUid]
     const protectedNodes = await collectProtectedNodeNames(targetUid)
+    const protectedPrevByName = new Map()
+    const mergedRequired = new Set(requiredRefNames)
+    for (const prevRef of prevEntry?.refs || []) {
+      if (!prevRef?.name || !protectedNodes.has(prevRef.name)) continue
+      const prevMeta = resolveSingleExitRefWithMeta(engineDir, prevRef)
+      const prevNode = prevMeta.node
+      const prevId =
+        (typeof prevRef.identity === 'string' &&
+          prevRef.identity.trim().toUpperCase()) ||
+        extractConcreteNodeIdentity(prevNode)
+      const prevEndpoint = concreteNodeEndpointSignature(prevNode)
+      protectedPrevByName.set(prevRef.name, {
+        ref: prevRef,
+        id: prevId,
+        endpoint: prevEndpoint,
+      })
+      mergedRequired.add(prevRef.name)
+    }
+
+    const isVerifiedSameProtectedSource = (incomingRef, prevInfo) => {
+      const incMeta = resolveSingleExitRefWithMeta(engineDir, incomingRef)
+      if (!incMeta.node) return false
+      const incId =
+        (typeof incomingRef.identity === 'string' &&
+          incomingRef.identity.trim().toUpperCase()) ||
+        extractConcreteNodeIdentity(incMeta.node)
+      const incEndpoint = concreteNodeEndpointSignature(incMeta.node)
+      if (prevInfo.id && incId) {
+        if (prevInfo.id !== incId) return false
+        if (
+          prevInfo.endpoint &&
+          incEndpoint &&
+          prevInfo.endpoint !== incEndpoint
+        ) {
+          return false
+        }
+        return true
+      }
+      return Boolean(
+        prevInfo.endpoint && incEndpoint && prevInfo.endpoint === incEndpoint,
+      )
+    }
+
     const mergedRefs = []
     const mergedNames = new Set()
-    const mergedRequired = new Set(requiredRefNames)
     for (const ref of nextRefs || []) {
       if (!ref?.name || mergedNames.has(ref.name)) continue
+      const prevInfo = protectedPrevByName.get(ref.name)
+      if (prevInfo && !isVerifiedSameProtectedSource(ref, prevInfo)) {
+        // Keep the protected previous exit intact rather than letting a
+        // conflicting same-name candidate/favorite replace it.
+        writeLog?.(
+          'WARN',
+          `Preserved active exit "${ref.name}" (${prevInfo.id || prevInfo.endpoint || 'protected'}) against conflicting incoming ref.`,
+        )
+        mergedNames.add(prevInfo.ref.name)
+        mergedRefs.push(prevInfo.ref)
+        continue
+      }
       mergedNames.add(ref.name)
       mergedRefs.push(ref)
     }
-    for (const prevRef of prevEntry?.refs || []) {
-      if (prevRef?.name && protectedNodes.has(prevRef.name)) {
-        if (!mergedNames.has(prevRef.name)) {
-          mergedNames.add(prevRef.name)
-          mergedRefs.push(prevRef)
-        }
-        mergedRequired.add(prevRef.name)
+    for (const prevInfo of protectedPrevByName.values()) {
+      if (!mergedNames.has(prevInfo.ref.name)) {
+        mergedNames.add(prevInfo.ref.name)
+        mergedRefs.push(prevInfo.ref)
       }
     }
 
-    // R-P1-06: Verify every ref resolves from persisted disk storage before reload;
-    // fail explicitly when a required/protected ref is missing or all requested refs are missing.
+    // R-P1-06 + A3-1: Verify every ref resolves from persisted disk storage AND
+    // matches declared identity/protected endpoint before reload; report distinct
+    // diagnostics for missing files vs identity mismatch.
     const validRefs = []
     const missingNames = []
+    const failureReasons = new Map()
+    const resolvedByName = new Map()
     const seen = new Set()
     for (const ref of mergedRefs) {
       if (!ref?.name || seen.has(ref.name)) continue
-      const resolved = resolveSingleExitRef(engineDir, ref)
-      if (!resolved) {
+      const meta = resolveSingleExitRefWithMeta(engineDir, ref)
+      if (!meta.node) {
         missingNames.push(ref.name)
+        failureReasons.set(ref.name, meta.reason)
         writeLog?.(
           'WARN',
-          `Unresolvable overlay ref "${ref.name}" (source file missing on disk).`,
+          meta.reason === 'identity_mismatch'
+            ? `Rejected overlay ref "${ref.name}" (disk node identity does not match declared identity "${ref.identity || ''}").`
+            : `Unresolvable overlay ref "${ref.name}" (source file missing on disk).`,
         )
         continue
       }
       seen.add(ref.name)
+      resolvedByName.set(ref.name, meta.node)
       validRefs.push(ref)
     }
 
     for (const reqName of mergedRequired) {
       if (!seen.has(reqName)) {
+        const reason = failureReasons.get(reqName)
+        if (reason === 'identity_mismatch') {
+          throw new Error(
+            `无法发布出口 "${reqName}"：磁盘源文件身份与受保护引用不一致。`,
+          )
+        }
         throw new Error(
           `无法发布出口 "${reqName}"：磁盘持久化源文件不存在。`,
         )
+      }
+      const prevInfo = protectedPrevByName.get(reqName)
+      if (prevInfo) {
+        const finalNode = resolvedByName.get(reqName)
+        const finalId = extractConcreteNodeIdentity(finalNode)
+        const finalEndpoint = concreteNodeEndpointSignature(finalNode)
+        if (
+          (prevInfo.id && finalId && prevInfo.id !== finalId) ||
+          (prevInfo.endpoint &&
+            finalEndpoint &&
+            prevInfo.endpoint !== finalEndpoint)
+        ) {
+          throw new Error(
+            `中止发布：活动出口 "${reqName}" 解析结果与受保护身份不一致（期望 ${prevInfo.id || prevInfo.endpoint}，实际 ${finalId || finalEndpoint}）。`,
+          )
+        }
       }
     }
     if (!allowEmptyReplace && mergedRefs.length > 0 && validRefs.length === 0) {
@@ -603,6 +715,53 @@ function createProfilePublisher({
       const excludedIdSet = await collectExcludedIdentities()
 
       const prevEntry = manifest.byProfile[targetUid]
+      // A3-1: Index active protected refs BEFORE merging incoming candidates or
+      // disk favorites so a same-name candidate for a DIFFERENT node can never
+      // claim the slot ahead of a protected active exit!
+      const protectedPrevMap = new Map()
+      const requiredRefNames = new Set()
+      for (const prevRef of prevEntry?.refs || []) {
+        if (!prevRef?.name || !protectedNodes.has(prevRef.name)) continue
+        const prevNode = resolveSingleExitRef(engineDir, prevRef)
+        protectedPrevMap.set(prevRef.name, {
+          ref: prevRef,
+          id:
+            (typeof prevRef.identity === 'string' &&
+              prevRef.identity.trim().toUpperCase()) ||
+            extractConcreteNodeIdentity(prevNode),
+          endpoint: concreteNodeEndpointSignature(prevNode),
+        })
+        requiredRefNames.add(prevRef.name)
+      }
+
+      const conflictsWithProtected = (ref) => {
+        const prevInfo = protectedPrevMap.get(ref?.name)
+        if (!prevInfo) return false
+        const incNode = resolveSingleExitRef(engineDir, ref)
+        if (!incNode) return true
+        const incId =
+          (typeof ref.identity === 'string' &&
+            ref.identity.trim().toUpperCase()) ||
+          extractConcreteNodeIdentity(incNode)
+        const incEndpoint = concreteNodeEndpointSignature(incNode)
+        if (prevInfo.id && incId) {
+          if (prevInfo.id !== incId) return true
+          if (
+            prevInfo.endpoint &&
+            incEndpoint &&
+            prevInfo.endpoint !== incEndpoint
+          ) {
+            return true
+          }
+          return false
+        }
+        return !(
+          prevInfo.endpoint &&
+          incEndpoint &&
+          prevInfo.endpoint === incEndpoint
+        )
+      }
+
       const nextRefs = []
       const seen = new Set()
       const pushRef = (ref) => {
@@ -615,6 +774,15 @@ function createProfilePublisher({
         if (isRefRejectedByQuality(ref, excludedFavKeySet, excludedIdSet)) {
           continue
         }
+        if (conflictsWithProtected(ref)) {
+          const prevInfo = protectedPrevMap.get(ref.name)
+          writeLog?.(
+            'WARN',
+            `Skipped conflicting publish ref "${ref.name}" to protect active exit (${prevInfo?.id || prevInfo?.endpoint || 'protected'}).`,
+          )
+          pushRef(prevInfo.ref)
+          continue
+        }
         pushRef(ref)
       }
 
@@ -625,16 +793,16 @@ function createProfilePublisher({
           ) {
             continue
           }
+          if (conflictsWithProtected(favRef)) {
+            pushRef(protectedPrevMap.get(favRef.name).ref)
+            continue
+          }
           pushRef(favRef)
         }
       }
 
-      const requiredRefNames = new Set()
-      for (const prevRef of prevEntry?.refs || []) {
-        if (prevRef?.name && protectedNodes.has(prevRef.name)) {
-          pushRef(prevRef)
-          requiredRefNames.add(prevRef.name)
-        }
+      for (const prevInfo of protectedPrevMap.values()) {
+        pushRef(prevInfo.ref)
       }
 
       return commitOverlayUnlocked({

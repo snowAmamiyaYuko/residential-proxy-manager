@@ -152,6 +152,9 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
       offlineFavorites: offlineFavorites.length,
       recheckCount,
       pruneCount: pruneCandidates.length,
+      missingCurrentRoundEvidenceCount:
+        archiveState.archive.missingCurrentRoundEvidenceCount ?? 0,
+      taskRoundSource: archiveState.archive.taskRoundSource,
     }
   }, [archiveState?.archive, conditions])
 
@@ -417,6 +420,14 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
                   color="warning"
                   variant="outlined"
                   label={`${t('profiles.modals.chainCompose.statExcludedBadFav')}: ${qualitySummary.excludedBadFavorites}`}
+                />
+              ) : null}
+              {qualitySummary.missingCurrentRoundEvidenceCount > 0 ? (
+                <Chip
+                  size="small"
+                  color="warning"
+                  variant="outlined"
+                  label={`${t('profiles.modals.chainCompose.statMissingRoundEvidence')}: ${qualitySummary.missingCurrentRoundEvidenceCount}`}
                 />
               ) : null}
               <Chip

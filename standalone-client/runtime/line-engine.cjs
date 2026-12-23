@@ -948,6 +948,8 @@ async function settleScreeningRound({
     const finalLabel = labels[id]
     if (autoFavorite) {
       const item = byProfileId?.get?.(id)
+      let addedAutoFavorite = false
+      let autoFavoriteConflicted = false
       if (item && !latestFavIds.has(id)) {
         const savedNode = structuredClone(item.node)
         delete savedNode['dialer-proxy']
@@ -968,14 +970,30 @@ async function settleScreeningRound({
           )
           latestFavorites.push(savedNode)
           latestFavIds.add(id)
+          addedAutoFavorite = true
+        } else {
+          autoFavoriteConflicted = true
         }
       }
-      clearPassCooldown(engineDir, id)
-      if (qualityStateAfter.entries[id]) {
-        qualityStateAfter.entries[id].favorite = true
-        qualityStateAfter.entries[id].displayName = finalLabel
-        qualityStateAfter.entries[id].cooldownUntil = undefined
-        qualityStateDirty = true
+      // A3-1: Only mark `favorite = true` and clear cooldown when the node
+      // actually IS favorited (either already in `latestFavIds` or cleanly
+      // written without name/identity conflict)! On conflict, preserve its
+      // non-favorite status and normal 30-day cooldown.
+      if (addedAutoFavorite || (!autoFavoriteConflicted && latestFavIds.has(id))) {
+        clearPassCooldown(engineDir, id)
+        if (qualityStateAfter.entries[id]) {
+          qualityStateAfter.entries[id].favorite = true
+          qualityStateAfter.entries[id].displayName = finalLabel
+          qualityStateAfter.entries[id].cooldownUntil = undefined
+          qualityStateDirty = true
+        }
+      } else if (autoFavoriteConflicted) {
+        rememberPassCooldown(engineDir, id, finalLabel, now)
+        if (qualityStateAfter.entries[id]) {
+          qualityStateAfter.entries[id].favorite = false
+          qualityStateAfter.entries[id].displayName = finalLabel
+          qualityStateDirty = true
+        }
       }
     } else if (!latestFavIds.has(id)) {
       rememberPassCooldown(engineDir, id, finalLabel, now)

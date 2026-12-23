@@ -1244,5 +1244,145 @@ describe('quality-library', () => {
         conditions: { publishMode: 'favorites', publishLimit: 12 },
       }).selected.map((e) => e.identity),
     ).toEqual([idIp2])
+
+    // A3-2 Round 11 invariance: truncated Round 2 CSV with non-empty last-screen.json (`settled_without_report`)
+    // MUST produce IDENTICAL preflight results regardless of Round 1's old score (2 vs 6) or brand-new identity!
+    const preflightCond = {
+      ...createDefaultScreeningConditions(),
+      maxFraudScore: 4,
+    }
+    const idInv = 'OVPN TCP 198.51.170.1:1194 A3200001'
+    const lblInv = 'OVPN TCP | 60.0 Mbps | JP Tokyo | 203.0.113.70 | A3200001'
+    const r2Trunc =
+      '"Profile","Status","ExitIP","CheckedAt"\r\n"OVPN TCP 198.51.170.1:1194 A3200001","Passed"'
+    const r2Summary = JSON.stringify({
+      version: 2,
+      taskId: '2026-12-23_11-00-00_222222',
+      reportRound: '2026-12-23_11-00-00_222222',
+      lastAt: Date.parse('2026-12-23T11:01:00Z'),
+      status: 'completed',
+      total: 1,
+      passed: 1,
+      passedIds: [idInv],
+    })
+    const evalTruncatedWithR1 = async (r1Risk: number | null) => {
+      const files = new Map<string, () => Promise<string>>([
+        ['stable-labels.json', async () => JSON.stringify({ [idInv]: lblInv })],
+        ['reports/2026-12-23_11-00-00_222222/results.csv', async () => r2Trunc],
+        ['last-screen.json', async () => r2Summary],
+      ])
+      if (r1Risk !== null) {
+        files.set(
+          'reports/2026-12-23_09-00-00_111111/results.csv',
+          async () =>
+            [
+              '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+              `"${idInv}","Passed","203.0.113.70","${r1Risk}","true","60","85","JP","Tokyo","Chuo","2026-12-23T09:00:00Z",""`,
+            ].join('\r\n'),
+        )
+      }
+      const arc = await loadArchive(async () => files)
+      const ents = entriesFromArchive(arc, preflightCond)
+      const roundIds = arc.lines
+        .filter((l) => l.inLatestTaskRound === true)
+        .map((l) => (l.profileId || l.key).trim().toUpperCase())
+      const tested = selectPublishPlan({
+        entries: ents,
+        conditions: { publishMode: 'tested', publishLimit: 12 },
+        currentRoundPassedIds: roundIds,
+      })
+      const combined = selectPublishPlan({
+        entries: ents,
+        conditions: { publishMode: 'combined', publishLimit: 12 },
+        currentRoundPassedIds: roundIds,
+      })
+      return { arc, testedCount: tested.counts.totalSelected, combinedNew: combined.counts.testedAdded }
+    }
+    for (const r1Risk of [2, 6, null]) {
+      const res = await evalTruncatedWithR1(r1Risk)
+      expect(res.arc.taskRoundSource).toBe('settled_without_report')
+      expect(res.arc.latestTaskRoundUnreadable).toBe(true)
+      expect(res.arc.settledPassedIds).toEqual([idInv])
+      expect(res.arc.missingCurrentRoundEvidenceCount).toBe(1)
+      expect(res.testedCount).toBe(0)
+      expect(res.combinedNew).toBe(0)
+    }
+
+    // Restoring valid Round 2 CSV computes strictly from Round 2 metrics
+    const validR2Csv = [
+      '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+      `"${idInv}","Passed","203.0.113.70","2","true","60","85","JP","Tokyo","Chuo","2026-12-23T11:00:00Z",""`,
+    ].join('\r\n')
+    const restoredArc = await loadArchive(
+      async () =>
+        new Map<string, () => Promise<string>>([
+          ['stable-labels.json', async () => JSON.stringify({ [idInv]: lblInv })],
+          ['reports/2026-12-23_11-00-00_222222/results.csv', async () => validR2Csv],
+          ['last-screen.json', async () => r2Summary],
+        ]),
+    )
+    expect(restoredArc.taskRoundSource).toBe('settled')
+    expect(restoredArc.missingCurrentRoundEvidenceCount).toBeUndefined()
+    expect(
+      selectPublishPlan({
+        entries: entriesFromArchive(restoredArc, preflightCond),
+        conditions: { publishMode: 'tested', publishLimit: 12 },
+        currentRoundPassedIds: restoredArc.lines
+          .filter((l) => l.inLatestTaskRound === true)
+          .map((l) => (l.profileId || l.key).trim().toUpperCase()),
+      }).counts.totalSelected,
+    ).toBe(1)
+
+    // Same-second unreadable report (with mtimeMs=600ms > 100ms, AND without mtimeMs) -> unreadable, tested=0
+    const sameSecReadable = [
+      '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+      `"${idInv}","Passed","203.0.113.70","2","true","60","85","JP","Tokyo","Chuo","2026-12-23T10:00:01.100Z",""`,
+    ].join('\r\n')
+    for (const includeMtime of [true, false]) {
+      const sameSecUnreadableArc = await loadArchive(
+        async () =>
+          new Map<string, () => Promise<string>>([
+            ['stable-labels.json', async () => JSON.stringify({ [idInv]: lblInv })],
+            [
+              'reports/2026-12-23_10-00-01_abcdef/results.csv',
+              async () => sameSecReadable,
+            ],
+            [
+              'archive-meta.json',
+              async () =>
+                JSON.stringify({
+                  version: 1,
+                  newestReportRound: '2026-12-23_10-00-01_000001',
+                  reports: [
+                    {
+                      round: '2026-12-23_10-00-01_000001',
+                      readable: false,
+                      reason: 'read_error',
+                      ...(includeMtime
+                        ? { mtimeMs: Date.parse('2026-12-23T10:00:01.600Z') }
+                        : {}),
+                    },
+                    {
+                      round: '2026-12-23_10-00-01_abcdef',
+                      readable: true,
+                      mtimeMs: Date.parse('2026-12-23T10:00:01.100Z'),
+                    },
+                  ],
+                }),
+            ],
+          ]),
+      )
+      expect(sameSecUnreadableArc.taskRoundSource).toBe('unreadable')
+      expect(sameSecUnreadableArc.latestTaskRoundUnreadable).toBe(true)
+      expect(
+        selectPublishPlan({
+          entries: entriesFromArchive(sameSecUnreadableArc, preflightCond),
+          conditions: { publishMode: 'tested', publishLimit: 12 },
+          currentRoundPassedIds: sameSecUnreadableArc.lines
+            .filter((l) => l.inLatestTaskRound === true)
+            .map((l) => (l.profileId || l.key).trim().toUpperCase()),
+        }).counts.totalSelected,
+      ).toBe(0)
+    }
   })
 })
