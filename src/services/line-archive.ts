@@ -31,9 +31,22 @@ export interface LastScreenSummary {
 
 export type TaskRoundSource =
   | 'settled'
+  | 'settled_without_report'
   | 'report_estimate'
   | 'unreadable'
   | 'none'
+
+interface ArchiveReportMetaEntry {
+  round: string
+  readable: boolean
+  reason?: string
+  mtimeMs?: number
+}
+
+interface ArchiveMetaSnapshot {
+  newestReportRound?: string | null
+  reports: ArchiveReportMetaEntry[]
+}
 
 export interface LineRecord {
   key: string
@@ -86,6 +99,7 @@ const allowed = new Set([
   'patrol-status.json',
   'patrol-history.json',
   'last-screen.json',
+  'archive-meta.json',
 ])
 
 // The filename of a favorite is the SHA-256 of its stable label. Never load its contents.
@@ -379,6 +393,32 @@ function parseLastScreenSummary(text: string): LastScreenSummary | undefined {
   }
 }
 
+function parseArchiveMeta(text: string): ArchiveMetaSnapshot | undefined {
+  const raw = JSON.parse(text)
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const reports: ArchiveReportMetaEntry[] = []
+  if (Array.isArray(raw.reports)) {
+    for (const item of raw.reports) {
+      if (!item || typeof item !== 'object' || typeof item.round !== 'string') {
+        continue
+      }
+      reports.push({
+        round: item.round,
+        readable: Boolean(item.readable),
+        ...(typeof item.reason === 'string' ? { reason: item.reason } : {}),
+        ...(Number.isFinite(item.mtimeMs)
+          ? { mtimeMs: Number(item.mtimeMs) }
+          : {}),
+      })
+    }
+  }
+  return {
+    newestReportRound:
+      typeof raw.newestReportRound === 'string' ? raw.newestReportRound : null,
+    reports,
+  }
+}
+
 function parseReport(csv: string) {
   const rows = csvRows(csv)
   const fields: string[] = rows.next().value ?? []
@@ -488,12 +528,31 @@ export async function loadArchive(
     .sort()
     .reverse()
     .slice(0, 100)
-  const newestReportDir = reportPaths[0]?.split('/')[1]
-  let newestReportMaxCheckedAt = Number.NaN
 
-  for (let idx = 0; idx < reportPaths.length; idx++) {
-    const reportPath = reportPaths[idx]
+  let archiveMeta: ArchiveMetaSnapshot | undefined
+  const archiveMetaReader = files.get('archive-meta.json')
+  if (archiveMetaReader) {
+    try {
+      archiveMeta = parseArchiveMeta(await archiveMetaReader())
+    } catch {}
+  }
+
+  interface ParsedRoundInfo {
+    round: string
+    readable: boolean
+    passedIds: Set<string>
+    maxCheckedAt: number
+    metaMtimeMs?: number
+  }
+  const parsedRounds = new Map<string, ParsedRoundInfo>()
+  const metaByRound = new Map<string, ArchiveReportMetaEntry>()
+  for (const item of archiveMeta?.reports ?? []) {
+    metaByRound.set(item.round, item)
+  }
+
+  for (const reportPath of reportPaths) {
     const roundName = reportPath.split('/')[1]
+    const meta = metaByRound.get(roundName)
     try {
       const text = await files.get(reportPath)!()
       const {
@@ -502,21 +561,23 @@ export async function loadArchive(
         allRows,
         eventsById,
       } = parseReport(text)
-      if (idx === 0) {
-        // A3-2: Only the actual newest report directory represents the newest CSV task round.
-        latestTaskRound = roundName
-        for (const id of roundPasses.keys()) latestTaskPassedProfiles.add(id)
-        for (const row of allRows.values()) {
-          const ts = parseCheckedAtMs(row.CheckedAt)
-          if (
-            Number.isFinite(ts) &&
-            (!Number.isFinite(newestReportMaxCheckedAt) ||
-              ts > newestReportMaxCheckedAt)
-          ) {
-            newestReportMaxCheckedAt = ts
-          }
+      let roundMaxCheckedAt = Number.NaN
+      for (const row of allRows.values()) {
+        const ts = parseCheckedAtMs(row.CheckedAt)
+        if (
+          Number.isFinite(ts) &&
+          (!Number.isFinite(roundMaxCheckedAt) || ts > roundMaxCheckedAt)
+        ) {
+          roundMaxCheckedAt = ts
         }
       }
+      parsedRounds.set(roundName, {
+        round: roundName,
+        readable: true,
+        passedIds: new Set(roundPasses.keys()),
+        maxCheckedAt: roundMaxCheckedAt,
+        metaMtimeMs: meta?.mtimeMs,
+      })
       if (!latestRound && roundPasses.size > 0) {
         latestRound = roundName
         for (const id of roundPasses.keys()) latestRoundProfiles.add(id)
@@ -539,14 +600,46 @@ export async function loadArchive(
       }
     } catch {
       unreadable++
-      if (idx === 0) {
-        // A3-2: When the newest report CSV is truncated/corrupted, NEVER silently
-        // fall back `latestTaskRound` to an older round!
-        latestTaskRound = roundName
-        latestTaskRoundUnreadable = true
-      }
+      parsedRounds.set(roundName, {
+        round: roundName,
+        readable: false,
+        passedIds: new Set(),
+        maxCheckedAt: Number.NaN,
+        metaMtimeMs: meta?.mtimeMs,
+      })
     }
   }
+
+  // Include unreadable/missing/oversized rounds reported by desktop snapshot metadata
+  for (const meta of archiveMeta?.reports ?? []) {
+    if (!parsedRounds.has(meta.round)) {
+      parsedRounds.set(meta.round, {
+        round: meta.round,
+        readable: false,
+        passedIds: new Set(),
+        maxCheckedAt: Number.NaN,
+        metaMtimeMs: meta.mtimeMs,
+      })
+    }
+  }
+
+  const effectiveRoundTs = (info: ParsedRoundInfo): number => {
+    if (Number.isFinite(info.maxCheckedAt)) return info.maxCheckedAt
+    if (Number.isFinite(info.metaMtimeMs)) return info.metaMtimeMs as number
+    return parseReportRoundTimestampMs(info.round)
+  }
+
+  // Order all known rounds newest -> oldest using real CheckedAt / mtime first
+  // (never letting same-second random suffixes reverse chronological order).
+  const orderedRounds = [...parsedRounds.values()].sort((a, b) => {
+    const ta = effectiveRoundTs(a)
+    const tb = effectiveRoundTs(b)
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
+      return tb - ta
+    }
+    return b.round.localeCompare(a.round)
+  })
+  const newestKnownRound = orderedRounds[0]
 
   let lastScreen: LastScreenSummary | undefined
   const lastScreenReader = files.get('last-screen.json')
@@ -558,42 +651,71 @@ export async function loadArchive(
     }
   }
 
-  // A3-2: Reconcile settled `last-screen.json` summary against newest CSV report
-  // so stale-rejected rows, truncated newest CSVs, and 0-candidate tasks never
-  // resurrect prior rounds in `tested` / `combined` new-pass planning.
+  // A3-2: Reconcile settled `last-screen.json` summary against all visible reports
+  // & snapshot metadata so missing/oversized/truncated CSVs, same-second random
+  // suffixes, and 0-candidate tasks never resurrect older rounds!
   let taskRoundSource: TaskRoundSource = 'none'
   if (lastScreen && Array.isArray(lastScreen.passedIds)) {
-    const newestCsvTs = Number.isFinite(newestReportMaxCheckedAt)
-      ? newestReportMaxCheckedAt
-      : parseReportRoundTimestampMs(newestReportDir)
-    const matchesNewestRound =
-      Boolean(lastScreen.reportRound) &&
-      lastScreen.reportRound === newestReportDir
-    const isNewerNoReportTask =
-      !lastScreen.reportRound &&
-      (!newestReportDir ||
-        !Number.isFinite(newestCsvTs) ||
-        lastScreen.lastAt >= newestCsvTs)
-    if (matchesNewestRound) {
-      taskRoundSource = 'settled'
-      latestTaskRoundUnreadable = false
+    // Check if any OTHER report round is strictly newer than `lastScreen.lastAt`.
+    let newerOtherRound: ParsedRoundInfo | undefined
+    for (const info of orderedRounds) {
+      if (lastScreen.reportRound && info.round === lastScreen.reportRound) {
+        continue
+      }
+      const otherTs = effectiveRoundTs(info)
+      if (Number.isFinite(otherTs) && otherTs > lastScreen.lastAt) {
+        newerOtherRound = info
+        break
+      }
+    }
+
+    if (newerOtherRound) {
+      // A genuinely newer CSV exists after an older `last-screen.json`
+      latestTaskRound = newerOtherRound.round
+      if (newerOtherRound.readable) {
+        latestTaskRoundUnreadable = false
+        taskRoundSource = 'report_estimate'
+        latestTaskPassedProfiles = new Set(newerOtherRound.passedIds)
+      } else {
+        latestTaskRoundUnreadable = true
+        taskRoundSource = 'unreadable'
+        latestTaskPassedProfiles = new Set()
+      }
+    } else if (lastScreen.reportRound) {
+      // `lastScreen` is the authoritative latest task with an explicit reportRound!
+      latestTaskRound = lastScreen.reportRound
       latestTaskPassedProfiles = new Set(lastScreen.passedIds)
-    } else if (isNewerNoReportTask) {
-      taskRoundSource = 'settled'
+      const matchedRound = parsedRounds.get(lastScreen.reportRound)
+      const reportReadable = Boolean(matchedRound?.readable)
+      if (reportReadable) {
+        latestTaskRoundUnreadable = false
+        taskRoundSource = 'settled'
+      } else {
+        // Missing, oversized (>12 MiB), or truncated CSV for this settled round:
+        // preserve `latestTaskRoundUnreadable = true`; empty settled set is exact (`settled`),
+        // non-empty settled set without readable metrics is flagged `settled_without_report`.
+        latestTaskRoundUnreadable = true
+        taskRoundSource =
+          lastScreen.passedIds.length === 0 ? 'settled' : 'settled_without_report'
+      }
+    } else {
+      // Authoritative no-report task (e.g. `no_candidates` with `reportRound: null`)
       latestTaskRound = lastScreen.taskId || undefined
       latestTaskRoundUnreadable = false
+      taskRoundSource = 'settled'
       latestTaskPassedProfiles = new Set(lastScreen.passedIds)
-    } else if (latestTaskRoundUnreadable) {
+    }
+  } else if (newestKnownRound) {
+    latestTaskRound = newestKnownRound.round
+    if (newestKnownRound.readable) {
+      latestTaskRoundUnreadable = false
+      taskRoundSource = 'report_estimate'
+      latestTaskPassedProfiles = new Set(newestKnownRound.passedIds)
+    } else {
+      latestTaskRoundUnreadable = true
       taskRoundSource = 'unreadable'
       latestTaskPassedProfiles = new Set()
-    } else if (latestTaskRound) {
-      taskRoundSource = 'report_estimate'
     }
-  } else if (latestTaskRoundUnreadable) {
-    taskRoundSource = 'unreadable'
-    latestTaskPassedProfiles = new Set()
-  } else if (latestTaskRound) {
-    taskRoundSource = 'report_estimate'
   }
 
   const lines: LineRecord[] = []

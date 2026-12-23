@@ -6,7 +6,10 @@ const os = require('node:os')
 const path = require('node:path')
 
 const { getSystemProxy } = require('./runtime/sysproxy.cjs')
-const { startDesktopClient } = require('./runtime/desktop-client.cjs')
+const {
+  readArchiveSnapshot,
+  startDesktopClient,
+} = require('./runtime/desktop-client.cjs')
 const {
   parseOvpnToMihomoNode,
   parseVpnGateCsv,
@@ -15,6 +18,7 @@ const { pathToFileURL } = require('node:url')
 const {
   buildEnginePublishPlan,
   combinePatrolObservation,
+  createLineEngine,
   planScreeningCandidates,
   readExcludedFavoriteKeysForEngine,
   readExcludedIdentitiesForEngine,
@@ -3263,6 +3267,400 @@ const yaml = require('js-yaml')
 
     console.log(
       '[PASS] Round 10 Batch A closure matrix (A2-2 IPPure->patrol->download window, A3-1 5-case tested matrix + candidate-to-favorite active leave cleanup + same-name diff-identity guard) verified.',
+    )
+
+    // Round 11 Codex Batch A final closure matrix:
+    // (1) A3-1 cross-profile same-display-name source protection (Y healthy, Y rejected,
+    //     legacy ref without identity, AND same-identity X re-favorite control)
+    const composerLib = await import(
+      pathToFileURL(
+        path.resolve(__dirname, '..', 'src', 'services', 'profile-composer.ts'),
+      ).href
+    )
+    const crossDir = path.join(tmpRoot, 'round11-a31-cross-profile')
+    fs.mkdirSync(path.join(crossDir, 'favorites'), { recursive: true })
+    const sharedDisplayName =
+      'OVPN TCP | 50.0 Mbps | JP Tokyo | 203.0.113.1 | 11223344'
+    const sharedKey = sha256Text(sharedDisplayName)
+    const nodeX = {
+      name: sharedDisplayName,
+      type: 'openvpn',
+      server: '192.0.2.1',
+      port: 1194,
+      proto: 'tcp',
+    }
+    const nodeY = {
+      name: sharedDisplayName,
+      type: 'openvpn',
+      server: '192.0.2.2',
+      port: 1194,
+      proto: 'tcp',
+    }
+    const idX = 'OVPN TCP 192.0.2.1:1194 11223344'
+    const idY = 'OVPN TCP 192.0.2.2:1194 11223344'
+    const baseYamlProfileA = [
+      'proxies:',
+      '  - name: HK-Front',
+      '    type: ss',
+      '    server: 198.51.100.1',
+      '    port: 443',
+      '    cipher: aes-128-gcm',
+      '    password: test',
+      'proxy-groups:',
+      '  - name: Proxies',
+      '    type: select',
+      '    proxies:',
+      '      - HK-Front',
+      'rules:',
+      '  - MATCH,Proxies',
+    ].join('\n')
+
+    let activeUid = 'prof-A'
+    let protectedByUid = { 'prof-A': [sharedDisplayName], 'prof-B': [] }
+    let activeConfigByUid = {
+      'prof-A': { proxies: [nodeX] },
+      'prof-B': { proxies: [nodeY] },
+    }
+    const makeCrossPub = () =>
+      createProfilePublisher({
+        engineDir: crossDir,
+        composerLib,
+        getCurrentUid: () => activeUid,
+        readBaseProfileYaml: () => baseYamlProfileA,
+        getProtectedActiveNodeNames: async (uid) => protectedByUid[uid] || [],
+        getExcludedFavoriteKeys: () =>
+          readExcludedFavoriteKeysForEngine(crossDir, qualityLib),
+        getExcludedIdentities: () =>
+          readExcludedIdentitiesForEngine(crossDir, qualityLib),
+        resolveRefIdentity: (ref, node) =>
+          resolveNodeIdentity(node || { name: ref?.name || '' }, {}, qualityLib)
+            .identity,
+        reloadCoreConfig: async () => {},
+      })
+    const crossPub = makeCrossPub()
+    const crossEngine = createLineEngine({
+      mihomoBin: 'unused',
+      coreHome: crossDir,
+      engineDir: crossDir,
+      composerLib,
+      qualityLib,
+      getActiveConfig: () => activeConfigByUid[activeUid],
+      getCurrentUid: () => activeUid,
+      onAddFavoriteAtomic: (p) => crossPub.addFavoriteAtomic(p),
+      onRetireFavorite: (p) => crossPub.retireFavoriteFromOverlay(p),
+    })
+    try {
+      // Step 1: Profile A passes & favorites X (192.0.2.1), keeps active, then unfavorites X
+      syncScreeningQualityState({
+        engineDir: crossDir,
+        rows: [
+          {
+            Profile: idX,
+            Status: 'Passed',
+            ExitIP: '203.0.113.1',
+            FraudScore: 1,
+            Residential: true,
+            Mbps: 50,
+            DelayMs: 80,
+            CheckedAt: new Date(tBatch).toISOString(),
+          },
+        ],
+        favoriteIds: new Set([idX]),
+        conditions: a21Cond,
+        now: tBatch,
+        qualityLib,
+      })
+      const favXRes = await crossEngine.toggleFavorite({
+        label: sharedDisplayName,
+        favorite: true,
+      })
+      assert.equal(favXRes.ok, true)
+      assert.equal(favXRes.synced, true)
+
+      const unfavXRes = await crossEngine.toggleFavorite({
+        key: sharedKey,
+        favorite: false,
+      })
+      assert.equal(unfavXRes.keptForActiveChain, true)
+      assert.equal(
+        crossPub.getOverlayExitsForProfile('prof-A')[0]?.server,
+        '192.0.2.1',
+      )
+
+      // Step 2: Switch to Profile B with同名 Y (192.0.2.2) — test BOTH Y healthy AND Y rejected!
+      activeUid = 'prof-B'
+      for (const yRejected of [false, true]) {
+        syncScreeningQualityState({
+          engineDir: crossDir,
+          rows: [
+            {
+              Profile: idY,
+              Status: yRejected ? 'Filtered' : 'Passed',
+              ExitIP: '203.0.113.2',
+              FraudScore: yRejected ? 90 : 1,
+              Residential: !yRejected,
+              Mbps: yRejected ? null : 55,
+              DelayMs: 85,
+              CheckedAt: new Date(tBatch + (yRejected ? 2000 : 1000)).toISOString(),
+            },
+          ],
+          favoriteIds: new Set(),
+          conditions: a21Cond,
+          now: tBatch + (yRejected ? 2000 : 1000),
+          qualityLib,
+        })
+        let conflictThrown = false
+        try {
+          await crossEngine.toggleFavorite({
+            label: sharedDisplayName,
+            favorite: true,
+          })
+        } catch (err) {
+          conflictThrown = err?.code === 'FAVORITE_IDENTITY_CONFLICT'
+        }
+        assert.equal(
+          conflictThrown,
+          true,
+          `A3-1: Cross-profile same-name favorite (yRejected=${yRejected}) must throw FAVORITE_IDENTITY_CONFLICT`,
+        )
+        assert.equal(
+          fs.existsSync(path.join(crossDir, 'favorites', `${sharedKey}.json`)),
+          false,
+          'Rejected cross-profile favorite must NOT write favorites/<hash>.json',
+        )
+        assert.equal(
+          fs.existsSync(
+            path.join(crossDir, 'retired-favorites', `${sharedKey}.json`),
+          ),
+          true,
+          'Protected retired-favorites/<hash>.json for X must remain untouched',
+        )
+
+        // Step 3: Switch back to A, reconstruct publisher from disk, verify refs + resolved node + composed YAML!
+        activeUid = 'prof-A'
+        const rebuiltCrossPub = makeCrossPub()
+        assert.equal(rebuiltCrossPub.getRefsForProfile('prof-A')[0]?.identity, idX)
+        assert.equal(
+          rebuiltCrossPub.getOverlayExitsForProfile('prof-A')[0]?.server,
+          '192.0.2.1',
+        )
+        const composedA = rebuiltCrossPub.applyOverlayToParsedBase(
+          composerLib.parseProfileYaml(baseYamlProfileA),
+          'prof-A',
+        )
+        const composedProxyA = composedA.proxies.find(
+          (p) => p.name === sharedDisplayName,
+        )
+        assert.equal(
+          composedProxyA?.server,
+          '192.0.2.1',
+          'A3-1: Synthesized overlay config for Profile A must STILL route to 192.0.2.1 (X), never 192.0.2.2 (Y)',
+        )
+        activeUid = 'prof-B'
+      }
+
+      // Same-identity X re-favorite control succeeds and remains 192.0.2.1
+      activeUid = 'prof-A'
+      const reFavX = await crossEngine.toggleFavorite({
+        label: sharedDisplayName,
+        favorite: true,
+      })
+      assert.equal(reFavX.ok, true)
+      assert.equal(
+        makeCrossPub().getOverlayExitsForProfile('prof-A')[0]?.server,
+        '192.0.2.1',
+      )
+      // Unfavorite X and leave active protection -> cleanupRetiredUnlocked cleans 1!
+      await crossEngine.toggleFavorite({ key: sharedKey, favorite: false })
+      protectedByUid['prof-A'] = []
+      const cleanedA = await crossPub.cleanupRetiredUnlocked('prof-A')
+      assert.equal(cleanedA.cleaned, 1)
+      assert.equal(makeCrossPub().getRefsForProfile('prof-A').length, 0)
+    } finally {
+      crossEngine.dispose()
+    }
+
+    // (2) A3-2 Desktop `readArchiveSnapshot` -> `loadArchive` -> `selectPublishPlan` verification:
+    //     Cover missing R2 CSV, oversized (>12 MiB) R2 CSV, and same-second reverse-ordered directories!
+    const snapBaseDir = path.join(tmpRoot, 'round11-a32-snapshot')
+    const runSnapshotTestedCount = async (dir) => {
+      const snap = readArchiveSnapshot(dir)
+      const archive = await lineArchiveMod.loadArchive(
+        async () =>
+          new Map(Object.entries(snap).map(([k, v]) => [k, async () => v])),
+      )
+      const entries = qualityLib.entriesFromArchive(archive, a21Cond)
+      const plan = qualityLib.selectPublishPlan({
+        entries,
+        conditions: { publishMode: 'tested', publishLimit: 12 },
+        currentRoundPassedIds: archive.lines
+          .filter((l) => l.inLatestTaskRound === true)
+          .map((l) => (l.profileId || l.key).trim().toUpperCase()),
+      })
+      return { archive, testedCount: plan.counts.totalSelected }
+    }
+    const snapId = 'OVPN TCP 198.51.160.1:1194 55667788'
+    const snapLabel =
+      'OVPN TCP | 60.0 Mbps | JP Tokyo | 203.0.113.60 | 55667788'
+    const snapR1Csv = [
+      '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+      `"${snapId}","Passed","203.0.113.60","2","true","60","85","JP","Tokyo","Chuo","2026-12-23T10:00:00.100Z",""`,
+    ].join('\r\n')
+
+    // (a) Missing R2 CSV + newer all_failed last-screen.json
+    const snapDirA = path.join(snapBaseDir, 'missing-r2')
+    fs.mkdirSync(path.join(snapDirA, 'reports', '2026-12-23_09-00-00_111111'), {
+      recursive: true,
+    })
+    fs.writeFileSync(
+      path.join(snapDirA, 'stable-labels.json'),
+      JSON.stringify({ [snapId]: snapLabel }),
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(
+        snapDirA,
+        'reports',
+        '2026-12-23_09-00-00_111111',
+        'results.csv',
+      ),
+      snapR1Csv,
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(snapDirA, 'last-screen.json'),
+      JSON.stringify({
+        version: 2,
+        taskId: '2026-12-23_10-00-00_222222',
+        reportRound: '2026-12-23_10-00-00_222222',
+        lastAt: Date.parse('2026-12-23T10:00:05Z'),
+        status: 'all_failed',
+        total: 1,
+        passed: 0,
+        passedIds: [],
+        passedKeys: [],
+      }),
+      'utf8',
+    )
+    const snapResA = await runSnapshotTestedCount(snapDirA)
+    assert.equal(snapResA.testedCount, 0)
+    assert.equal(snapResA.archive.taskRoundSource, 'settled')
+    assert.equal(snapResA.archive.latestTaskRoundUnreadable, true)
+    assert.equal(snapResA.archive.latestRound, '2026-12-23_09-00-00_111111')
+
+    // (b) Oversized (>12 MiB) R2 CSV + newer all_failed last-screen.json
+    const snapDirB = path.join(snapBaseDir, 'oversized-r2')
+    fs.mkdirSync(path.join(snapDirB, 'reports', '2026-12-23_09-00-00_111111'), {
+      recursive: true,
+    })
+    fs.mkdirSync(path.join(snapDirB, 'reports', '2026-12-23_10-00-00_222222'), {
+      recursive: true,
+    })
+    fs.writeFileSync(
+      path.join(snapDirB, 'stable-labels.json'),
+      JSON.stringify({ [snapId]: snapLabel }),
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(
+        snapDirB,
+        'reports',
+        '2026-12-23_09-00-00_111111',
+        'results.csv',
+      ),
+      snapR1Csv,
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(
+        snapDirB,
+        'reports',
+        '2026-12-23_10-00-00_222222',
+        'results.csv',
+      ),
+      Buffer.alloc(12 * 1024 * 1024 + 1024, 0x20),
+    )
+    fs.writeFileSync(
+      path.join(snapDirB, 'last-screen.json'),
+      JSON.stringify({
+        version: 2,
+        taskId: '2026-12-23_10-00-00_222222',
+        reportRound: '2026-12-23_10-00-00_222222',
+        lastAt: Date.parse('2026-12-23T10:00:05Z'),
+        status: 'all_failed',
+        total: 1,
+        passed: 0,
+        passedIds: [],
+        passedKeys: [],
+      }),
+      'utf8',
+    )
+    const snapResB = await runSnapshotTestedCount(snapDirB)
+    assert.equal(snapResB.testedCount, 0)
+    assert.equal(snapResB.archive.taskRoundSource, 'settled')
+    assert.equal(snapResB.archive.latestTaskRoundUnreadable, true)
+
+    // (c) Same-second reverse-ordered directories (`abcdef` older 1-pass vs `000001` newer 0-pass)
+    const snapDirC = path.join(snapBaseDir, 'same-second')
+    fs.mkdirSync(path.join(snapDirC, 'reports', '2026-12-23_10-00-00_abcdef'), {
+      recursive: true,
+    })
+    fs.mkdirSync(path.join(snapDirC, 'reports', '2026-12-23_10-00-00_000001'), {
+      recursive: true,
+    })
+    fs.writeFileSync(
+      path.join(snapDirC, 'stable-labels.json'),
+      JSON.stringify({ [snapId]: snapLabel }),
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(
+        snapDirC,
+        'reports',
+        '2026-12-23_10-00-00_abcdef',
+        'results.csv',
+      ),
+      snapR1Csv,
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(
+        snapDirC,
+        'reports',
+        '2026-12-23_10-00-00_000001',
+        'results.csv',
+      ),
+      [
+        '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+        `"${snapId}","Failed","","","","","","JP","Tokyo","Chuo","2026-12-23T10:00:00.800Z","timeout"`,
+      ].join('\r\n'),
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(snapDirC, 'last-screen.json'),
+      JSON.stringify({
+        version: 2,
+        taskId: '2026-12-23_10-00-00_000001',
+        reportRound: '2026-12-23_10-00-00_000001',
+        lastAt: Date.parse('2026-12-23T10:00:00.900Z'),
+        status: 'all_failed',
+        total: 1,
+        passed: 0,
+        passedIds: [],
+        passedKeys: [],
+      }),
+      'utf8',
+    )
+    const snapResC = await runSnapshotTestedCount(snapDirC)
+    assert.equal(snapResC.testedCount, 0)
+    assert.equal(snapResC.archive.taskRoundSource, 'settled')
+    assert.equal(
+      snapResC.archive.latestTaskRound,
+      '2026-12-23_10-00-00_000001',
+    )
+
+    console.log(
+      '[PASS] Round 11 Batch A final closure matrix (A3-1 cross-profile same-name identity conflict guard + synthesized server verification, A3-2 desktop readArchiveSnapshot missing/oversized/same-second reconciliation, A2-2 reverse-order ipObservedAt) verified.',
     )
 
     console.log(

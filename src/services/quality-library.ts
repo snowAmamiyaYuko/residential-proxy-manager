@@ -480,12 +480,10 @@ function latestAuthoritativeTimestamp(entry: QualityNodeEntry): number {
 }
 
 function effectiveIpTimestamp(entry: QualityNodeEntry): number {
-  return Math.max(
-    typeof entry.ipObservedAt === 'number' ? entry.ipObservedAt : -Infinity,
-    typeof entry.quality.measuredAt === 'number'
-      ? entry.quality.measuredAt
-      : -Infinity,
-  )
+  if (typeof entry.ipObservedAt === 'number') return entry.ipObservedAt
+  return typeof entry.quality.measuredAt === 'number'
+    ? entry.quality.measuredAt
+    : -Infinity
 }
 
 function effectiveLiveTimestamp(entry: QualityNodeEntry): number {

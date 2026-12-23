@@ -28,11 +28,50 @@ function readJsonSafe(filePath, fallback) {
   return fallback
 }
 
+function extractConcreteNodeIdentity(node) {
+  if (!node || typeof node !== 'object' || typeof node.type !== 'string') {
+    return ''
+  }
+  const kind = node.type.toLowerCase()
+  const name = typeof node.name === 'string' ? node.name : ''
+  const digest =
+    /(?: \| |^(?:OVPN (?:TCP|UDP)|HTTPS) \S+ )([a-f0-9]{8})$/i.exec(name)?.[1]
+  if (digest && typeof node.server === 'string' && node.port !== undefined) {
+    if (kind === 'openvpn' && typeof node.proto === 'string') {
+      return `OVPN ${node.proto.toUpperCase()} ${node.server}:${Number(node.port)} ${digest.toUpperCase()}`
+    }
+    if (kind === 'http' && node.tls === true) {
+      return `HTTPS ${node.server.trim().toLowerCase()}:${Number(node.port)} ${digest.toUpperCase()}`
+    }
+  }
+  return ''
+}
+
+function concreteNodeEndpointSignature(node) {
+  if (!node || typeof node !== 'object') return ''
+  const type = String(node.type || '').toLowerCase()
+  const proto = String(node.proto || '').toLowerCase()
+  const server = String(node.server || '').trim().toLowerCase()
+  const port = Number(node.port || 0)
+  if (!type || !server || !Number.isInteger(port) || port <= 0) return ''
+  return `${type}|${proto}|${server}:${port}`
+}
+
+function doesDiskNodeMatchExpectedIdentity(parsedNode, expectedIdentity) {
+  const expected = String(expectedIdentity || '').trim().toUpperCase()
+  if (!expected) return true
+  const actual = extractConcreteNodeIdentity(parsedNode)
+  if (actual) return actual === expected
+  return true
+}
+
 /**
  * Resolves a single lightweight non-secret overlay reference strictly from
  * persisted files on disk (`favorites/`, `retired-favorites/`, or `profiles/`).
  * Never relies on transient in-memory objects so restarts always restore the
- * exact same node set (R-P1-06).
+ * exact same node set (R-P1-06). When `ref.identity` is present, verifies the
+ * disk node matches `ref.identity` so a same-name node from another profile can
+ * never silently hijack an existing reference (A3-1).
  */
 function resolveSingleExitRef(engineDir, ref) {
   if (!ref || typeof ref.name !== 'string' || !ref.name) return null
@@ -45,13 +84,22 @@ function resolveSingleExitRef(engineDir, ref) {
       'retired-favorites',
       `${safeKey}.json`,
     )
-    const parsed =
-      readJsonSafe(favPath, null) || readJsonSafe(retiredPath, null)
-    if (parsed && typeof parsed === 'object') {
+    const candidates = [
+      readJsonSafe(favPath, null),
+      readJsonSafe(retiredPath, null),
+    ].filter((item) => item && typeof item === 'object')
+
+    const expectedIdentity =
+      typeof ref.identity === 'string' && ref.identity.trim()
+        ? ref.identity.trim().toUpperCase()
+        : ''
+    for (const parsed of candidates) {
       const node = structuredClone(parsed)
       delete node['dialer-proxy']
       node.name = ref.name
-      return node
+      if (doesDiskNodeMatchExpectedIdentity(node, expectedIdentity)) {
+        return node
+      }
     }
     return null
   }
@@ -601,11 +649,112 @@ function createProfilePublisher({
   }
 
   /**
+   * Cross-profile same-name source conflict check (A3-1):
+   * Verifies BEFORE writing `favorites/<safeKey>.json` or removing
+   * `retired-favorites/<safeKey>.json` that no existing favorite file, retired
+   * backing file, or active overlay reference across ANY profile belongs to a
+   * different node identity/endpoint under the same display-name key.
+   */
+  function checkFavoriteKeyConflictUnlocked({
+    safeKey,
+    incomingNode,
+    incomingRef,
+  }) {
+    const incomingId =
+      extractConcreteNodeIdentity(incomingNode) ||
+      resolveIdentityForRef(incomingRef, incomingNode)
+    const incomingEndpoint = concreteNodeEndpointSignature(incomingNode)
+
+    const compareAgainstNode = (existingNode, sourceLabel) => {
+      if (!existingNode || typeof existingNode !== 'object') return null
+      const existingId = extractConcreteNodeIdentity(existingNode)
+      const existingEndpoint = concreteNodeEndpointSignature(existingNode)
+      if (incomingId && existingId && incomingId !== existingId) {
+        return {
+          conflict: true,
+          source: sourceLabel,
+          existingIdentity: existingId,
+          incomingIdentity: incomingId,
+        }
+      }
+      if (
+        incomingEndpoint &&
+        existingEndpoint &&
+        incomingEndpoint !== existingEndpoint
+      ) {
+        return {
+          conflict: true,
+          source: sourceLabel,
+          existingIdentity: existingId || existingEndpoint,
+          incomingIdentity: incomingId || incomingEndpoint,
+        }
+      }
+      // If an existing disk backing file exists but we cannot verify equality
+      // (e.g. only one side has a verifiable identity), fail closed to protect it.
+      if (
+        (existingId && !incomingId) ||
+        (!existingId && incomingId && !existingEndpoint)
+      ) {
+        return {
+          conflict: true,
+          source: sourceLabel,
+          existingIdentity: existingId || 'unverified',
+          incomingIdentity: incomingId || 'unverified',
+        }
+      }
+      return null
+    }
+
+    const favPath = path.join(engineDir, 'favorites', `${safeKey}.json`)
+    const retiredPath = path.join(
+      engineDir,
+      'retired-favorites',
+      `${safeKey}.json`,
+    )
+    const existingFav = readJsonSafe(favPath, null)
+    const favConflict = compareAgainstNode(existingFav, 'favorites')
+    if (favConflict) return favConflict
+
+    const existingRetired = readJsonSafe(retiredPath, null)
+    const retiredConflict = compareAgainstNode(
+      existingRetired,
+      'retired-favorites',
+    )
+    if (retiredConflict) return retiredConflict
+
+    const allProfileMaps = [manifest.byProfile, stagedByProfile].filter(Boolean)
+    for (const byProfile of allProfileMaps) {
+      for (const [profileUid, entry] of Object.entries(byProfile)) {
+        for (const heldRef of entry?.refs || []) {
+          const sameKey =
+            (heldRef?.sourceKind === 'favorite' &&
+              path.basename(String(heldRef.refKey || '')) === safeKey) ||
+            (typeof heldRef?.name === 'string' &&
+              heldRef.name === incomingRef?.name)
+          if (!sameKey) continue
+          const heldId =
+            (typeof heldRef.identity === 'string' &&
+              heldRef.identity.trim().toUpperCase()) ||
+            extractConcreteNodeIdentity(resolveSingleExitRef(engineDir, heldRef))
+          if (incomingId && heldId && incomingId !== heldId) {
+            return {
+              conflict: true,
+              source: `profile:${profileUid}`,
+              existingIdentity: heldId,
+              incomingIdentity: incomingId,
+            }
+          }
+        }
+      }
+    }
+    return { conflict: false }
+  }
+
+  /**
    * Atomically writes the favorite JSON file AND updates the overlay inside
    * the SAME `runSerialized` boundary so rapid unfavorite -> re-favorite calls
-   * can never interleave (R-P0-04). When `targetUid` is supplied and the active
-   * profile switched while queued, persists the shared favorite file without
-   * mutating the newly switched profile's overlay.
+   * can never interleave (R-P0-04). Refuses cross-profile same-name identity
+   * conflicts BEFORE touching `favorites/` or `retired-favorites/` (A3-1).
    */
   async function addFavoriteAtomic({ refKey, node, ref, targetUid }) {
     return runSerialized(async () => {
@@ -613,6 +762,24 @@ function createProfilePublisher({
       if (!safeKey || !node || !ref?.name) {
         throw new Error('无效的收藏节点参数')
       }
+      const conflictCheck = checkFavoriteKeyConflictUnlocked({
+        safeKey,
+        incomingNode: node,
+        incomingRef: ref,
+      })
+      if (conflictCheck.conflict) {
+        const err = new Error(
+          `同名节点身份冲突：名称 "${ref.name}" 已被另一条线路（${conflictCheck.existingIdentity}）占用，已保留原节点并中止覆盖。`,
+        )
+        err.code = 'FAVORITE_IDENTITY_CONFLICT'
+        err.conflict = conflictCheck
+        writeLog?.(
+          'WARN',
+          `Blocked cross-identity favorite overwrite for "${ref.name}" (${conflictCheck.source}: existing=${conflictCheck.existingIdentity}, incoming=${conflictCheck.incomingIdentity}).`,
+        )
+        throw err
+      }
+
       const favPath = path.join(engineDir, 'favorites', `${safeKey}.json`)
       const retiredPath = path.join(
         engineDir,

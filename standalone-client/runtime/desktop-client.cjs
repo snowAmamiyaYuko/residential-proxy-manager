@@ -343,6 +343,7 @@ function readArchiveSnapshot(archiveDir) {
     }
   } catch {}
 
+  const reportMeta = []
   try {
     const reportsDir = path.join(root, 'reports')
     const rounds = fs
@@ -353,9 +354,49 @@ function readArchiveSnapshot(archiveDir) {
       .reverse()
       .slice(0, 100)
     for (const round of rounds) {
-      readAllowedFile(path.join('reports', round, 'results.csv'))
+      const relPath = `reports/${round}/results.csv`
+      const fullPath = path.join(root, 'reports', round, 'results.csv')
+      try {
+        const st = fs.statSync(fullPath)
+        if (!st.isFile()) {
+          reportMeta.push({ round, readable: false, reason: 'missing' })
+          continue
+        }
+        const mtimeMs = Math.floor(st.mtimeMs)
+        if (st.size > ARCHIVE_MAX_BYTES) {
+          reportMeta.push({
+            round,
+            readable: false,
+            reason: 'too_large',
+            mtimeMs,
+          })
+          continue
+        }
+        files[relPath] = fs
+          .readFileSync(fullPath, 'utf8')
+          .replace(/^\uFEFF/, '')
+        reportMeta.push({ round, readable: true, mtimeMs })
+      } catch (err) {
+        reportMeta.push({
+          round,
+          readable: false,
+          reason: err?.code === 'ENOENT' ? 'missing' : 'read_error',
+        })
+      }
     }
   } catch {}
+
+  if (reportMeta.length > 0) {
+    const orderedMeta = [...reportMeta].sort(
+      (a, b) =>
+        (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0) || b.round.localeCompare(a.round),
+    )
+    files['archive-meta.json'] = JSON.stringify({
+      version: 1,
+      newestReportRound: orderedMeta[0]?.round || null,
+      reports: orderedMeta,
+    })
+  }
 
   return files
 }
@@ -2672,4 +2713,4 @@ if (require.main === module) {
     })
 }
 
-module.exports = { startDesktopClient }
+module.exports = { startDesktopClient, readArchiveSnapshot }

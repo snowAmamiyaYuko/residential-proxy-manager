@@ -249,5 +249,166 @@ describe('loadArchive Residential tri-state and latest quality evidence (A1 / P1
     )
     expect(settledEmptyArchive.taskRoundSource).toBe('settled')
     expect(settledEmptyArchive.lines[0].inLatestTaskRound).toBe(false)
+
+    // A3-2 Round 10 cases:
+    // (a) Newer all_failed last-screen.json whose reportRound CSV is missing on disk
+    const missingR2Archive = await loadArchive(
+      async () =>
+        new Map<string, () => Promise<string>>([
+          ['stable-labels.json', async () => labels],
+          ['reports/2026-12-19_08-00-00_aaaaaa/results.csv', async () => round1Csv],
+          [
+            'last-screen.json',
+            async () =>
+              JSON.stringify({
+                version: 2,
+                taskId: '2026-12-20_08-00-00_bbbbbb',
+                reportRound: '2026-12-20_08-00-00_bbbbbb',
+                lastAt: Date.parse('2026-12-20T08:00:05Z'),
+                status: 'all_failed',
+                total: 1,
+                passed: 0,
+                passedIds: [],
+                passedKeys: [],
+              }),
+          ],
+        ]),
+    )
+    expect(missingR2Archive.latestRound).toBe('2026-12-19_08-00-00_aaaaaa')
+    expect(missingR2Archive.latestTaskRound).toBe('2026-12-20_08-00-00_bbbbbb')
+    expect(missingR2Archive.latestTaskRoundUnreadable).toBe(true)
+    expect(missingR2Archive.taskRoundSource).toBe('settled')
+    expect(missingR2Archive.lines[0].inLatestTaskRound).toBe(false)
+
+    // (b) Oversized (>12 MiB) newest CSV flagged in archive-meta.json (with or without last-screen.json)
+    const oversizedNoSummary = await loadArchive(
+      async () =>
+        new Map<string, () => Promise<string>>([
+          ['stable-labels.json', async () => labels],
+          ['reports/2026-12-19_08-00-00_aaaaaa/results.csv', async () => round1Csv],
+          [
+            'archive-meta.json',
+            async () =>
+              JSON.stringify({
+                version: 1,
+                newestReportRound: '2026-12-20_08-00-00_cccccc',
+                reports: [
+                  {
+                    round: '2026-12-20_08-00-00_cccccc',
+                    readable: false,
+                    reason: 'too_large',
+                    mtimeMs: Date.parse('2026-12-20T08:00:05Z'),
+                  },
+                  {
+                    round: '2026-12-19_08-00-00_aaaaaa',
+                    readable: true,
+                    mtimeMs: Date.parse('2026-12-19T08:00:05Z'),
+                  },
+                ],
+              }),
+          ],
+        ]),
+    )
+    expect(oversizedNoSummary.latestTaskRound).toBe('2026-12-20_08-00-00_cccccc')
+    expect(oversizedNoSummary.latestTaskRoundUnreadable).toBe(true)
+    expect(oversizedNoSummary.taskRoundSource).toBe('unreadable')
+    expect(oversizedNoSummary.lines[0].inLatestTaskRound).toBe(false)
+
+    // (c) Same-second reverse-ordered directories (`abcdef` older 1-pass vs `000001` newer 0-pass)
+    const sameSecOlderCsv = [
+      '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+      '"OVPN TCP 198.51.100.41:1194 41414141","Passed","203.0.113.41","2","true","60.0","85","JP","Tokyo","Chuo","2026-12-23T10:00:00.100Z",""',
+    ].join('\r\n')
+    const sameSecNewerCsv = [
+      '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+      '"OVPN TCP 198.51.100.41:1194 41414141","Failed","","","","","","JP","Tokyo","Chuo","2026-12-23T10:00:00.800Z","timeout"',
+    ].join('\r\n')
+    const sameSecArchive = await loadArchive(
+      async () =>
+        new Map<string, () => Promise<string>>([
+          ['stable-labels.json', async () => labels],
+          ['reports/2026-12-23_10-00-00_abcdef/results.csv', async () => sameSecOlderCsv],
+          ['reports/2026-12-23_10-00-00_000001/results.csv', async () => sameSecNewerCsv],
+          [
+            'last-screen.json',
+            async () =>
+              JSON.stringify({
+                version: 2,
+                taskId: '2026-12-23_10-00-00_000001',
+                reportRound: '2026-12-23_10-00-00_000001',
+                lastAt: Date.parse('2026-12-23T10:00:00.900Z'),
+                status: 'all_failed',
+                total: 1,
+                passed: 0,
+                passedIds: [],
+                passedKeys: [],
+              }),
+          ],
+        ]),
+    )
+    expect(sameSecArchive.latestTaskRound).toBe('2026-12-23_10-00-00_000001')
+    expect(sameSecArchive.taskRoundSource).toBe('settled')
+    expect(sameSecArchive.lines[0].inLatestTaskRound).toBe(false)
+
+    // (d) Same-round CSV truncated while last-screen.json still holds a non-empty passedId -> settled_without_report + unreadable=true
+    const truncatedWithPassedSummary = await loadArchive(
+      async () =>
+        new Map<string, () => Promise<string>>([
+          ['stable-labels.json', async () => labels],
+          ['reports/2026-12-19_08-00-00_aaaaaa/results.csv', async () => round1Csv],
+          ['reports/2026-12-20_08-00-00_bbbbbb/results.csv', async () => round2Truncated],
+          [
+            'last-screen.json',
+            async () =>
+              JSON.stringify({
+                version: 2,
+                taskId: '2026-12-20_08-00-00_bbbbbb',
+                reportRound: '2026-12-20_08-00-00_bbbbbb',
+                lastAt: Date.parse('2026-12-20T08:01:00Z'),
+                status: 'completed',
+                total: 1,
+                passed: 1,
+                passedIds: ['OVPN TCP 198.51.100.41:1194 41414141'],
+              }),
+          ],
+        ]),
+    )
+    expect(truncatedWithPassedSummary.latestTaskRoundUnreadable).toBe(true)
+    expect(truncatedWithPassedSummary.taskRoundSource).toBe(
+      'settled_without_report',
+    )
+
+    // (e) Old last-screen.json + genuinely NEWER readable CSV -> newer CSV wins!
+    const round3NewerCsv = [
+      '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+      '"OVPN TCP 198.51.100.41:1194 41414141","Passed","203.0.113.41","2","true","65.0","80","JP","Tokyo","Chuo","2026-12-22T08:00:00Z",""',
+    ].join('\r\n')
+    const newerCsvBeatsStaleSummary = await loadArchive(
+      async () =>
+        new Map<string, () => Promise<string>>([
+          ['stable-labels.json', async () => labels],
+          ['reports/2026-12-19_08-00-00_aaaaaa/results.csv', async () => round1Csv],
+          ['reports/2026-12-22_08-00-00_dddddd/results.csv', async () => round3NewerCsv],
+          [
+            'last-screen.json',
+            async () =>
+              JSON.stringify({
+                version: 2,
+                taskId: '2026-12-19_08-00-00_aaaaaa',
+                reportRound: '2026-12-19_08-00-00_aaaaaa',
+                lastAt: Date.parse('2026-12-19T08:01:00Z'),
+                status: 'all_failed',
+                total: 1,
+                passed: 0,
+                passedIds: [],
+              }),
+          ],
+        ]),
+    )
+    expect(newerCsvBeatsStaleSummary.latestTaskRound).toBe(
+      '2026-12-22_08-00-00_dddddd',
+    )
+    expect(newerCsvBeatsStaleSummary.taskRoundSource).toBe('report_estimate')
+    expect(newerCsvBeatsStaleSummary.lines[0].inLatestTaskRound).toBe(true)
   })
 })

@@ -607,6 +607,106 @@ function readExcludedFavoriteKeysForEngine(engineDir, qualityLib) {
   })
 }
 
+function extractNodeEndpointSig(node) {
+  if (!node || typeof node !== 'object') return ''
+  const type = String(node.type || '').toLowerCase()
+  const proto = String(node.proto || '').toLowerCase()
+  const server = String(node.server || '').trim().toLowerCase()
+  const port = Number(node.port || 0)
+  if (!type || !server || !Number.isInteger(port) || port <= 0) return ''
+  return `${type}|${proto}|${server}:${port}`
+}
+
+/**
+ * Checks whether writing a favorite under `refKey` (`sha256(displayName)`)
+ * would overwrite a DIFFERENT node identity/endpoint currently persisted in
+ * `favorites/`, `retired-favorites/`, or `published-overlay.json` (A3-1).
+ */
+function checkDiskFavoriteIdentityConflict({
+  engineDir,
+  refKey,
+  incomingNode,
+  incomingId,
+  labels = {},
+  qualityLib,
+}) {
+  const safeKey = path.basename(String(refKey || ''))
+  if (!safeKey) return { conflict: false }
+  const normIncomingId = String(incomingId || '').trim().toUpperCase()
+  const incomingSig = extractNodeEndpointSig(incomingNode)
+
+  const checkDiskNode = (filePath, sourceLabel) => {
+    const existing = readJsonSafe(filePath, null)
+    if (!existing || typeof existing !== 'object') return null
+    const existingExtracted = qualityLib?.extractNodeIdentity?.(existing)?.identity
+    const existingId = existingExtracted
+      ? existingExtracted.toUpperCase()
+      : ''
+    const existingSig = extractNodeEndpointSig(existing)
+    if (normIncomingId && existingId && normIncomingId !== existingId) {
+      return {
+        conflict: true,
+        source: sourceLabel,
+        existingIdentity: existingId,
+        incomingIdentity: normIncomingId,
+      }
+    }
+    if (incomingSig && existingSig && incomingSig !== existingSig) {
+      return {
+        conflict: true,
+        source: sourceLabel,
+        existingIdentity: existingId || existingSig,
+        incomingIdentity: normIncomingId || incomingSig,
+      }
+    }
+    return null
+  }
+
+  const favConflict = checkDiskNode(
+    path.join(engineDir, 'favorites', `${safeKey}.json`),
+    'favorites',
+  )
+  if (favConflict) return favConflict
+
+  const retiredConflict = checkDiskNode(
+    path.join(engineDir, 'retired-favorites', `${safeKey}.json`),
+    'retired-favorites',
+  )
+  if (retiredConflict) return retiredConflict
+
+  const overlay = readJsonSafe(
+    path.join(engineDir, 'published-overlay.json'),
+    null,
+  )
+  for (const [uid, entry] of Object.entries(overlay?.byProfile || {})) {
+    for (const ref of entry?.refs || []) {
+      const sameKey =
+        (ref?.sourceKind === 'favorite' &&
+          path.basename(String(ref.refKey || '')) === safeKey) ||
+        (typeof ref?.name === 'string' &&
+          incomingNode?.name &&
+          ref.name === incomingNode.name)
+      if (!sameKey) continue
+      const heldId =
+        (typeof ref.identity === 'string' && ref.identity.trim().toUpperCase()) ||
+        resolveNodeIdentity(
+          { name: ref?.name || '' },
+          labels,
+          qualityLib,
+        ).identity
+      if (normIncomingId && heldId && normIncomingId !== heldId) {
+        return {
+          conflict: true,
+          source: `profile:${uid}`,
+          existingIdentity: heldId,
+          incomingIdentity: normIncomingId,
+        }
+      }
+    }
+  }
+  return { conflict: false }
+}
+
 function readExcludedIdentitiesForEngine(engineDir, qualityLib) {
   const qualityState = readQualityState(engineDir)
   const excluded = new Set()
@@ -852,12 +952,23 @@ async function settleScreeningRound({
         const savedNode = structuredClone(item.node)
         delete savedNode['dialer-proxy']
         savedNode.name = finalLabel
-        atomicWrite(
-          path.join(engineDir, 'favorites', `${sha256(finalLabel)}.json`),
-          JSON.stringify(savedNode, null, 2),
-        )
-        latestFavorites.push(savedNode)
-        latestFavIds.add(id)
+        const favHash = sha256(finalLabel)
+        const conflict = checkDiskFavoriteIdentityConflict({
+          engineDir,
+          refKey: favHash,
+          incomingNode: savedNode,
+          incomingId: id,
+          labels,
+          qualityLib,
+        })
+        if (!conflict.conflict) {
+          atomicWrite(
+            path.join(engineDir, 'favorites', `${favHash}.json`),
+            JSON.stringify(savedNode, null, 2),
+          )
+          latestFavorites.push(savedNode)
+          latestFavIds.add(id)
+        }
       }
       clearPassCooldown(engineDir, id)
       if (qualityStateAfter.entries[id]) {
@@ -1512,6 +1623,7 @@ function createLineEngine({
     let lookupError = false
     try {
       const ip = await readPublicIp(slot.port, signal)
+      const ipObservedAt = Date.now()
       // Tunnel is now established; measure real latency to DELAY_URL (google.co.jp).
       let ms
       try {
@@ -1526,7 +1638,9 @@ function createLineEngine({
       } catch (delayErr) {
         signal.throwIfAborted()
       }
-      return ms !== undefined ? { ip, ms } : { ip }
+      return ms !== undefined
+        ? { ip, ms, at: ipObservedAt }
+        : { ip, at: ipObservedAt }
     } catch (err) {
       signal.throwIfAborted()
       lookupError =
@@ -1573,7 +1687,10 @@ function createLineEngine({
             if (signal.aborted) throw err
             value = { unknown: true }
           }
-          results.set(node.name, { ...value, at: Date.now() })
+          results.set(node.name, {
+            ...value,
+            at: Number.isFinite(value?.at) ? value.at : Date.now(),
+          })
           activeKeys.delete(key)
           writePatrolStatus(stage, results.size, nodes.length, [...activeKeys])
         }
@@ -2146,29 +2263,38 @@ function createLineEngine({
     savedNode.name = cleanLabel
     const finalHash = sha256(cleanLabel)
 
-    // Ensure stable-labels.json records the label and remove any non-favorite cooldown
     const idInfo = qualityLib.extractNodeIdentity(savedNode)
     const profileKey = matchedProfileId || idInfo?.identity?.toUpperCase() || ''
-    if (profileKey) {
-      if (!labels[profileKey]) {
-        labels[profileKey] = cleanLabel
-        atomicWrite(labelsFile, JSON.stringify(labels, null, 2))
-      }
-      clearPassCooldown(engineDir, profileKey)
-      // Keep quality-state.json favorite flag in sync & thaw any non-favorite cooldown
-      const qState = readQualityState(engineDir)
-      if (qState.entries[profileKey]) {
-        qState.entries[profileKey].favorite = true
-        qState.entries[profileKey].cooldownUntil = undefined
-        writeQualityState(engineDir, qState)
-      }
+
+    // A3-1: Check for cross-profile same-display-name identity conflict BEFORE
+    // modifying stable-labels.json, retest-cooldown, quality-state.json, or disk favorites!
+    const preConflict = checkDiskFavoriteIdentityConflict({
+      engineDir,
+      refKey: finalHash,
+      incomingNode: savedNode,
+      incomingId: profileKey,
+      labels,
+      qualityLib,
+    })
+    if (preConflict.conflict) {
+      const err = new Error(
+        `同名节点身份冲突：名称 "${cleanLabel}" 已被另一条线路（${preConflict.existingIdentity}）占用，已保留原节点并中止收藏。`,
+      )
+      err.code = 'FAVORITE_IDENTITY_CONFLICT'
+      err.conflict = preConflict
+      writeLog(
+        'WARN',
+        `Rejected toggleFavorite due to cross-identity name conflict (${cleanLabel}: existing=${preConflict.existingIdentity}, incoming=${preConflict.incomingIdentity}).`,
+      )
+      throw err
     }
 
     let synced = true
     let syncError = ''
     let skipped = ''
     if (typeof onAddFavoriteAtomic === 'function') {
-      // R-P0-04: Write favorite JSON + sync overlay inside the SAME serialized lock
+      // R-P0-04 + A3-1: Atomic conflict check + favorite JSON write + overlay sync
+      // inside the SAME serialized lock BEFORE touching labels/cooldown/quality-state.
       const res = await onAddFavoriteAtomic({
         refKey: finalHash,
         node: savedNode,
@@ -2212,6 +2338,22 @@ function createLineEngine({
             `Favorite saved locally but failed to sync to runtime overlay: ${syncError}`,
           )
         }
+      }
+    }
+
+    // Only update stable-labels.json, cooldown, and quality-state.json AFTER
+    // favorite write succeeded with zero identity conflict.
+    if (profileKey) {
+      if (!labels[profileKey]) {
+        labels[profileKey] = cleanLabel
+        atomicWrite(labelsFile, JSON.stringify(labels, null, 2))
+      }
+      clearPassCooldown(engineDir, profileKey)
+      const qState = readQualityState(engineDir)
+      if (qState.entries[profileKey]) {
+        qState.entries[profileKey].favorite = true
+        qState.entries[profileKey].cooldownUntil = undefined
+        writeQualityState(engineDir, qState)
       }
     }
 
@@ -2305,6 +2447,7 @@ module.exports = {
   getExcludedFavoriteKeysFromQualityState,
   readExcludedFavoriteKeysForEngine,
   readExcludedIdentitiesForEngine,
+  checkDiskFavoriteIdentityConflict,
   buildEnginePublishPlan,
   screenCandidateWithDeps,
   settleScreeningRound,

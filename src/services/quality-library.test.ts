@@ -1029,6 +1029,39 @@ describe('quality-library', () => {
     expect(afterT4Timeout.currentExitIp).toBe('203.0.113.2')
     expect(afterT4Timeout.quality.status).toBe('invalidated_by_ip_change')
 
+    // Reverse arrival order (A2-2 polish): t2 IPPure IP1 + t4 download OK applied FIRST,
+    // then late t3 patrol observing IP2 arrives -> MUST invalidate IP1 since t3 > t2!
+    const nonFavAtT4 = applyScreeningResult(
+      createQualityEntry({
+        identity: 'OVPN TCP 198.51.100.95:1194 A2295002',
+        protocol: 'openvpn',
+        displayName: 'ReverseOrderDriftNode',
+        source: 'vpngate',
+        favorite: false,
+      }),
+      {
+        exitIp: '203.0.113.1',
+        fraudScore: 1,
+        residential: true,
+        speedMbps: 60,
+        delayMs: 75,
+        ipObservedAt: t2,
+      },
+      cond,
+      t4,
+    ).entry
+    expect(shouldSkipForCooldown(nonFavAtT4, t4 + 1000)).toBe(true)
+    const afterLateT3PatrolIp2 = recordPatrolOutcome(
+      nonFavAtT4,
+      { state: 'ok', ip: '203.0.113.2', latencyMs: 85 },
+      t3,
+    )
+    expect(afterLateT3PatrolIp2.currentExitIp).toBe('203.0.113.2')
+    expect(afterLateT3PatrolIp2.quality.status).toBe('invalidated_by_ip_change')
+    expect(afterLateT3PatrolIp2.liveStatus).toBe('recheck_needed')
+    expect(afterLateT3PatrolIp2.recheckReason).toBe('ip_changed')
+    expect(shouldSkipForCooldown(afterLateT3PatrolIp2, t4 + 1000)).toBe(false)
+
     // A3-1 Sub-issue 3: Confirmed rejection followed by slow speed (3 Mbps < 20) OR high delay (500 ms > 200)
     // MUST remain excluded until a complete pass, while NEVER becoming prune-eligible for speed/delay miss
     const rejectedFav = applyScreeningResult(
