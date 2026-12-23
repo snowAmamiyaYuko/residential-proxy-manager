@@ -89,6 +89,12 @@ export interface ScreeningMeasurement {
    * new `passed` verdict or cooldown.
    */
   stepFailed?: boolean
+  /**
+   * Timestamp when `exitIp` was actually observed (e.g. when IPPure responded),
+   * which may precede task completion time `now` (e.g. after a slow download).
+   * Defaults to `now` when omitted.
+   */
+  ipObservedAt?: number
 }
 
 export interface QualityVerdict {
@@ -503,19 +509,14 @@ function inferLastDecisiveStatus(
 /**
  * Option 1 unified publish-eligibility check (A3-1):
  * A node is excluded as confirmed-bad if its current quality status is
- * `rejected` OR if it was `rejected` prior to IP invalidation and has not yet
- * passed a complete re-screening (patrol IP drift alone can never rehabilitate
- * a confirmed-bad favorite).
+ * `rejected` OR if its last decisive core quality verdict was `rejected` and
+ * it has not yet passed a complete re-screening (patrol IP drift, incomplete
+ * probes, or speed/delay threshold misses can NEVER rehabilitate a confirmed
+ * core-quality rejection).
  */
 export function isRejectedForPublish(entry: QualityNodeEntry): boolean {
   if (entry.quality.status === 'rejected') return true
-  if (
-    entry.quality.status === 'invalidated_by_ip_change' &&
-    entry.lastDecisiveStatus === 'rejected'
-  ) {
-    return true
-  }
-  return false
+  return entry.lastDecisiveStatus === 'rejected'
 }
 
 export function recordPatrolOutcome(
@@ -524,7 +525,8 @@ export function recordPatrolOutcome(
   now: number,
 ): QualityNodeEntry {
   const observedIp = normalizeIp(outcome.ip)
-  const latestKnownTs = latestAuthoritativeTimestamp(entry)
+  const prevIpTs = effectiveIpTimestamp(entry)
+  const prevLiveTs = effectiveLiveTimestamp(entry)
   const next: QualityNodeEntry = {
     ...entry,
     exitHistory: entry.exitHistory.map((item) => ({ ...item })),
@@ -542,10 +544,36 @@ export function recordPatrolOutcome(
     )
   }
 
-  // A2 (P1-07): Stale/late patrol data must NEVER overwrite a newer screening or
-  // newer patrol observation. On an exact same-millisecond tie with a full
-  // screening (`quality.measuredAt === now`), the full screening remains authoritative.
-  if (now < latestKnownTs || entry.quality.measuredAt === now) {
+  // A2-2 (P1-07): Check whether this patrol observed a NEWER exit IP than the
+  // entry's recorded `ipObservedAt` (e.g. IPPure read IP1 at t2, patrol read
+  // IP2 at t3, and download finished at t4 without re-checking IP!).
+  const qualityIp = normalizeIp(entry.quality.exitIp)
+  const newerIpDriftAfterScreening = Boolean(
+    outcome.state === 'ok' &&
+      observedIp &&
+      now > prevIpTs &&
+      qualityIp &&
+      observedIp !== qualityIp,
+  )
+
+  if (newerIpDriftAfterScreening && now < prevLiveTs) {
+    next.currentExitIp = observedIp
+    next.ipObservedAt = now
+    next.lastDecisiveStatus = inferLastDecisiveStatus(entry)
+    next.quality = {
+      ...next.quality,
+      status: 'invalidated_by_ip_change',
+    }
+    next.cooldownUntil = undefined
+    next.liveStatus = 'recheck_needed'
+    next.recheckReason = 'ip_changed'
+    return next
+  }
+
+  // Stale/late patrol data must NEVER overwrite a newer screening or newer
+  // patrol observation. On an exact same-millisecond tie with a full screening
+  // (`quality.measuredAt === now`), the full screening remains authoritative.
+  if (now < prevLiveTs || now < prevIpTs || entry.quality.measuredAt === now) {
     return next
   }
 
@@ -571,7 +599,6 @@ export function recordPatrolOutcome(
       ? outcome.latencyMs
       : next.lastLatencyMs
 
-  const qualityIp = normalizeIp(entry.quality.exitIp)
   const ipChanged = Boolean(
     observedIp && qualityIp && observedIp !== qualityIp,
   )
@@ -627,6 +654,11 @@ export function applyScreeningResult(
 ): { entry: QualityNodeEntry; verdict: QualityVerdict } {
   const verdict = evaluateCoreQuality(measurement, conditions)
   const observedIp = normalizeIp(measurement.exitIp)
+  const ipObsTs =
+    typeof measurement.ipObservedAt === 'number' &&
+    Number.isFinite(measurement.ipObservedAt)
+      ? Math.min(measurement.ipObservedAt, now)
+      : now
 
   const next: QualityNodeEntry = {
     ...entry,
@@ -634,7 +666,7 @@ export function applyScreeningResult(
       entry.exitHistory,
       observedIp,
       measurement.location,
-      now,
+      ipObsTs,
     ),
     quality: { ...entry.quality },
     ...(entry.lastPassed ? { lastPassed: { ...entry.lastPassed } } : {}),
@@ -646,16 +678,18 @@ export function applyScreeningResult(
   const score = parseFraudScore(measurement.fraudScore)
   const residential = parseResidentialFlag(measurement.residential)
 
-  // A2-2 (P1-07): Late screening data cannot overwrite a newer valid screening,
-  // NOR can it overwrite a newer patrol / incomplete IP-change / offline observation!
+  // A2-2 (P1-07): Late screening data OR a screening whose IPPure observation
+  // (`ipObsTs`) preceded a newer patrol IP-change/offline/incomplete observation
+  // (`prevIpTs` / `prevLiveTs`) MUST NOT overwrite the newer state!
   const staleVsQuality =
     typeof prevMeasuredAt === 'number' &&
     (now < prevMeasuredAt ||
+      ipObsTs < prevMeasuredAt ||
       (now === prevMeasuredAt &&
         verdict.verdict === 'incomplete' &&
         entry.quality.status !== 'unverified'))
-  const staleVsIp = now < prevIpTs
-  const staleVsLive = now < prevLiveTs
+  const staleVsIp = now < prevIpTs || ipObsTs < prevIpTs
+  const staleVsLive = now < prevLiveTs || ipObsTs < prevLiveTs
 
   if (staleVsQuality || staleVsIp || staleVsLive) {
     // Still preserve dated `lastPassed` history if this older passed screening is
@@ -663,7 +697,7 @@ export function applyScreeningResult(
     // quality status, recheckReason, or cooldown!
     if (
       verdict.verdict === 'passed' &&
-      now > (entry.lastPassed?.measuredAt ?? -Infinity)
+      ipObsTs > (entry.lastPassed?.measuredAt ?? -Infinity)
     ) {
       next.lastPassed = {
         status: 'passed',
@@ -672,7 +706,7 @@ export function applyScreeningResult(
         residential: residential ?? null,
         speedMbps: measurement.speedMbps ?? null,
         delayMs: measurement.delayMs ?? null,
-        measuredAt: now,
+        measuredAt: ipObsTs,
       }
     }
     return { entry: next, verdict }
@@ -682,7 +716,7 @@ export function applyScreeningResult(
   next.liveObservedAt = now
   if (observedIp) {
     next.currentExitIp = observedIp
-    next.ipObservedAt = now
+    next.ipObservedAt = ipObsTs
   }
 
   const qualityIp = normalizeIp(entry.quality.exitIp)
@@ -1023,12 +1057,97 @@ export function entriesFromArchive(
         : Boolean(line.inLatestRound)
 
     const location = line.location !== '—' ? line.location : undefined
+    const checks = checksByKey.get(line.key) ?? []
 
+    // Build chronological event stream merging bounded screening events and patrol
+    // checks so interleaved IP drift, core rejections, slow-threshold Filtered
+    // rows, and timeouts replay in exact real-time order (A1-1 + A2-2).
+    type TimelineItem =
+      | { kind: 'screen'; at: number; order: number; ev: NonNullable<typeof line.qualityEvents>[number] }
+      | { kind: 'patrol'; at: number; order: number; check: Check }
+
+    const timeline: TimelineItem[] = []
     if (Array.isArray(line.qualityEvents) && line.qualityEvents.length > 0) {
-      // A1-1: Replay ordered checkpoints `[lastPassed, latestDecisive, latestAttempt]`
-      // so Passed -> Filtered -> Failed preserves confirmed rejection across timeouts.
-      for (const ev of line.qualityEvents) {
-        const evAt = ev.measured ? Date.parse(ev.measured) : Number.NaN
+      line.qualityEvents.forEach((ev, idx) => {
+        const parsed = ev.measured ? Date.parse(ev.measured) : Number.NaN
+        timeline.push({
+          kind: 'screen',
+          at: Number.isFinite(parsed) ? parsed : now,
+          order: idx,
+          ev,
+        })
+      })
+    } else {
+      const measuredAt = line.measured ? Date.parse(line.measured) : Number.NaN
+      if (line.ip || line.risk !== null) {
+        timeline.push({
+          kind: 'screen',
+          at: Number.isFinite(measuredAt) ? measuredAt : now,
+          order: 0,
+          ev: {
+            status: 'Passed',
+            ip: line.ip || '',
+            risk: line.risk,
+            residential: line.residential ?? null,
+            speed: line.speed,
+            delay: line.delay,
+            measured: line.measured,
+          },
+        })
+      }
+      if (line.latestDecisiveEvidence) {
+        const decAt = line.latestDecisiveEvidence.measured
+          ? Date.parse(line.latestDecisiveEvidence.measured)
+          : Number.NaN
+        if (!Number.isFinite(measuredAt) || !Number.isFinite(decAt) || decAt >= measuredAt) {
+          timeline.push({
+            kind: 'screen',
+            at: Number.isFinite(decAt) ? decAt : now,
+            order: 1,
+            ev: line.latestDecisiveEvidence,
+          })
+        }
+      }
+      if (line.latestEvidence) {
+        const evAt = line.latestEvidence.measured
+          ? Date.parse(line.latestEvidence.measured)
+          : Number.NaN
+        const isDistinctLater =
+          !Number.isFinite(measuredAt) ||
+          !Number.isFinite(evAt) ||
+          evAt > measuredAt ||
+          (evAt === measuredAt && line.latestEvidence.status !== 'Passed')
+        if (isDistinctLater) {
+          timeline.push({
+            kind: 'screen',
+            at: Number.isFinite(evAt) ? evAt : now,
+            order: 2,
+            ev: line.latestEvidence,
+          })
+        }
+      }
+    }
+
+    checks.forEach((check, idx) => {
+      timeline.push({
+        kind: 'patrol',
+        at: check.at,
+        order: idx,
+        check,
+      })
+    })
+
+    timeline.sort((a, b) => {
+      if (a.at !== b.at) return a.at - b.at
+      // Exact same-millisecond tie: patrol first so decisive screening remains authoritative.
+      if (a.kind !== b.kind) return a.kind === 'patrol' ? -1 : 1
+      return a.order - b.order
+    })
+
+    for (const item of timeline) {
+      if (item.kind === 'screen') {
+        const ev = item.ev
+        const ipObs = ev.ipObservedAt ? Date.parse(ev.ipObservedAt) : Number.NaN
         entry = applyScreeningResult(
           entry,
           {
@@ -1039,96 +1158,22 @@ export function entriesFromArchive(
             speedMbps: ev.speed,
             delayMs: ev.delay,
             stepFailed: ev.status === 'Failed',
+            ...(Number.isFinite(ipObs) ? { ipObservedAt: ipObs } : {}),
           },
           conditions,
-          Number.isFinite(evAt) ? evAt : now,
+          item.at,
         ).entry
-      }
-    } else {
-      // 1. Apply last-passed screening facts first (never guessing `residential` from `measured`).
-      const measuredAt = line.measured ? Date.parse(line.measured) : Number.NaN
-      if (line.ip || line.risk !== null) {
-        const screened = applyScreeningResult(
+      } else {
+        entry = recordPatrolOutcome(
           entry,
           {
-            exitIp: line.ip || null,
-            location,
-            fraudScore: line.risk,
-            residential: line.residential ?? null,
-            speedMbps: line.speed,
-            delayMs: line.delay,
+            state: mapArchivePatrolState(item.check.state),
+            ip: item.check.ip,
+            latencyMs: item.check.ms ?? null,
           },
-          conditions,
-          Number.isFinite(measuredAt) ? measuredAt : now,
+          item.at,
         )
-        entry = screened.entry
       }
-
-      // 2. Apply latest decisive evidence if present and distinct.
-      const decEv = line.latestDecisiveEvidence
-      if (decEv) {
-        const decAt = decEv.measured ? Date.parse(decEv.measured) : Number.NaN
-        if (!Number.isFinite(measuredAt) || !Number.isFinite(decAt) || decAt >= measuredAt) {
-          entry = applyScreeningResult(
-            entry,
-            {
-              exitIp: decEv.ip || null,
-              location,
-              fraudScore: decEv.risk,
-              residential: decEv.residential,
-              speedMbps: decEv.speed,
-              delayMs: decEv.delay,
-              stepFailed: decEv.status === 'Failed',
-            },
-            conditions,
-            Number.isFinite(decAt) ? decAt : now,
-          ).entry
-        }
-      }
-
-      // 3. Apply latest attempt evidence (may be a newer confirmed rejection or timeout/incomplete).
-      const ev = line.latestEvidence
-      if (ev) {
-        const evAt = ev.measured ? Date.parse(ev.measured) : Number.NaN
-        const isDistinctLater =
-          !Number.isFinite(measuredAt) ||
-          !Number.isFinite(evAt) ||
-          evAt > measuredAt ||
-          (evAt === measuredAt && ev.status !== 'Passed')
-        if (isDistinctLater) {
-          const latestScreened = applyScreeningResult(
-            entry,
-            {
-              exitIp: ev.ip || null,
-              location,
-              fraudScore: ev.risk,
-              residential: ev.residential,
-              speedMbps: ev.speed,
-              delayMs: ev.delay,
-              stepFailed: ev.status === 'Failed',
-            },
-            conditions,
-            Number.isFinite(evAt) ? evAt : now,
-          )
-          entry = latestScreened.entry
-        }
-      }
-    }
-
-    // 4. Replay patrol observations chronologically (keyed by label hash `line.key`)
-    //    so offline -> ok -> ok never falsely clears `recheck_needed` and late patrol
-    //    checks never overwrite newer screening evidence.
-    const checks = checksByKey.get(line.key) ?? []
-    for (const check of checks) {
-      entry = recordPatrolOutcome(
-        entry,
-        {
-          state: mapArchivePatrolState(check.state),
-          ip: check.ip,
-          latencyMs: check.ms ?? null,
-        },
-        check.at,
-      )
     }
 
     return entry

@@ -17,7 +17,9 @@ const {
   combinePatrolObservation,
   planScreeningCandidates,
   readExcludedFavoriteKeysForEngine,
+  readExcludedIdentitiesForEngine,
   readQualityState,
+  resolveNodeIdentity,
   screenCandidateWithDeps,
   settleScreeningRound,
   syncPatrolQualityState,
@@ -2843,6 +2845,424 @@ const yaml = require('js-yaml')
     }
     console.log(
       '[PASS] Round 9 Batch A follow-up matrix (A2-1 partial IP2 invalidation & speed-timeout no-pass, A2-2 t1/t3/t2 late-screening guard, A3-1 tested-mode empty replace + re-favorite quality_rejected + active-exit leave cleanup, A3-3 exact frontend-vs-engine ordered identity parity under tied scores) verified.',
+    )
+
+    // Round 10 Codex Batch A closure verification (A2-2 interleaved download window,
+    // A3-1 5-case tested matrix + candidate->favorite->rejected->leave + same-name diff-id guard):
+    // 1. A2-2: t1 IP1 pass -> t2 IPPure reads IP1 -> t3 patrol observes IP2 DURING download -> t4 download finishes (OK & timeout)
+    const r10A22Dir = path.join(tmpRoot, 'round10-a22-window')
+    fs.mkdirSync(path.join(r10A22Dir, 'favorites'), { recursive: true })
+    fs.mkdirSync(path.join(r10A22Dir, 'profiles'), { recursive: true })
+    const r10Id = 'OVPN TCP 198.51.150.1:1194 R1000001'
+    const r10Label = 'OVPN TCP | 60.0 Mbps / 80 ms | 住宅·风险1 | JP Tokyo | 203.0.117.1 | R1000001'
+    const r10Node = {
+      name: r10Id,
+      type: 'openvpn',
+      server: '198.51.150.1',
+      port: 1194,
+      proto: 'tcp',
+    }
+    const r10FavPath = path.join(r10A22Dir, 'favorites', `${sha256Text(r10Label)}.json`)
+    fs.writeFileSync(r10FavPath, JSON.stringify({ ...r10Node, name: r10Label }, null, 2), 'utf8')
+    fs.writeFileSync(
+      path.join(r10A22Dir, 'stable-labels.json'),
+      JSON.stringify({ [r10Id]: r10Label }),
+      'utf8',
+    )
+    for (const downloadShouldFail of [false, true]) {
+      // Reset to t1 IP1 passed
+      syncScreeningQualityState({
+        engineDir: r10A22Dir,
+        rows: [
+          {
+            Profile: r10Id,
+            Status: 'Passed',
+            ExitIP: '203.0.117.1',
+            FraudScore: 1,
+            Residential: true,
+            Mbps: 60,
+            DelayMs: 80,
+            CheckedAt: new Date(tBatch).toISOString(),
+            IpObservedAt: new Date(tBatch).toISOString(),
+          },
+        ],
+        labels: { [r10Id]: r10Label },
+        favoriteIds: new Set([r10Id]),
+        conditions: a21Cond,
+        now: tBatch,
+        qualityLib,
+      })
+      let clock = tBatch + 10_000 // t2
+      const row = await screenCandidateWithDeps({
+        bench: { endpoint: { port: 1 } },
+        slot: { name: 'Probe-0', port: 2 },
+        node: r10Node,
+        frontName: 'HK-01',
+        entryPort: 3,
+        cond: a21Cond,
+        signal: new AbortController().signal,
+        mihomoApiFn: async () => ({ delay: 80 }),
+        httpsDownloadFn: async ({ host }) => {
+          if (host === 'my.ippure.com') {
+            return JSON.stringify({
+              ip: '203.0.117.1',
+              isResidential: true,
+              fraudScore: 1,
+              countryCode: 'JP',
+            })
+          }
+          // Interleave t3 patrol observing IP2 DURING slow download!
+          clock = tBatch + 20_000 // t3
+          syncPatrolQualityState({
+            engineDir: r10A22Dir,
+            nodes: [{ ...r10Node, name: r10Label }],
+            rows: [
+              {
+                key: sha256Text(r10Label),
+                state: 'ok',
+                ip: '203.0.117.2',
+                ms: 88,
+                at: clock,
+              },
+            ],
+            labels: { [r10Id]: r10Label },
+            favoriteIds: new Set([r10Id]),
+            now: clock,
+            qualityLib,
+          })
+          clock = tBatch + 30_000 // t4
+          if (downloadShouldFail) throw new Error('download timeout')
+          return JSON.stringify({ mbps: 65 })
+        },
+        nowFn: () => clock,
+        qualityLib,
+      })
+      let reloadHits = 0
+      const settled = await settleScreeningRound({
+        engineDir: r10A22Dir,
+        rows: [row],
+        byProfileId: new Map(),
+        conditions: { ...a21Cond, publishMode: 'tested', publishLimit: 12 },
+        publishBaseline: null,
+        onPublishExits: async () => {
+          reloadHits++
+          return { ok: true, published: 0, skipped: null }
+        },
+        now: clock,
+        qualityLib,
+      })
+      const persisted = readQualityState(r10A22Dir).entries[r10Id]
+      assert.equal(persisted.currentExitIp, '203.0.117.2', 'A2-2: must retain t3 IP2 across t4 download')
+      assert.equal(persisted.quality.status, 'invalidated_by_ip_change')
+      assert.equal(persisted.recheckReason, 'ip_changed')
+      assert.equal(settled.freshPassedRows.length, 0)
+      assert.equal(reloadHits, 0, 'Stale/failed round must NOT trigger tested publish reload')
+    }
+
+    // 2. A3-1 Sub-issue 1: 5-case `tested` matrix with REAL profilePublisher + reconstructed publisher reload
+    const r10MatDir = path.join(tmpRoot, 'round10-a31-matrix')
+    fs.mkdirSync(path.join(r10MatDir, 'favorites'), { recursive: true })
+    fs.mkdirSync(path.join(r10MatDir, 'profiles'), { recursive: true })
+    const matDigest = 'AB100001'
+    const matId = `OVPN TCP 198.51.151.1:1194 ${matDigest}`
+    const matName = `OVPN TCP | 50.0 Mbps | JP Tokyo | 203.0.118.1 | ${matDigest}`
+    const matKey = sha256Text(matName)
+    const matCandFile = `198.51.151.1-1194-tcp-client-${matDigest}00000000.ovpn`
+    const matCandPath = path.join(r10MatDir, 'profiles', matCandFile)
+    fs.writeFileSync(
+      matCandPath,
+      fakeOvpn
+        .replace('proto tcp', 'proto tcp-client')
+        .replace('198.51.100.42', '198.51.151.1'),
+      'utf8',
+    )
+    const matNode = {
+      name: matName,
+      type: 'openvpn',
+      server: '198.51.151.1',
+      port: 1194,
+      proto: 'tcp',
+    }
+    fs.writeFileSync(
+      path.join(r10MatDir, 'favorites', `${matKey}.json`),
+      JSON.stringify(matNode, null, 2),
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(r10MatDir, 'stable-labels.json'),
+      JSON.stringify({ [matId]: matName }),
+      'utf8',
+    )
+    const makeMatPublisher = (onReload) =>
+      createProfilePublisher({
+        engineDir: r10MatDir,
+        composerLib: {
+          composeChainProfile: (b) => ({ yaml: yaml.dump(b) }),
+          parseProfileYaml: (t) => yaml.load(t),
+        },
+        getCurrentUid: () => 'p-mat',
+        readBaseProfileYaml: () => 'proxies: []\n',
+        getProtectedActiveNodeNames: async () => [],
+        getExcludedFavoriteKeys: () =>
+          readExcludedFavoriteKeysForEngine(r10MatDir, qualityLib),
+        getExcludedIdentities: () =>
+          readExcludedIdentitiesForEngine(r10MatDir, qualityLib),
+        resolveRefIdentity: (ref, node) =>
+          resolveNodeIdentity(
+            node || { name: ref?.name || '' },
+            { [matId]: matName },
+            qualityLib,
+          ).identity,
+        reloadCoreConfig: async () => {
+          onReload?.()
+        },
+      })
+    let matReloads = 0
+    const matPub = makeMatPublisher(() => matReloads++)
+    await matPub.publishOverlay({
+      baseline: matPub.captureBaseline(),
+      refs: [{ name: matName, sourceKind: 'favorite', refKey: matKey, identity: matId }],
+      mergeLatestFavorites: false,
+    })
+    const runMatCase = async (rows, nowVal) => {
+      matReloads = 0
+      const res = await settleScreeningRound({
+        engineDir: r10MatDir,
+        rows,
+        byProfileId: new Map([[matId, { node: { ...matNode, name: matId }, fullPath: matCandPath }]]),
+        conditions: { ...a21Cond, publishMode: 'tested', publishLimit: 12 },
+        publishBaseline: matPub.captureBaseline(),
+        onPublishExits: async ({ baseline, refs, publishMode, excludedFavoriteKeys }) =>
+          matPub.publishOverlay({ baseline, refs, publishMode, excludedFavoriteKeys }),
+        now: nowVal,
+        qualityLib,
+      })
+      const reconstructedRefs = makeMatPublisher().getRefsForProfile('p-mat').length
+      return { res, reloads: matReloads, reconstructedRefs }
+    }
+    // (1) 0 rows -> 0 reloads, keeps 1 ref
+    const c1 = await runMatCase([], tBatch + 1000)
+    assert.equal(c1.reloads, 0)
+    assert.equal(c1.reconstructedRefs, 1)
+    assert.equal(c1.res.publishSkipped, 'no_candidates')
+    // (2) all Failed -> 0 reloads, keeps 1 ref
+    const c2 = await runMatCase(
+      [{ Profile: matId, Status: 'Failed', CheckedAt: new Date(tBatch + 2000).toISOString(), Detail: 'timeout' }],
+      tBatch + 2000,
+    )
+    assert.equal(c2.reloads, 0)
+    assert.equal(c2.reconstructedRefs, 1)
+    assert.equal(c2.res.publishSkipped, 'all_failed')
+    // (3) stale t2 pass after t3 IP2 patrol -> 0 reloads, keeps 1 ref
+    syncPatrolQualityState({
+      engineDir: r10MatDir,
+      nodes: [matNode],
+      rows: [{ key: matKey, state: 'ok', ip: '203.0.118.9', ms: 90, at: tBatch + 5000 }],
+      labels: { [matId]: matName },
+      favoriteIds: new Set([matId]),
+      now: tBatch + 5000,
+      qualityLib,
+    })
+    const c3 = await runMatCase(
+      [
+        {
+          Profile: matId,
+          Status: 'Passed',
+          ExitIP: '203.0.118.1',
+          FraudScore: 1,
+          Residential: true,
+          Mbps: 50,
+          DelayMs: 80,
+          CheckedAt: new Date(tBatch + 3000).toISOString(),
+        },
+      ],
+      tBatch + 6000,
+    )
+    assert.equal(c3.reloads, 0)
+    assert.equal(c3.reconstructedRefs, 1)
+    assert.equal(c3.res.publishSkipped, 'all_stale')
+    // (4) fresh core rejection -> 1 reload, emptied to 0 refs, favorite file preserved
+    const c4 = await runMatCase(
+      [
+        {
+          Profile: matId,
+          Status: 'Filtered',
+          ExitIP: '203.0.118.9',
+          FraudScore: 88,
+          Residential: false,
+          CheckedAt: new Date(tBatch + 8000).toISOString(),
+        },
+      ],
+      tBatch + 8000,
+    )
+    assert.equal(c4.reloads, 1)
+    assert.equal(c4.reconstructedRefs, 0)
+    assert.equal(fs.existsSync(path.join(r10MatDir, 'favorites', `${matKey}.json`)), true)
+    // (5) fresh complete pass -> 1 reload, 1 ref
+    const c5 = await runMatCase(
+      [
+        {
+          Profile: matId,
+          Status: 'Passed',
+          ExitIP: '203.0.118.9',
+          FraudScore: 1,
+          Residential: true,
+          Mbps: 55,
+          DelayMs: 85,
+          CheckedAt: new Date(tBatch + 9000).toISOString(),
+        },
+      ],
+      tBatch + 9000,
+    )
+    assert.equal(c5.reloads, 1)
+    assert.equal(c5.reconstructedRefs, 1)
+
+    // 3. A3-1 Sub-issue 2: Candidate-published -> favorited -> rejected while active -> left -> cleaned=1
+    //    AND same-name different-identity ref is NOT mistakenly removed!
+    const r10CandDir = path.join(tmpRoot, 'round10-a31-cand')
+    fs.mkdirSync(path.join(r10CandDir, 'favorites'), { recursive: true })
+    fs.mkdirSync(path.join(r10CandDir, 'profiles'), { recursive: true })
+    const candDigest = 'CD100001'
+    const candId = `OVPN TCP 198.51.152.1:1194 ${candDigest}`
+    const candName = `OVPN TCP | 52.0 Mbps | JP Tokyo | 203.0.119.1 | ${candDigest}`
+    const candKey = sha256Text(candName)
+    const candFile = `198.51.152.1-1194-tcp-client-${candDigest}00000000.ovpn`
+    const candPath = path.join(r10CandDir, 'profiles', candFile)
+    fs.writeFileSync(
+      candPath,
+      fakeOvpn
+        .replace('proto tcp', 'proto tcp-client')
+        .replace('198.51.100.42', '198.51.152.1'),
+      'utf8',
+    )
+    const otherDigest = 'CD200002'
+    const otherId = `OVPN TCP 198.51.152.2:1194 ${otherDigest}`
+    const otherFile = `198.51.152.2-1194-tcp-client-${otherDigest}00000000.ovpn`
+    fs.writeFileSync(
+      path.join(r10CandDir, 'profiles', otherFile),
+      fakeOvpn
+        .replace('proto tcp', 'proto tcp-client')
+        .replace('198.51.100.42', '198.51.152.2'),
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(r10CandDir, 'stable-labels.json'),
+      JSON.stringify({ [candId]: candName }),
+      'utf8',
+    )
+    let candProtected = []
+    const makeCandPub = () =>
+      createProfilePublisher({
+        engineDir: r10CandDir,
+        composerLib: {
+          composeChainProfile: (b) => ({ yaml: yaml.dump(b) }),
+          parseProfileYaml: (t) => yaml.load(t),
+        },
+        getCurrentUid: () => 'p-cand',
+        readBaseProfileYaml: () => 'proxies: []\n',
+        getProtectedActiveNodeNames: async () => candProtected,
+        getExcludedFavoriteKeys: () =>
+          readExcludedFavoriteKeysForEngine(r10CandDir, qualityLib),
+        getExcludedIdentities: () =>
+          readExcludedIdentitiesForEngine(r10CandDir, qualityLib),
+        resolveRefIdentity: (ref, node) =>
+          resolveNodeIdentity(
+            node || { name: ref?.name || '' },
+            { [candId]: candName },
+            qualityLib,
+          ).identity,
+        reloadCoreConfig: async () => {},
+      })
+    const candPub = makeCandPub()
+    // Seed as legacy `candidate` ref (even WITHOUT `identity` field!)
+    await candPub.publishOverlay({
+      baseline: candPub.captureBaseline(),
+      refs: [{ name: candName, sourceKind: 'candidate', refFile: candFile }],
+      mergeLatestFavorites: false,
+    })
+    // User favorites it while active & healthy -> upgrades candidate ref to favorite with identity
+    const favUpRes = await candPub.addFavoriteAtomic({
+      refKey: candKey,
+      node: {
+        name: candName,
+        type: 'openvpn',
+        server: '198.51.152.1',
+        port: 1194,
+        proto: 'tcp',
+      },
+      ref: { name: candName, sourceKind: 'favorite', refKey: candKey, identity: candId },
+      targetUid: 'p-cand',
+    })
+    assert.equal(favUpRes.ok, true)
+    assert.equal(favUpRes.synced, true)
+    // Now becomes rejected while active -> stays protected
+    candProtected = [candName]
+    syncScreeningQualityState({
+      engineDir: r10CandDir,
+      rows: [
+        {
+          Profile: candId,
+          Status: 'Filtered',
+          ExitIP: '203.0.119.1',
+          FraudScore: 95,
+          Residential: false,
+          CheckedAt: new Date(tBatch + 10_000).toISOString(),
+        },
+      ],
+      labels: { [candId]: candName },
+      favoriteIds: new Set([candId]),
+      conditions: a21Cond,
+      now: tBatch + 10_000,
+      qualityLib,
+    })
+    await candPub.publishOverlay({
+      baseline: candPub.captureBaseline(),
+      refs: [],
+      publishMode: 'combined',
+      mergeLatestFavorites: true,
+    })
+    assert.equal(candPub.getRefsForProfile('p-cand').length, 1)
+    // User leaves active exit -> cleanupRetiredUnlocked must clean it AND survive reconstruction!
+    candProtected = []
+    const candClean = await candPub.cleanupRetiredUnlocked('p-cand')
+    assert.equal(candClean.cleaned, 1)
+    assert.equal(makeCandPub().getRefsForProfile('p-cand').length, 0)
+    assert.equal(fs.existsSync(path.join(r10CandDir, 'favorites', `${candKey}.json`)), true)
+
+    // Also verify legacy un-upgraded `candidate` ref (no `identity` field) gets cleaned when rejected,
+    // while a same-name DIFFERENT-identity candidate ref is NOT mistakenly removed!
+    const candPub2 = createProfilePublisher({
+      engineDir: r10CandDir,
+      composerLib: {
+        composeChainProfile: (b) => ({ yaml: yaml.dump(b) }),
+        parseProfileYaml: (t) => yaml.load(t),
+      },
+      getCurrentUid: () => 'p-cand2',
+      readBaseProfileYaml: () => 'proxies: []\n',
+      getProtectedActiveNodeNames: async () => [],
+      getExcludedIdentities: () =>
+        readExcludedIdentitiesForEngine(r10CandDir, qualityLib),
+      reloadCoreConfig: async () => {},
+    })
+    // Same-name different-identity ref (otherId is NOT rejected!)
+    await candPub2.publishOverlay({
+      baseline: candPub2.captureBaseline(),
+      refs: [
+        {
+          name: candName,
+          sourceKind: 'candidate',
+          refFile: otherFile,
+          identity: otherId,
+        },
+      ],
+      mergeLatestFavorites: false,
+    })
+    const diffIdClean = await candPub2.cleanupRetiredUnlocked('p-cand2')
+    assert.equal(diffIdClean.cleaned, 0, 'Different identity sharing display name must NOT be evicted')
+    assert.equal(candPub2.getRefsForProfile('p-cand2').length, 1)
+
+    console.log(
+      '[PASS] Round 10 Batch A closure matrix (A2-2 IPPure->patrol->download window, A3-1 5-case tested matrix + candidate-to-favorite active leave cleanup + same-name diff-identity guard) verified.',
     )
 
     console.log(

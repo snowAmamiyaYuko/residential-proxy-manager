@@ -958,4 +958,258 @@ describe('quality-library', () => {
       }).counts.totalSelected,
     ).toBe(0)
   })
+
+  it('closes Round 9 Codex findings: A2-2 ipObservedAt window, A3-1 below_threshold after rejection, A1-1 4-round & IP2-then-noIP replay', async () => {
+    const cond = {
+      ...createDefaultScreeningConditions(),
+      minMbps: 20,
+      maxDelayMs: 200,
+    }
+    const t1 = 1_760_000_000_000
+    const t2 = t1 + 10_000 // IPPure observed IP1
+    const t3 = t1 + 20_000 // Patrol observed IP2 during download
+    const t4 = t1 + 30_000 // Download completed at t4 without re-checking IP
+
+    // A2-2: t1 IP1 pass -> t3 patrol IP2 -> t4 screening completed with ipObservedAt=t2 MUST NOT overwrite IP2!
+    const baseA22 = applyScreeningResult(
+      createQualityEntry({
+        identity: 'OVPN TCP 198.51.100.95:1194 A2295001',
+        protocol: 'openvpn',
+        displayName: 'WindowDriftNode',
+        source: 'vpngate',
+        favorite: true,
+      }),
+      {
+        exitIp: '203.0.113.1',
+        fraudScore: 1,
+        residential: true,
+        speedMbps: 50,
+        delayMs: 80,
+      },
+      cond,
+      t1,
+    ).entry
+    const afterT3Patrol = recordPatrolOutcome(
+      baseA22,
+      { state: 'ok', ip: '203.0.113.2', latencyMs: 85 },
+      t3,
+    )
+    const afterT4DownloadOk = applyScreeningResult(
+      afterT3Patrol,
+      {
+        exitIp: '203.0.113.1',
+        fraudScore: 1,
+        residential: true,
+        speedMbps: 60,
+        delayMs: 75,
+        ipObservedAt: t2,
+      },
+      cond,
+      t4,
+    ).entry
+    expect(afterT4DownloadOk.currentExitIp).toBe('203.0.113.2')
+    expect(afterT4DownloadOk.quality.status).toBe('invalidated_by_ip_change')
+    expect(afterT4DownloadOk.liveStatus).toBe('recheck_needed')
+    expect(afterT4DownloadOk.recheckReason).toBe('ip_changed')
+
+    // Also test t4 download timeout (stepFailed=true, ipObservedAt=t2) must keep IP2
+    const afterT4Timeout = applyScreeningResult(
+      afterT3Patrol,
+      {
+        exitIp: '203.0.113.1',
+        fraudScore: 1,
+        residential: true,
+        delayMs: 75,
+        stepFailed: true,
+        ipObservedAt: t2,
+      },
+      cond,
+      t4,
+    ).entry
+    expect(afterT4Timeout.currentExitIp).toBe('203.0.113.2')
+    expect(afterT4Timeout.quality.status).toBe('invalidated_by_ip_change')
+
+    // A3-1 Sub-issue 3: Confirmed rejection followed by slow speed (3 Mbps < 20) OR high delay (500 ms > 200)
+    // MUST remain excluded until a complete pass, while NEVER becoming prune-eligible for speed/delay miss
+    const rejectedFav = applyScreeningResult(
+      createQualityEntry({
+        identity: 'OVPN TCP 198.51.100.96:1194 A3196001',
+        protocol: 'openvpn',
+        displayName: 'RejectedThenSlowFav',
+        source: 'vpngate',
+        favorite: true,
+      }),
+      { exitIp: '203.0.113.96', fraudScore: 2, residential: false },
+      cond,
+      t1,
+    ).entry
+    const slowNewIp = applyScreeningResult(
+      rejectedFav,
+      {
+        exitIp: '203.0.113.196',
+        fraudScore: 2,
+        residential: true,
+        speedMbps: 3,
+        delayMs: 90,
+      },
+      cond,
+      t2,
+    ).entry
+    expect(slowNewIp.quality.status).toBe('unverified')
+    expect(slowNewIp.lastDecisiveStatus).toBe('rejected')
+    expect(isRejectedForPublish(slowNewIp)).toBe(true)
+    expect(planConfirmedQualityPrune([slowNewIp], cond)).toEqual([])
+    expect(
+      selectPublishPlan({
+        entries: [slowNewIp],
+        conditions: { publishMode: 'combined', publishLimit: 12 },
+      }).counts,
+    ).toMatchObject({ totalSelected: 0, excludedRejectedFavorites: 1 })
+
+    const highDelayNewIp = applyScreeningResult(
+      rejectedFav,
+      {
+        exitIp: '203.0.113.196',
+        fraudScore: 2,
+        residential: true,
+        speedMbps: 40,
+        delayMs: 500,
+      },
+      cond,
+      t2,
+    ).entry
+    expect(isRejectedForPublish(highDelayNewIp)).toBe(true)
+    expect(
+      selectPublishPlan({
+        entries: [highDelayNewIp],
+        conditions: { publishMode: 'favorites', publishLimit: 12 },
+      }).counts.totalSelected,
+    ).toBe(0)
+
+    // Complete pass next round restores eligibility
+    const fullRePass = applyScreeningResult(
+      slowNewIp,
+      {
+        exitIp: '203.0.113.196',
+        fraudScore: 2,
+        residential: true,
+        speedMbps: 45,
+        delayMs: 90,
+      },
+      cond,
+      t3,
+    ).entry
+    expect(isRejectedForPublish(fullRePass)).toBe(false)
+    expect(
+      selectPublishPlan({
+        entries: [fullRePass],
+        conditions: { publishMode: 'favorites', publishLimit: 12 },
+      }).counts.totalSelected,
+    ).toBe(1)
+
+    // Control: Never-rejected favorite with slow speed stays retainable
+    const neverRejectedSlow = applyScreeningResult(
+      createQualityEntry({
+        identity: 'OVPN TCP 198.51.100.97:1194 A3197001',
+        protocol: 'openvpn',
+        displayName: 'NeverRejectedSlowFav',
+        source: 'vpngate',
+        favorite: true,
+      }),
+      {
+        exitIp: '203.0.113.97',
+        fraudScore: 2,
+        residential: true,
+        speedMbps: 3,
+        delayMs: 90,
+      },
+      cond,
+      t1,
+    ).entry
+    expect(isRejectedForPublish(neverRejectedSlow)).toBe(false)
+    expect(
+      selectPublishPlan({
+        entries: [neverRejectedSlow],
+        conditions: { publishMode: 'favorites', publishLimit: 12 },
+      }).counts.totalSelected,
+    ).toBe(1)
+
+    // A1-1: (1) Passed -> Filtered (non-residential) -> Filtered (slow 3 Mbps) -> Failed (timeout)
+    //       (2) Passed (IP1) -> Failed (IP2 partial) -> Failed (no IP)
+    const id4r = 'OVPN TCP 198.51.100.98:1194 A1198001'
+    const lbl4r = 'OVPN TCP | 50.0 Mbps | JP Tokyo | 203.0.113.98 | A1198001'
+    const idIp2 = 'OVPN TCP 198.51.100.99:1194 A1199001'
+    const lblIp2 = 'OVPN TCP | 50.0 Mbps | JP Osaka | 203.0.113.99 | A1199001'
+    const shaHex = async (text: string) => {
+      const buf = await crypto.subtle.digest(
+        'SHA-256',
+        new TextEncoder().encode(text),
+      )
+      return Array.from(new Uint8Array(buf), (b) =>
+        b.toString(16).padStart(2, '0'),
+      ).join('')
+    }
+    const archive4r = await loadArchive(
+      async () =>
+        new Map<string, () => Promise<string>>([
+          [
+            'stable-labels.json',
+            async () => JSON.stringify({ [id4r]: lbl4r, [idIp2]: lblIp2 }),
+          ],
+          [`favorites/${await shaHex(lbl4r)}.json`, async () => ''],
+          [`favorites/${await shaHex(lblIp2)}.json`, async () => ''],
+          [
+            'reports/2026-12-19_08-00-00_111111/results.csv',
+            async () =>
+              [
+                '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+                `"${id4r}","Passed","203.0.113.98","2","true","50","80","JP","Tokyo","Minato","2026-12-19T08:00:00Z",""`,
+                `"${idIp2}","Passed","203.0.113.99","2","true","50","80","JP","Osaka","Osaka","2026-12-19T08:00:00Z",""`,
+              ].join('\r\n'),
+          ],
+          [
+            'reports/2026-12-20_08-00-00_222222/results.csv',
+            async () =>
+              [
+                '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+                `"${id4r}","Filtered","203.0.113.98","2","false","","90","JP","Tokyo","Minato","2026-12-20T08:00:00Z","non_residential_ip"`,
+                `"${idIp2}","Failed","203.0.113.199","","true","","90","JP","Osaka","Osaka","2026-12-20T08:00:00Z","IPPure incomplete"`,
+              ].join('\r\n'),
+          ],
+          [
+            'reports/2026-12-21_08-00-00_333333/results.csv',
+            async () =>
+              [
+                '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+                `"${id4r}","Filtered","203.0.113.198","2","true","3","90","JP","Tokyo","Minato","2026-12-21T08:00:00Z","speed_below_minimum"`,
+                `"${idIp2}","Failed","","","","","","JP","Osaka","Osaka","2026-12-21T08:00:00Z","timeout"`,
+              ].join('\r\n'),
+          ],
+          [
+            'reports/2026-12-22_08-00-00_444444/results.csv',
+            async () =>
+              [
+                '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+                `"${id4r}","Failed","","","","","","JP","Tokyo","Minato","2026-12-22T08:00:00Z","timeout"`,
+              ].join('\r\n'),
+          ],
+        ]),
+    )
+    const entries4r = entriesFromArchive(archive4r, cond)
+    const e4r = entries4r.find((e) => e.identity === id4r)!
+    expect(e4r.lastDecisiveStatus).toBe('rejected')
+    expect(isRejectedForPublish(e4r)).toBe(true)
+    expect(e4r.liveStatus).toBe('recheck_needed')
+
+    const eIp2 = entries4r.find((e) => e.identity === idIp2)!
+    expect(eIp2.currentExitIp).toBe('203.0.113.199')
+    expect(eIp2.quality.status).toBe('invalidated_by_ip_change')
+    expect(eIp2.recheckReason).toBe('ip_changed')
+    expect(
+      selectPublishPlan({
+        entries: entries4r,
+        conditions: { publishMode: 'favorites', publishLimit: 12 },
+      }).selected.map((e) => e.identity),
+    ).toEqual([idIp2])
+  })
 })

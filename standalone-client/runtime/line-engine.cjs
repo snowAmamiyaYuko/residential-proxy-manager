@@ -34,6 +34,7 @@ const REPORT_FIELDS = [
   'Front',
   'CheckedAt',
   'Detail',
+  'IpObservedAt',
 ]
 const REPORT_DIR_RE = /^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_[a-f0-9]{6}$/
 const HASH_JSON_RE = /^[a-f0-9]{64}\.json$/
@@ -396,6 +397,7 @@ function syncPatrolQualityState({
           favorite: favoriteIds.has(identity),
         })
 
+    const rowAt = Number.isFinite(row.at) ? row.at : now
     const updated = qualityLib.recordPatrolOutcome(
       baseEntry,
       {
@@ -403,12 +405,12 @@ function syncPatrolQualityState({
         ip: row.ip,
         latencyMs: Number.isFinite(row.ms) ? row.ms : null,
       },
-      now,
+      rowAt,
     )
     state.entries[identity] = updated
     updatedIds.push(identity)
 
-    if (!qualityLib.shouldSkipForCooldown(updated, now)) {
+    if (!qualityLib.shouldSkipForCooldown(updated, rowAt)) {
       if (clearPassCooldown(engineDir, identity)) {
         clearedCooldownIds.push(identity)
       }
@@ -459,6 +461,10 @@ function syncScreeningQualityState({
 
     const parsedTs = row.CheckedAt ? Date.parse(row.CheckedAt) : Number.NaN
     const rowNow = Number.isFinite(parsedTs) ? parsedTs : now
+    const parsedIpObsTs = row.IpObservedAt
+      ? Date.parse(row.IpObservedAt)
+      : Number.NaN
+    const ipObservedAt = Number.isFinite(parsedIpObsTs) ? parsedIpObsTs : rowNow
     const location =
       [row.Country, row.Region, row.City].filter(Boolean).join(' ') || undefined
     const stepFailed = row.Status === 'Failed'
@@ -473,26 +479,32 @@ function syncScreeningQualityState({
         speedMbps: Number.isFinite(row.Mbps) ? row.Mbps : null,
         delayMs: Number.isFinite(row.DelayMs) ? row.DelayMs : null,
         stepFailed,
+        ipObservedAt,
       },
       conditions,
       rowNow,
     )
     state.entries[identity] = updated
 
-    const freshPassed =
+    const freshDecisive =
       !stepFailed &&
+      (verdict.verdict === 'passed' ||
+        verdict.verdict === 'rejected' ||
+        verdict.verdict === 'below_threshold') &&
+      updated.quality.measuredAt === rowNow
+    const freshPassed =
+      freshDecisive &&
       row.Status === 'Passed' &&
       updated.quality.status === 'passed' &&
-      updated.quality.measuredAt === rowNow &&
       updated.liveStatus === 'online'
     const freshPruneEligible =
-      !stepFailed &&
+      freshDecisive &&
       Boolean(verdict.pruneEligible) &&
-      updated.quality.status === 'rejected' &&
-      updated.quality.measuredAt === rowNow
+      updated.quality.status === 'rejected'
     appliedOutcomes.set(identity, {
       entry: updated,
       verdict,
+      freshDecisive,
       freshPassed,
       freshPruneEligible,
     })
@@ -595,6 +607,21 @@ function readExcludedFavoriteKeysForEngine(engineDir, qualityLib) {
   })
 }
 
+function readExcludedIdentitiesForEngine(engineDir, qualityLib) {
+  const qualityState = readQualityState(engineDir)
+  const excluded = new Set()
+  const isRejected =
+    typeof qualityLib?.isRejectedForPublish === 'function'
+      ? qualityLib.isRejectedForPublish
+      : (entry) => entry?.quality?.status === 'rejected'
+  for (const [id, entry] of Object.entries(qualityState?.entries || {})) {
+    if (entry && isRejected(entry)) {
+      excluded.add(String(id).trim().toUpperCase())
+    }
+  }
+  return excluded
+}
+
 /**
  * Pure injectable single-candidate screening pipeline (A2-1):
  * - Preserves verified `ExitIP` (plus any valid partial fields) BEFORE throwing
@@ -653,7 +680,10 @@ async function screenCandidateWithDeps({
       : net.isIP(quality?.ip)
         ? String(quality.ip).trim()
         : undefined
-    if (normalizedIp) row.ExitIP = normalizedIp
+    if (normalizedIp) {
+      row.ExitIP = normalizedIp
+      row.IpObservedAt = new Date(nowFn()).toISOString()
+    }
     if (
       typeof quality?.fraudScore === 'number' &&
       Number.isFinite(quality.fraudScore) &&
@@ -861,21 +891,35 @@ async function settleScreeningRound({
       qualityLib,
     })
 
+  const passedIds = freshPassedRows.map((row) =>
+    String(row.Profile || '').trim().toUpperCase(),
+  )
   const passedKeys = freshPassedRows.map((row) => {
     const id = row.Profile.toUpperCase()
     return sha256(labels[id] || formatDisplayLabel(row))
   })
 
+  // A3-1 + A3-2: Explicitly distinguish a completed screening round that produced
+  // at least one fresh decisive verdict from no_candidates / all_failed / all_stale.
+  let freshDecisiveCount = 0
+  let failedCount = 0
+  for (const row of rows || []) {
+    const id = String(row?.Profile || '').trim().toUpperCase()
+    if (row?.Status === 'Failed') failedCount++
+    if (appliedOutcomes.get(id)?.freshDecisive === true) freshDecisiveCount++
+  }
+  const roundOutcome =
+    !Array.isArray(rows) || rows.length === 0
+      ? 'no_candidates'
+      : freshDecisiveCount > 0
+        ? 'completed'
+        : failedCount === rows.length
+          ? 'all_failed'
+          : 'all_stale'
+
   let published = 0
   let publishSkipped = null
-  const hasCompletedScreening = Array.isArray(rows) && rows.length > 0
-  // A3-1: A completed screening round with an empty eligible plan (including
-  // `tested` with 0 passes) MUST invoke publish so inactive stale/rejected refs
-  // are removed from overlay while active exits remain protected.
-  const shouldPublish =
-    publishExits.length > 0 ||
-    hasCompletedScreening ||
-    (cond.publishMode !== 'tested' && excludedFavoriteKeys.size > 0)
+  const shouldPublish = roundOutcome === 'completed'
 
   if (shouldPublish && typeof onPublishExits === 'function') {
     const pubOutcome = await onPublishExits({
@@ -892,10 +936,13 @@ async function settleScreeningRound({
       published = publishExits.length
       publishSkipped = null
     }
-  } else if (typeof verifyPublishBaseline === 'function') {
-    const baseCheck = verifyPublishBaseline(publishBaseline)
-    if (baseCheck && !baseCheck.valid) {
-      publishSkipped = baseCheck.reason || 'baseline_changed'
+  } else {
+    publishSkipped = roundOutcome
+    if (typeof verifyPublishBaseline === 'function') {
+      const baseCheck = verifyPublishBaseline(publishBaseline)
+      if (baseCheck && !baseCheck.valid) {
+        publishSkipped = baseCheck.reason || 'baseline_changed'
+      }
     }
   }
 
@@ -924,7 +971,9 @@ async function settleScreeningRound({
 
   return {
     plan,
+    roundOutcome,
     freshPassedRows,
+    passedIds,
     passedKeys,
     published,
     publishSkipped,
@@ -979,6 +1028,7 @@ function buildEnginePublishPlan({
         name: fav.name,
         sourceKind: 'favorite',
         refKey: sha256(fav.name),
+        identity,
       },
     })
     nameToIdentity.set(fav.name, identity)
@@ -1035,6 +1085,7 @@ function buildEnginePublishPlan({
           name,
           sourceKind: 'candidate',
           refFile: path.basename(item.fullPath),
+          identity,
         },
       })
     }
@@ -1130,19 +1181,29 @@ function saveReportRound(engineDir, rows) {
 function combinePatrolObservation(node, first, second) {
   const key = sha256(node.name)
   const ok = first?.ip ? first : second?.ip ? second : null
+  const at =
+    (Number.isFinite(ok?.at) ? ok.at : undefined) ??
+    (Number.isFinite(second?.at) ? second.at : undefined) ??
+    (Number.isFinite(first?.at) ? first.at : undefined)
   if (ok) {
     return {
       key,
       state: first?.ip ? 'ok' : 'recovered',
       ip: ok.ip,
       ms: ok.ms,
+      ...(at !== undefined ? { at } : {}),
     }
   }
-  if (first?.reachable || second?.reachable) return { key, state: 'noIp' }
-  if (first?.missed && second?.missed) return { key, state: 'failed' }
+  if (first?.reachable || second?.reachable) {
+    return { key, state: 'noIp', ...(at !== undefined ? { at } : {}) }
+  }
+  if (first?.missed && second?.missed) {
+    return { key, state: 'failed', ...(at !== undefined ? { at } : {}) }
+  }
   return {
     key,
     state: first?.missed || second?.missed ? 'pending' : 'unknown',
+    ...(at !== undefined ? { at } : {}),
   }
 }
 
@@ -1512,7 +1573,7 @@ function createLineEngine({
             if (signal.aborted) throw err
             value = { unknown: true }
           }
-          results.set(node.name, value)
+          results.set(node.name, { ...value, at: Date.now() })
           activeKeys.delete(key)
           writePatrolStatus(stage, results.size, nodes.length, [...activeKeys])
         }
@@ -1547,6 +1608,9 @@ function createLineEngine({
 
   async function startPatrol() {
     if (patrolState.running) return getStatus()
+    if (screenState.running) {
+      throw new Error('正在执行拉取与筛选，请等待完成后再巡检。')
+    }
     const nodes = getExitNodesForPatrol()
     const fronts = getFrontCandidates()
     if (!nodes.length) {
@@ -1722,6 +1786,9 @@ function createLineEngine({
 
   async function startScreen({ skipDownload = false } = {}) {
     if (screenState.running) return getStatus()
+    if (patrolState.running) {
+      throw new Error('正在执行线路巡检，请等待巡检完成后再筛选。')
+    }
     const fronts = getFrontCandidates()
     if (!fronts.length) {
       throw new Error('当前配置中没有可用的前置 A 节点，无法拉取和筛选。')
@@ -1848,9 +1915,8 @@ function createLineEngine({
         screenState.stage = 'publishing'
 
         // Save CSV report round (compatible with line-archive.ts)
-        if (rows.length > 0) {
-          saveReportRound(engineDir, rows)
-        }
+        const savedReport =
+          rows.length > 0 ? saveReportRound(engineDir, rows) : null
 
         const settled = await settleScreeningRound({
           engineDir,
@@ -1874,11 +1940,17 @@ function createLineEngine({
         atomicWrite(
           lastScreenFile,
           JSON.stringify({
+            version: 2,
+            taskId: savedReport?.round || `task-${screenState.lastAt}`,
+            reportRound: savedReport?.round || null,
             lastAt: screenState.lastAt,
+            status: settled.roundOutcome,
+            total: limited.length,
             passed: settled.freshPassedRows.length,
             pruned: settled.pruned,
             published: screenState.published,
             publishSkipped: screenState.publishSkipped,
+            passedIds: settled.passedIds,
             passedKeys: settled.passedKeys,
           }),
         )
@@ -2104,6 +2176,7 @@ function createLineEngine({
           name: cleanLabel,
           sourceKind: 'favorite',
           refKey: finalHash,
+          ...(profileKey ? { identity: profileKey } : {}),
         },
         targetUid,
       })
@@ -2122,6 +2195,7 @@ function createLineEngine({
               name: cleanLabel,
               sourceKind: 'favorite',
               refKey: finalHash,
+              ...(profileKey ? { identity: profileKey } : {}),
             },
             node: savedNode,
             targetUid,
@@ -2230,6 +2304,7 @@ module.exports = {
   planScreeningCandidates,
   getExcludedFavoriteKeysFromQualityState,
   readExcludedFavoriteKeysForEngine,
+  readExcludedIdentitiesForEngine,
   buildEnginePublishPlan,
   screenCandidateWithDeps,
   settleScreeningRound,

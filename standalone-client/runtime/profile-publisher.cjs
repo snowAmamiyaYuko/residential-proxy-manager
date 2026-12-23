@@ -114,6 +114,8 @@ function createProfilePublisher({
   getProtectedActiveNodeNames,
   getActiveChainNodeNames,
   getExcludedFavoriteKeys,
+  getExcludedIdentities,
+  resolveRefIdentity,
   reloadCoreConfig,
   runSerialized = (fn) => fn(),
   writeManifestJson = atomicWriteJson,
@@ -458,6 +460,70 @@ function createProfilePublisher({
     )
   }
 
+  async function collectExcludedIdentities() {
+    const excluded = new Set()
+    if (typeof getExcludedIdentities === 'function') {
+      const dynamicIds = await getExcludedIdentities()
+      for (const id of dynamicIds || []) {
+        if (typeof id === 'string' && id.trim()) {
+          excluded.add(id.trim().toUpperCase())
+        }
+      }
+    }
+    return excluded
+  }
+
+  function resolveIdentityForRef(ref, nodeHint) {
+    if (typeof ref?.identity === 'string' && ref.identity.trim()) {
+      return ref.identity.trim().toUpperCase()
+    }
+    const node = nodeHint || resolveSingleExitRef(engineDir, ref)
+    if (typeof resolveRefIdentity === 'function') {
+      const resolved = resolveRefIdentity(ref, node)
+      if (typeof resolved === 'string' && resolved.trim()) {
+        return resolved.trim().toUpperCase()
+      }
+    }
+    if (node && typeof node.name === 'string' && typeof node.type === 'string') {
+      const digest =
+        /(?: \| |^(?:OVPN (?:TCP|UDP)|HTTPS) \S+ )([a-f0-9]{8})$/i.exec(
+          node.name,
+        )?.[1]
+      if (digest && typeof node.server === 'string' && node.port !== undefined) {
+        const kind = node.type.toLowerCase()
+        if (kind === 'openvpn' && typeof node.proto === 'string') {
+          return `OVPN ${node.proto.toUpperCase()} ${node.server}:${Number(node.port)} ${digest.toUpperCase()}`
+        }
+        if (kind === 'http' && node.tls === true) {
+          return `HTTPS ${node.server.trim().toLowerCase()}:${Number(node.port)} ${digest.toUpperCase()}`
+        }
+      }
+    }
+    if (
+      ref?.sourceKind === 'candidate' &&
+      typeof ref.refFile === 'string'
+    ) {
+      const parsed = resolveSingleExitRef(engineDir, ref)
+      if (parsed && typeof parsed.server === 'string' && parsed.port) {
+        const fileHash = /-([a-f0-9]{16})\.ovpn$/i.exec(ref.refFile)?.[1]
+        if (fileHash && parsed.proto) {
+          return `OVPN ${String(parsed.proto).toUpperCase()} ${parsed.server}:${Number(parsed.port)} ${fileHash.slice(0, 8).toUpperCase()}`
+        }
+      }
+    }
+    return ''
+  }
+
+  function isRefRejectedByQuality(ref, excludedFavKeySet, excludedIdSet, nodeHint) {
+    if (excludedIdSet && excludedIdSet.size > 0) {
+      const id = resolveIdentityForRef(ref, nodeHint)
+      if (id) {
+        return excludedIdSet.has(id)
+      }
+    }
+    return isExcludedFavoriteRef(ref, excludedFavKeySet)
+  }
+
   async function publishOverlay({
     baseline,
     refs,
@@ -486,6 +552,7 @@ function createProfilePublisher({
       const protectedNodes = await collectProtectedNodeNames(targetUid)
       const excludedFavKeySet =
         await collectExcludedFavoriteKeys(excludedFavoriteKeys)
+      const excludedIdSet = await collectExcludedIdentities()
 
       const prevEntry = manifest.byProfile[targetUid]
       const nextRefs = []
@@ -497,13 +564,19 @@ function createProfilePublisher({
       }
 
       for (const ref of refs || []) {
-        if (isExcludedFavoriteRef(ref, excludedFavKeySet)) continue
+        if (isRefRejectedByQuality(ref, excludedFavKeySet, excludedIdSet)) {
+          continue
+        }
         pushRef(ref)
       }
 
       if (mergeLatestFavorites) {
         for (const favRef of listCurrentDiskFavoriteRefs()) {
-          if (isExcludedFavoriteRef(favRef, excludedFavKeySet)) continue
+          if (
+            isRefRejectedByQuality(favRef, excludedFavKeySet, excludedIdSet)
+          ) {
+            continue
+          }
           pushRef(favRef)
         }
       }
@@ -561,18 +634,61 @@ function createProfilePublisher({
         return { ok: true, synced: false, skipped: 'profile_switched' }
       }
       const existingRefs = getRefsForProfile(uid)
-      if (existingRefs.some((r) => r.name === ref.name)) {
-        return { ok: true, synced: true, alreadyPresent: true }
-      }
-      // A3-1 Option 1: Favorite file is saved on disk, but confirmed-bad exits
-      // must NOT be re-injected into the published runtime overlay until re-screened.
       const excludedFavKeySet = await collectExcludedFavoriteKeys()
-      if (excludedFavKeySet.has(safeKey)) {
+      const excludedIdSet = await collectExcludedIdentities()
+      const incomingId = resolveIdentityForRef(ref, node)
+      const enrichedRef = incomingId ? { ...ref, identity: incomingId } : ref
+
+      // A3-1 Option 1: Always verify quality eligibility BEFORE `alreadyPresent`
+      // so a rejected candidate/favorite ref never slips through as `synced: true`.
+      if (
+        isRefRejectedByQuality(
+          enrichedRef,
+          excludedFavKeySet,
+          excludedIdSet,
+          node,
+        )
+      ) {
         writeLog?.(
           'INFO',
           `Saved favorite "${ref.name}" on disk without publishing to overlay (quality_rejected).`,
         )
         return { ok: true, synced: false, skipped: 'quality_rejected' }
+      }
+
+      const existingIdx = existingRefs.findIndex((r) => r.name === ref.name)
+      if (existingIdx >= 0) {
+        const existingRef = existingRefs[existingIdx]
+        const existingId = resolveIdentityForRef(existingRef)
+        // If same-identity ref was previously published as `candidate`, upgrade it
+        // cleanly to `favorite` so lifecycle/GC tracks it uniformly.
+        if (
+          existingRef.sourceKind === 'candidate' &&
+          (!incomingId || !existingId || existingId === incomingId)
+        ) {
+          const upgradedRefs = existingRefs.map((r, i) =>
+            i === existingIdx ? enrichedRef : r,
+          )
+          const currentBaseYaml = readBaseProfileYaml(uid)
+          const currentFingerprint = sha256Text(currentBaseYaml)
+          try {
+            await commitOverlayUnlocked({
+              targetUid: uid,
+              currentFingerprint,
+              nextRefs: upgradedRefs,
+              requiredRefNames: new Set([enrichedRef.name]),
+              isAutoPublish: false,
+            })
+            return { ok: true, synced: true, upgradedFromCandidate: true }
+          } catch (err) {
+            return {
+              ok: true,
+              synced: false,
+              syncError: err?.message || String(err),
+            }
+          }
+        }
+        return { ok: true, synced: true, alreadyPresent: true }
       }
       const currentBaseYaml = readBaseProfileYaml(uid)
       const currentFingerprint = sha256Text(currentBaseYaml)
@@ -580,8 +696,8 @@ function createProfilePublisher({
         await commitOverlayUnlocked({
           targetUid: uid,
           currentFingerprint,
-          nextRefs: [...existingRefs, ref],
-          requiredRefNames: new Set([ref.name]),
+          nextRefs: [...existingRefs, enrichedRef],
+          requiredRefNames: new Set([enrichedRef.name]),
           isAutoPublish: false,
         })
         return { ok: true, synced: true }
@@ -606,12 +722,13 @@ function createProfilePublisher({
         return { ok: false, skipped: 'profile_switched' }
       }
       const existingRefs = getRefsForProfile(uid)
+      const excludedFavKeySet = await collectExcludedFavoriteKeys()
+      const excludedIdSet = await collectExcludedIdentities()
+      if (isRefRejectedByQuality(ref, excludedFavKeySet, excludedIdSet)) {
+        return { ok: false, skipped: 'quality_rejected' }
+      }
       if (existingRefs.some((r) => r.name === ref.name)) {
         return { ok: true, alreadyPresent: true }
-      }
-      const excludedFavKeySet = await collectExcludedFavoriteKeys()
-      if (isExcludedFavoriteRef(ref, excludedFavKeySet)) {
-        return { ok: false, skipped: 'quality_rejected' }
       }
       const currentBaseYaml = readBaseProfileYaml(uid)
       const currentFingerprint = sha256Text(currentBaseYaml)
@@ -721,10 +838,11 @@ function createProfilePublisher({
     }
     const protectedNodes = await collectProtectedNodeNames(targetUid)
     const excludedFavKeySet = await collectExcludedFavoriteKeys()
+    const excludedIdSet = await collectExcludedIdentities()
     const nextRefs = existingRefs.filter((ref) => {
       if (
         !isRetiredFavoriteRef(ref) &&
-        !isExcludedFavoriteRef(ref, excludedFavKeySet)
+        !isRefRejectedByQuality(ref, excludedFavKeySet, excludedIdSet)
       ) {
         return true
       }

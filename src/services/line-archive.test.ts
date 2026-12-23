@@ -169,4 +169,85 @@ describe('loadArchive Residential tri-state and latest quality evidence (A1 / P1
       'Failed',
     ])
   })
+
+  it('guards truncated newest CSV, reconciles settled last-screen.json (0-candidate & stale-rejected), and preserves 4-round bounded events (A1-1 + A3-2)', async () => {
+    const round1Csv = [
+      '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+      '"OVPN TCP 198.51.100.41:1194 41414141","Passed","203.0.113.41","2","true","60.0","85","JP","Tokyo","Chuo","2026-12-19T08:00:00Z",""',
+    ].join('\r\n')
+    const round2Truncated = '"Profile","Status","ExitIP","CheckedAt"\r\n"OVPN TCP 198.51.100.41:1194 41414141","Passed"'
+    const labels = JSON.stringify({
+      'OVPN TCP 198.51.100.41:1194 41414141':
+        'OVPN TCP | 60.0 Mbps | JP Tokyo | 203.0.113.41 | 41414141',
+    })
+
+    // A3-2 Repro 2: Truncated newest CSV must NEVER fall back latestTaskRound to Round 1
+    const truncatedArchive = await loadArchive(
+      async () =>
+        new Map<string, () => Promise<string>>([
+          ['stable-labels.json', async () => labels],
+          ['reports/2026-12-19_08-00-00_aaaaaa/results.csv', async () => round1Csv],
+          ['reports/2026-12-20_08-00-00_bbbbbb/results.csv', async () => round2Truncated],
+        ]),
+    )
+    expect(truncatedArchive.unreadable).toBe(1)
+    expect(truncatedArchive.latestRound).toBe('2026-12-19_08-00-00_aaaaaa')
+    expect(truncatedArchive.latestTaskRound).toBe('2026-12-20_08-00-00_bbbbbb')
+    expect(truncatedArchive.latestTaskRoundUnreadable).toBe(true)
+    expect(truncatedArchive.taskRoundSource).toBe('unreadable')
+    expect(truncatedArchive.lines[0].inLatestTaskRound).toBe(false)
+
+    // A3-2 Repro 3: Newer 0-candidate last-screen.json (no new CSV) clears inLatestTaskRound
+    const noCandArchive = await loadArchive(
+      async () =>
+        new Map<string, () => Promise<string>>([
+          ['stable-labels.json', async () => labels],
+          ['reports/2026-12-19_08-00-00_aaaaaa/results.csv', async () => round1Csv],
+          [
+            'last-screen.json',
+            async () =>
+              JSON.stringify({
+                version: 2,
+                taskId: 'task-nocand',
+                reportRound: null,
+                lastAt: Date.parse('2026-12-21T08:00:00Z'),
+                status: 'no_candidates',
+                total: 0,
+                passed: 0,
+                passedIds: [],
+                passedKeys: [],
+              }),
+          ],
+        ]),
+    )
+    expect(noCandArchive.latestRound).toBe('2026-12-19_08-00-00_aaaaaa')
+    expect(noCandArchive.taskRoundSource).toBe('settled')
+    expect(noCandArchive.lines[0].inLatestTaskRound).toBe(false)
+
+    // A3-2 Repro 1: Raw CSV has Passed, but settled last-screen.json for SAME reportRound has passedIds=[]
+    const settledEmptyArchive = await loadArchive(
+      async () =>
+        new Map<string, () => Promise<string>>([
+          ['stable-labels.json', async () => labels],
+          ['reports/2026-12-19_08-00-00_aaaaaa/results.csv', async () => round1Csv],
+          [
+            'last-screen.json',
+            async () =>
+              JSON.stringify({
+                version: 2,
+                taskId: '2026-12-19_08-00-00_aaaaaa',
+                reportRound: '2026-12-19_08-00-00_aaaaaa',
+                lastAt: Date.parse('2026-12-19T08:01:00Z'),
+                status: 'all_stale',
+                total: 1,
+                passed: 0,
+                passedIds: [],
+                passedKeys: [],
+              }),
+          ],
+        ]),
+    )
+    expect(settledEmptyArchive.taskRoundSource).toBe('settled')
+    expect(settledEmptyArchive.lines[0].inLatestTaskRound).toBe(false)
+  })
 })

@@ -22,6 +22,8 @@ const {
 const {
   createLineEngine,
   readExcludedFavoriteKeysForEngine,
+  readExcludedIdentitiesForEngine,
+  resolveNodeIdentity,
 } = require('./line-engine.cjs')
 const { httpGetViaProxy } = require('./ovpn-feed.cjs')
 const {
@@ -270,6 +272,7 @@ function readArchiveStamp(archiveDir) {
     statInfo('patrol-status.json'),
     statInfo('patrol-history.json'),
     statInfo('stable-labels.json'),
+    statInfo('last-screen.json'),
   ]
   let latestReport = null
   const reportsDir = path.join(root, 'reports')
@@ -328,6 +331,7 @@ function readArchiveSnapshot(archiveDir) {
   readAllowedFile('stable-labels.json')
   readAllowedFile('patrol-status.json')
   readAllowedFile('patrol-history.json')
+  readAllowedFile('last-screen.json')
 
   try {
     const favDir = path.join(root, 'favorites')
@@ -2169,6 +2173,22 @@ async function startDesktopClient(options = {}) {
     },
     getExcludedFavoriteKeys: () =>
       readExcludedFavoriteKeysForEngine(engineDir, qualityLib),
+    getExcludedIdentities: () =>
+      readExcludedIdentitiesForEngine(engineDir, qualityLib),
+    resolveRefIdentity: (ref, node) => {
+      let labels = {}
+      try {
+        const labelsPath = path.join(engineDir, 'stable-labels.json')
+        if (fs.existsSync(labelsPath)) {
+          labels = JSON.parse(fs.readFileSync(labelsPath, 'utf8'))
+        }
+      } catch {}
+      return resolveNodeIdentity(
+        node || { name: ref?.name || '' },
+        labels,
+        qualityLib,
+      ).identity
+    },
     reloadCoreConfig: (opts) => reloadCoreConfig(opts),
     runSerialized: runConfigMutation,
     writeLog: writeLauncherLog,

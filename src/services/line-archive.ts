@@ -11,8 +11,29 @@ export interface QualityEvidence {
   speed: number | null
   delay: number | null
   measured: string
+  ipObservedAt?: string
   detail?: string
 }
+
+export interface LastScreenSummary {
+  taskId?: string | null
+  reportRound?: string | null
+  lastAt: number
+  status?: string
+  total?: number
+  passed: number
+  pruned?: number
+  published?: number
+  publishSkipped?: string | null
+  passedIds?: string[]
+  passedKeys?: string[]
+}
+
+export type TaskRoundSource =
+  | 'settled'
+  | 'report_estimate'
+  | 'unreadable'
+  | 'none'
 
 export interface LineRecord {
   key: string
@@ -51,6 +72,9 @@ export interface Archive {
   checkedAt?: number
   latestRound?: string
   latestTaskRound?: string
+  latestTaskRoundUnreadable?: boolean
+  taskRoundSource?: TaskRoundSource
+  lastScreen?: LastScreenSummary
   archivedReports?: number
 }
 
@@ -61,6 +85,7 @@ const allowed = new Set([
   'stable-labels.json',
   'patrol-status.json',
   'patrol-history.json',
+  'last-screen.json',
 ])
 
 // The filename of a favorite is the SHA-256 of its stable label. Never load its contents.
@@ -147,7 +172,12 @@ export function sourceForDirectory(
 
 export async function patrolStamp(folder: FileSystemDirectoryHandle) {
   const stamps = await Promise.all(
-    ['patrol-status.json', 'patrol-history.json', 'stable-labels.json'].map(
+    [
+      'patrol-status.json',
+      'patrol-history.json',
+      'stable-labels.json',
+      'last-screen.json',
+    ].map(
       async (name) => {
         try {
           const handle = await folder.getFileHandle(name)
@@ -300,7 +330,52 @@ function toQualityEvidence(row: Record<string, string>): QualityEvidence {
     speed: metric(row.Mbps),
     delay: metric(row.DelayMs),
     measured: row.CheckedAt || '',
+    ...(row.IpObservedAt?.trim() ? { ipObservedAt: row.IpObservedAt.trim() } : {}),
     ...(row.Detail ? { detail: row.Detail } : {}),
+  }
+}
+
+function parseReportRoundTimestampMs(roundName?: string): number {
+  if (!roundName) return Number.NaN
+  const m = /^(\d{4})-(\d\d)-(\d\d)_(\d\d)-(\d\d)-(\d\d)_[a-f0-9]{6}$/.exec(
+    roundName,
+  )
+  if (!m) return Number.NaN
+  return new Date(
+    Number(m[1]),
+    Number(m[2]) - 1,
+    Number(m[3]),
+    Number(m[4]),
+    Number(m[5]),
+    Number(m[6]),
+  ).getTime()
+}
+
+function parseLastScreenSummary(text: string): LastScreenSummary | undefined {
+  const raw = JSON.parse(text)
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  if (!Number.isFinite(raw.lastAt)) return undefined
+  const passedIds = Array.isArray(raw.passedIds)
+    ? raw.passedIds
+        .filter((v: unknown): v is string => typeof v === 'string' && v.trim().length > 0)
+        .map((v: string) => v.trim().toUpperCase())
+    : undefined
+  const passedKeys = Array.isArray(raw.passedKeys)
+    ? raw.passedKeys.filter((v: unknown): v is string => typeof v === 'string')
+    : undefined
+  return {
+    taskId: typeof raw.taskId === 'string' ? raw.taskId : null,
+    reportRound: typeof raw.reportRound === 'string' ? raw.reportRound : null,
+    lastAt: Number(raw.lastAt),
+    status: typeof raw.status === 'string' ? raw.status : undefined,
+    total: Number.isFinite(raw.total) ? Number(raw.total) : undefined,
+    passed: Number.isFinite(raw.passed) ? Number(raw.passed) : 0,
+    pruned: Number.isFinite(raw.pruned) ? Number(raw.pruned) : undefined,
+    published: Number.isFinite(raw.published) ? Number(raw.published) : undefined,
+    publishSkipped:
+      typeof raw.publishSkipped === 'string' ? raw.publishSkipped : null,
+    passedIds,
+    passedKeys,
   }
 }
 
@@ -316,11 +391,15 @@ function parseReport(csv: string) {
   const passed = new Map<string, Record<string, string>>()
   const decisive = new Map<string, Record<string, string>>()
   const allRows = new Map<string, Record<string, string>>()
+  const eventsById = new Map<string, QualityEvidence[]>()
   for (const row of rows) {
     if (row.length !== fields.length) throw new Error('Incomplete report')
     const entry = Object.fromEntries(fields.map((field, i) => [field, row[i]]))
     const id = entry.Profile?.trim().toUpperCase()
     if (!id) continue
+    const list = eventsById.get(id) ?? []
+    list.push(toQualityEvidence(entry))
+    eventsById.set(id, list)
     if (isNewerReportRow(entry, allRows.get(id))) {
       allRows.set(id, entry)
     }
@@ -333,7 +412,7 @@ function parseReport(csv: string) {
       }
     }
   }
-  return { passed, decisive, allRows }
+  return { passed, decisive, allRows, eventsById }
 }
 
 function parseHistory(text: string) {
@@ -353,7 +432,7 @@ function parseHistory(text: string) {
       checks.push({
         key: row.key,
         state: row.state,
-        at: round.at,
+        at: Number.isFinite(row.at) ? (row.at as number) : round.at,
         ip: typeof row.ip === 'string' ? row.ip : undefined,
         ms: Number.isFinite(row.ms) ? row.ms : undefined,
       })
@@ -397,24 +476,46 @@ export async function loadArchive(
   const latest = new Map<string, Record<string, string>>()
   const latestDecisive = new Map<string, Record<string, string>>()
   const latestAny = new Map<string, Record<string, string>>()
+  const eventsByProfile = new Map<string, QualityEvidence[]>()
   const latestRoundProfiles = new Set<string>()
-  const latestTaskPassedProfiles = new Set<string>()
+  let latestTaskPassedProfiles = new Set<string>()
   let latestRound: string | undefined
   let latestTaskRound: string | undefined
+  let latestTaskRoundUnreadable = false
   let unreadable = 0
   const reportPaths = [...files.keys()]
     .filter((name) => report.test(name))
     .sort()
     .reverse()
     .slice(0, 100)
-  for (const path of reportPaths) {
+  const newestReportDir = reportPaths[0]?.split('/')[1]
+  let newestReportMaxCheckedAt = Number.NaN
+
+  for (let idx = 0; idx < reportPaths.length; idx++) {
+    const reportPath = reportPaths[idx]
+    const roundName = reportPath.split('/')[1]
     try {
-      const text = await files.get(path)!()
-      const { passed: roundPasses, decisive: roundDecisive, allRows } = parseReport(text)
-      const roundName = path.split('/')[1]
-      if (!latestTaskRound) {
+      const text = await files.get(reportPath)!()
+      const {
+        passed: roundPasses,
+        decisive: roundDecisive,
+        allRows,
+        eventsById,
+      } = parseReport(text)
+      if (idx === 0) {
+        // A3-2: Only the actual newest report directory represents the newest CSV task round.
         latestTaskRound = roundName
         for (const id of roundPasses.keys()) latestTaskPassedProfiles.add(id)
+        for (const row of allRows.values()) {
+          const ts = parseCheckedAtMs(row.CheckedAt)
+          if (
+            Number.isFinite(ts) &&
+            (!Number.isFinite(newestReportMaxCheckedAt) ||
+              ts > newestReportMaxCheckedAt)
+          ) {
+            newestReportMaxCheckedAt = ts
+          }
+        }
       }
       if (!latestRound && roundPasses.size > 0) {
         latestRound = roundName
@@ -431,10 +532,70 @@ export async function loadArchive(
       for (const [id, row] of allRows) {
         if (isNewerReportRow(row, latestAny.get(id))) latestAny.set(id, row)
       }
+      for (const [id, evs] of eventsById) {
+        const list = eventsByProfile.get(id) ?? []
+        list.push(...evs)
+        eventsByProfile.set(id, list)
+      }
+    } catch {
+      unreadable++
+      if (idx === 0) {
+        // A3-2: When the newest report CSV is truncated/corrupted, NEVER silently
+        // fall back `latestTaskRound` to an older round!
+        latestTaskRound = roundName
+        latestTaskRoundUnreadable = true
+      }
+    }
+  }
+
+  let lastScreen: LastScreenSummary | undefined
+  const lastScreenReader = files.get('last-screen.json')
+  if (lastScreenReader) {
+    try {
+      lastScreen = parseLastScreenSummary(await lastScreenReader())
     } catch {
       unreadable++
     }
   }
+
+  // A3-2: Reconcile settled `last-screen.json` summary against newest CSV report
+  // so stale-rejected rows, truncated newest CSVs, and 0-candidate tasks never
+  // resurrect prior rounds in `tested` / `combined` new-pass planning.
+  let taskRoundSource: TaskRoundSource = 'none'
+  if (lastScreen && Array.isArray(lastScreen.passedIds)) {
+    const newestCsvTs = Number.isFinite(newestReportMaxCheckedAt)
+      ? newestReportMaxCheckedAt
+      : parseReportRoundTimestampMs(newestReportDir)
+    const matchesNewestRound =
+      Boolean(lastScreen.reportRound) &&
+      lastScreen.reportRound === newestReportDir
+    const isNewerNoReportTask =
+      !lastScreen.reportRound &&
+      (!newestReportDir ||
+        !Number.isFinite(newestCsvTs) ||
+        lastScreen.lastAt >= newestCsvTs)
+    if (matchesNewestRound) {
+      taskRoundSource = 'settled'
+      latestTaskRoundUnreadable = false
+      latestTaskPassedProfiles = new Set(lastScreen.passedIds)
+    } else if (isNewerNoReportTask) {
+      taskRoundSource = 'settled'
+      latestTaskRound = lastScreen.taskId || undefined
+      latestTaskRoundUnreadable = false
+      latestTaskPassedProfiles = new Set(lastScreen.passedIds)
+    } else if (latestTaskRoundUnreadable) {
+      taskRoundSource = 'unreadable'
+      latestTaskPassedProfiles = new Set()
+    } else if (latestTaskRound) {
+      taskRoundSource = 'report_estimate'
+    }
+  } else if (latestTaskRoundUnreadable) {
+    taskRoundSource = 'unreadable'
+    latestTaskPassedProfiles = new Set()
+  } else if (latestTaskRound) {
+    taskRoundSource = 'report_estimate'
+  }
+
   const lines: LineRecord[] = []
   const matched = new Set<string>()
   const labelsById = new Map<string, string>()
@@ -476,17 +637,20 @@ export async function loadArchive(
     const latestDecisiveEvidence = decisiveRow
       ? toQualityEvidence(decisiveRow)
       : undefined
+    // A1-1: Preserve bounded chronological event sequence across loaded reports
+    // so intermediate core rejections (before later slow-Filtered or Failed rows)
+    // and intermediate IP changes (before later no-IP Failed rows) are never lost.
     const rawEvents: QualityEvidence[] = []
-    for (const candidateRow of [row, decisiveRow, recentRow]) {
-      if (!candidateRow) continue
-      const ev = toQualityEvidence(candidateRow)
+    for (const ev of eventsByProfile.get(profile) ?? []) {
       const dup = rawEvents.some(
         (existing) =>
           existing.measured === ev.measured &&
           existing.status === ev.status &&
           existing.ip === ev.ip &&
           existing.risk === ev.risk &&
-          existing.residential === ev.residential,
+          existing.residential === ev.residential &&
+          existing.speed === ev.speed &&
+          existing.delay === ev.delay,
       )
       if (!dup) rawEvents.push(ev)
     }
@@ -570,6 +734,9 @@ export async function loadArchive(
     unmatched: favorites.size - matched.size,
     latestRound,
     latestTaskRound,
+    ...(latestTaskRoundUnreadable ? { latestTaskRoundUnreadable: true } : {}),
+    taskRoundSource,
+    ...(lastScreen ? { lastScreen } : {}),
     archivedReports: reportPaths.length,
   }
 }
