@@ -2283,6 +2283,7 @@ function createLineEngine({
 
     const idInfo = qualityLib.extractNodeIdentity(savedNode)
     const profileKey = matchedProfileId || idInfo?.identity?.toUpperCase() || ''
+    const endpointSig = extractNodeEndpointSig(savedNode)
 
     // A3-1: Check for cross-profile same-display-name identity conflict BEFORE
     // modifying stable-labels.json, retest-cooldown, quality-state.json, or disk favorites!
@@ -2307,65 +2308,75 @@ function createLineEngine({
       throw err
     }
 
+    // Ensure stable-labels.json has the unique mapping BEFORE `addFavoriteAtomic`
+    // verifies read-back provenance for custom/no-8-hex-suffix OpenVPN display names.
+    let wroteNewLabel = false
+    if (profileKey && !labels[profileKey]) {
+      labels[profileKey] = cleanLabel
+      atomicWrite(labelsFile, JSON.stringify(labels, null, 2))
+      wroteNewLabel = true
+    }
+
     let synced = true
     let syncError = ''
     let skipped = ''
-    if (typeof onAddFavoriteAtomic === 'function') {
-      // R-P0-04 + A3-1: Atomic conflict check + favorite JSON write + overlay sync
-      // inside the SAME serialized lock BEFORE touching labels/cooldown/quality-state.
-      const res = await onAddFavoriteAtomic({
-        refKey: finalHash,
-        node: savedNode,
-        ref: {
-          name: cleanLabel,
-          sourceKind: 'favorite',
+    const favRefPayload = {
+      name: cleanLabel,
+      sourceKind: 'favorite',
+      refKey: finalHash,
+      ...(profileKey ? { identity: profileKey } : {}),
+      ...(!profileKey && endpointSig ? { endpoint: endpointSig } : {}),
+    }
+    try {
+      if (typeof onAddFavoriteAtomic === 'function') {
+        // R-P0-04 + A3-1: Atomic conflict check + favorite JSON write + overlay sync
+        // inside the SAME serialized lock BEFORE touching cooldown/quality-state.
+        const res = await onAddFavoriteAtomic({
           refKey: finalHash,
-          ...(profileKey ? { identity: profileKey } : {}),
-        },
-        targetUid,
-      })
-      synced = res?.synced !== false
-      syncError = res?.syncError || ''
-      skipped = res?.skipped || ''
-    } else {
-      atomicWrite(
-        path.join(engineDir, 'favorites', `${finalHash}.json`),
-        JSON.stringify(savedNode, null, 2),
-      )
-      if (typeof onEnsureExitInProfile === 'function') {
-        try {
-          const res = await onEnsureExitInProfile({
-            ref: {
-              name: cleanLabel,
-              sourceKind: 'favorite',
-              refKey: finalHash,
-              ...(profileKey ? { identity: profileKey } : {}),
-            },
-            node: savedNode,
-            targetUid,
-          })
-          if (res?.skipped) {
+          node: savedNode,
+          ref: favRefPayload,
+          targetUid,
+        })
+        synced = res?.synced !== false
+        syncError = res?.syncError || ''
+        skipped = res?.skipped || ''
+      } else {
+        atomicWrite(
+          path.join(engineDir, 'favorites', `${finalHash}.json`),
+          JSON.stringify(savedNode, null, 2),
+        )
+        if (typeof onEnsureExitInProfile === 'function') {
+          try {
+            const res = await onEnsureExitInProfile({
+              ref: favRefPayload,
+              node: savedNode,
+              targetUid,
+            })
+            if (res?.skipped) {
+              synced = false
+              skipped = res.skipped
+            }
+          } catch (err) {
             synced = false
-            skipped = res.skipped
+            syncError = err?.message || String(err)
+            writeLog(
+              'WARN',
+              `Favorite saved locally but failed to sync to runtime overlay: ${syncError}`,
+            )
           }
-        } catch (err) {
-          synced = false
-          syncError = err?.message || String(err)
-          writeLog(
-            'WARN',
-            `Favorite saved locally but failed to sync to runtime overlay: ${syncError}`,
-          )
         }
       }
-    }
-
-    // Only update stable-labels.json, cooldown, and quality-state.json AFTER
-    // favorite write succeeded with zero identity conflict.
-    if (profileKey) {
-      if (!labels[profileKey]) {
-        labels[profileKey] = cleanLabel
+    } catch (err) {
+      if (wroteNewLabel && profileKey) {
+        delete labels[profileKey]
         atomicWrite(labelsFile, JSON.stringify(labels, null, 2))
       }
+      throw err
+    }
+
+    // Only update cooldown and quality-state.json AFTER favorite write succeeded
+    // with zero identity conflict.
+    if (profileKey) {
       clearPassCooldown(engineDir, profileKey)
       const qState = readQualityState(engineDir)
       if (qState.entries[profileKey]) {

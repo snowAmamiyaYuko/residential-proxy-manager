@@ -3935,6 +3935,248 @@ const yaml = require('js-yaml')
       '[PASS] Round 12 Batch A final closure matrix (A3-1 all 6 auto/manual x combined/favorites/tested protected-X cells, domain HTTPS favorite + mixed publish, corrupt-fav vs valid-retired & candidate mismatch fail-closed) verified.',
     )
 
+    // Round 13 Codex A3-1 legacy no-8-hex-suffix favorite upgrade & creation compatibility:
+    // Fix all 3 samples from Codex Round 12 table (`OVPN TCP | JP Tokyo`, `OVPN TCP | JP Tokyo | AABBCCDD`,
+    // and `HTTPS | Tokyo`), covering BOTH upgrade from 423f1ac manifests AND fresh toggleFavorite,
+    // plus retire->re-add, mixed publish, and same-name different-endpoint conflict!
+    const upgDir = path.join(tmpRoot, 'r13-legacy-upgrade')
+    fs.mkdirSync(path.join(upgDir, 'favorites'), { recursive: true })
+    fs.mkdirSync(path.join(upgDir, 'profiles'), { recursive: true })
+    const noSuffixOvpnLabel = 'OVPN TCP | JP Tokyo'
+    const noSuffixOvpnKey = sha256Text(noSuffixOvpnLabel)
+    const noSuffixOvpnId = 'OVPN TCP 198.51.190.10:1194 AABBCCDD'
+    const noSuffixOvpnNode = {
+      name: noSuffixOvpnLabel,
+      type: 'openvpn',
+      proto: 'tcp',
+      server: '198.51.190.10',
+      port: 1194,
+    }
+    const noSuffixOvpnFile = '198.51.190.10-1194-tcp-client-AABBCCDD00000000.ovpn'
+    fs.writeFileSync(
+      path.join(upgDir, 'profiles', noSuffixOvpnFile),
+      fakeOvpn
+        .replace('proto tcp', 'proto tcp-client')
+        .replace('198.51.100.42', '198.51.190.10'),
+      'utf8',
+    )
+    const plainHttpsLabel = 'HTTPS | Tokyo'
+    const plainHttpsKey = sha256Text(plainHttpsLabel)
+    const plainHttpsNode = {
+      name: plainHttpsLabel,
+      type: 'http',
+      server: 'tokyo-legacy.example.test',
+      port: 443,
+      tls: true,
+    }
+    const suffixOvpnLabel = 'OVPN TCP | JP Tokyo | AABBCCDD'
+    const suffixOvpnKey = sha256Text(suffixOvpnLabel)
+    const suffixOvpnId = 'OVPN TCP 198.51.190.11:1194 AABBCCDD'
+    const suffixOvpnNode = {
+      name: suffixOvpnLabel,
+      type: 'openvpn',
+      proto: 'tcp',
+      server: '198.51.190.11',
+      port: 1194,
+    }
+    fs.writeFileSync(
+      path.join(upgDir, 'stable-labels.json'),
+      JSON.stringify({
+        [noSuffixOvpnId]: noSuffixOvpnLabel,
+        [suffixOvpnId]: suffixOvpnLabel,
+      }),
+      'utf8',
+    )
+    // Simulate persisted 423f1ac favorites & manifest (including 64-hex legacy hash on `HTTPS | Tokyo`!)
+    fs.writeFileSync(
+      path.join(upgDir, 'favorites', `${noSuffixOvpnKey}.json`),
+      JSON.stringify(noSuffixOvpnNode, null, 2),
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(upgDir, 'favorites', `${suffixOvpnKey}.json`),
+      JSON.stringify(suffixOvpnNode, null, 2),
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(upgDir, 'favorites', `${plainHttpsKey}.json`),
+      JSON.stringify(plainHttpsNode, null, 2),
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(upgDir, 'published-overlay.json'),
+      JSON.stringify(
+        {
+          version: 1,
+          byProfile: {
+            'prof-upg': {
+              revision: 1,
+              baseFingerprint: sha256Text(baseYamlProfileA),
+              updatedAt: tBatch,
+              refs: [
+                {
+                  name: noSuffixOvpnLabel,
+                  sourceKind: 'favorite',
+                  refKey: noSuffixOvpnKey,
+                  identity: noSuffixOvpnId,
+                },
+                {
+                  name: suffixOvpnLabel,
+                  sourceKind: 'favorite',
+                  refKey: suffixOvpnKey,
+                  identity: suffixOvpnId,
+                },
+                {
+                  name: plainHttpsLabel,
+                  sourceKind: 'favorite',
+                  refKey: plainHttpsKey,
+                  identity: plainHttpsKey.toUpperCase(), // exact 423f1ac legacy 64-hex label hash!
+                },
+              ],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+    const makeUpgPub = () =>
+      createProfilePublisher({
+        engineDir: upgDir,
+        composerLib,
+        getCurrentUid: () => 'prof-upg',
+        readBaseProfileYaml: () => baseYamlProfileA,
+        getProtectedActiveNodeNames: async () => [],
+        resolveRefIdentity: (ref, node) =>
+          resolveNodeIdentity(
+            node || { name: ref?.name || '' },
+            { [noSuffixOvpnId]: noSuffixOvpnLabel, [suffixOvpnId]: suffixOvpnLabel },
+            qualityLib,
+          ).identity,
+        reloadCoreConfig: async () => {},
+      })
+    const upgPub = makeUpgPub()
+    // Upgrade verification: ALL 3 legacy refs must resolve AND synthesize exact original endpoints!
+    const upgExits = upgPub.getOverlayExitsForProfile('prof-upg')
+    assert.equal(upgExits.length, 3, 'All 3 upgraded legacy favorites must resolve')
+    const upgComposed = upgPub.applyOverlayToParsedBase(
+      composerLib.parseProfileYaml(baseYamlProfileA),
+      'prof-upg',
+    )
+    assert.equal(
+      upgComposed.proxies.find((p) => p.name === noSuffixOvpnLabel)?.server,
+      '198.51.190.10',
+    )
+    assert.equal(
+      upgComposed.proxies.find((p) => p.name === suffixOvpnLabel)?.server,
+      '198.51.190.11',
+    )
+    assert.equal(
+      upgComposed.proxies.find((p) => p.name === plainHttpsLabel)?.server,
+      'tokyo-legacy.example.test',
+    )
+
+    // Fresh toggleFavorite on current version for BOTH no-suffix OpenVPN & plain-name HTTPS
+    const freshUpgDir = path.join(tmpRoot, 'r13-fresh-no-suffix')
+    fs.mkdirSync(path.join(freshUpgDir, 'favorites'), { recursive: true })
+    fs.mkdirSync(path.join(freshUpgDir, 'profiles'), { recursive: true })
+    fs.writeFileSync(
+      path.join(freshUpgDir, 'profiles', noSuffixOvpnFile),
+      fakeOvpn
+        .replace('proto tcp', 'proto tcp-client')
+        .replace('198.51.100.42', '198.51.190.10'),
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(freshUpgDir, 'stable-labels.json'),
+      JSON.stringify({ [noSuffixOvpnId]: noSuffixOvpnLabel }),
+      'utf8',
+    )
+    const makeFreshUpgPub = () =>
+      createProfilePublisher({
+        engineDir: freshUpgDir,
+        composerLib,
+        getCurrentUid: () => 'prof-fresh',
+        readBaseProfileYaml: () => baseYamlProfileA,
+        getProtectedActiveNodeNames: async () => [],
+        resolveRefIdentity: (ref, node) =>
+          resolveNodeIdentity(
+            node || { name: ref?.name || '' },
+            { [noSuffixOvpnId]: noSuffixOvpnLabel },
+            qualityLib,
+          ).identity,
+        reloadCoreConfig: async () => {},
+      })
+    const freshUpgPub = makeFreshUpgPub()
+    let freshActiveConfig = { proxies: [plainHttpsNode] }
+    const freshUpgEngine = createLineEngine({
+      mihomoBin: 'unused',
+      coreHome: freshUpgDir,
+      engineDir: freshUpgDir,
+      composerLib,
+      qualityLib,
+      getActiveConfig: () => freshActiveConfig,
+      getCurrentUid: () => 'prof-fresh',
+      onAddFavoriteAtomic: (p) => freshUpgPub.addFavoriteAtomic(p),
+      onRetireFavorite: (p) => freshUpgPub.retireFavoriteFromOverlay(p),
+    })
+    try {
+      const f1 = await freshUpgEngine.toggleFavorite({
+        label: noSuffixOvpnLabel,
+        favorite: true,
+      })
+      assert.equal(f1.ok, true)
+      assert.equal(f1.synced, true)
+
+      const f2 = await freshUpgEngine.toggleFavorite({
+        label: plainHttpsLabel,
+        favorite: true,
+      })
+      assert.equal(f2.ok, true)
+      assert.equal(f2.synced, true)
+
+      const rebuiltFresh = makeFreshUpgPub()
+      assert.equal(rebuiltFresh.getOverlayExitsForProfile('prof-fresh').length, 2)
+      assert.equal(
+        rebuiltFresh
+          .getOverlayExitsForProfile('prof-fresh')
+          .find((n) => n.name === noSuffixOvpnLabel)?.server,
+        '198.51.190.10',
+      )
+      assert.equal(
+        rebuiltFresh
+          .getOverlayExitsForProfile('prof-fresh')
+          .find((n) => n.name === plainHttpsLabel)?.server,
+        'tokyo-legacy.example.test',
+      )
+
+      // Same-name different-endpoint conflict on plain-name HTTPS must still be blocked!
+      freshActiveConfig = {
+        proxies: [{ ...plainHttpsNode, server: 'hijack.example.test' }],
+      }
+      let plainConflict = false
+      try {
+        await freshUpgEngine.toggleFavorite({
+          label: plainHttpsLabel,
+          favorite: true,
+        })
+      } catch (err) {
+        plainConflict = err?.code === 'FAVORITE_IDENTITY_CONFLICT'
+      }
+      assert.equal(
+        plainConflict,
+        true,
+        'Different endpoint under same plain HTTPS label must throw FAVORITE_IDENTITY_CONFLICT',
+      )
+    } finally {
+      freshUpgEngine.dispose()
+    }
+
+    console.log(
+      '[PASS] Round 13 Batch A closure matrix (A3-1 legacy no-8-hex-suffix OpenVPN & plain HTTPS upgrade + fresh toggleFavorite + endpoint conflict guard) verified.',
+    )
+
     console.log(
       '[PASS] Round 5/6/7 regression matrix (URLTest auto<->fixed mode+node compensation, baseline GET failure 0-write abort, unfix missing-group & persistent type-change 0-compensation-write rejection, implicit GLOBAL rejection & mismatch, atomic runtime-config.yaml write-failure recovery) verified.',
     )

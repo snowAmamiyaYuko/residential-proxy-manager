@@ -65,6 +65,137 @@ function concreteNodeEndpointSignature(node) {
   return `${type}|${proto}|${server}:${port}`
 }
 
+const LEGACY_HASH_IDENTITY_RE = /^[A-F0-9]{64}$/
+const OVPN_IDENTITY_RE = /^OVPN (TCP|UDP) ([^:\s]+):(\d+) ([A-F0-9]{8})$/
+const HTTPS_IDENTITY_RE = /^HTTPS ([^:\s]+):(\d+) ([A-F0-9]{8})$/
+
+function parseDeclaredProfileIdentity(identity) {
+  const upper = String(identity || '').trim().toUpperCase()
+  if (!upper) return null
+  const ovpn = OVPN_IDENTITY_RE.exec(upper)
+  if (ovpn) {
+    const port = Number(ovpn[3])
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+      return {
+        kind: 'openvpn',
+        proto: ovpn[1],
+        server: ovpn[2],
+        port,
+        digest: ovpn[4],
+        canonical: upper,
+      }
+    }
+  }
+  const https = HTTPS_IDENTITY_RE.exec(upper)
+  if (https) {
+    const port = Number(https[2])
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+      return {
+        kind: 'https',
+        proto: '',
+        server: https[1],
+        port,
+        digest: https[3],
+        canonical: upper,
+      }
+    }
+  }
+  return null
+}
+
+function isConcreteExitNodeValid(node) {
+  if (!node || typeof node !== 'object' || typeof node.type !== 'string') {
+    return false
+  }
+  const kind = node.type.toLowerCase()
+  const server = typeof node.server === 'string' ? node.server.trim() : ''
+  const port = Number(node.port)
+  if (!server || !Number.isInteger(port) || port < 1 || port > 65535) {
+    return false
+  }
+  if (kind === 'openvpn') {
+    const proto = typeof node.proto === 'string' ? node.proto.trim().toUpperCase() : ''
+    return proto === 'TCP' || proto === 'UDP'
+  }
+  if (kind === 'http') {
+    return node.tls === true
+  }
+  return false
+}
+
+function hasUniqueStableLabelMapping(engineDir, expectedIdentity, displayName) {
+  const labels = readJsonSafe(path.join(engineDir, 'stable-labels.json'), null)
+  if (!labels || typeof labels !== 'object' || Array.isArray(labels)) {
+    return false
+  }
+  let matchedExpected = false
+  let otherMappings = 0
+  for (const [id, mapped] of Object.entries(labels)) {
+    if (mapped !== displayName) continue
+    if (String(id).trim().toUpperCase() === expectedIdentity) {
+      matchedExpected = true
+    } else {
+      otherMappings++
+    }
+  }
+  return matchedExpected && otherMappings === 0
+}
+
+function doesDiskFavoriteMatchDeclaredIdentity(
+  engineDir,
+  parsed,
+  ref,
+  expectedIdentity,
+) {
+  if (!isConcreteExitNodeValid(parsed)) return false
+  const withRefName = structuredClone(parsed)
+  delete withRefName['dialer-proxy']
+  withRefName.name = ref.name
+
+  const expectedEndpoint =
+    typeof ref.endpoint === 'string' ? ref.endpoint.trim().toLowerCase() : ''
+  if (expectedEndpoint) {
+    const actualEndpoint = concreteNodeEndpointSignature(withRefName)
+    if (!actualEndpoint || actualEndpoint !== expectedEndpoint) return false
+  }
+
+  // Case 1: Legacy 64-hex SHA-256 label hash stored in older manifests (e.g. `HTTPS | Tokyo` from 423f1ac)
+  if (LEGACY_HASH_IDENTITY_RE.test(expectedIdentity)) {
+    const expectedHash = sha256Text(ref.name).toUpperCase()
+    return expectedIdentity === expectedHash
+  }
+
+  // Case 2: Concrete Profile identity (`OVPN ... <8HEX>` or `HTTPS ... <8HEX>`)
+  const rawActual = extractConcreteNodeIdentity(parsed)
+  const actual = rawActual || extractConcreteNodeIdentity(withRefName)
+  if (actual) {
+    return actual === expectedIdentity
+  }
+
+  // Case 3: Legacy/custom display name without 8-hex suffix (e.g. `OVPN TCP | JP Tokyo`)
+  // Verify exact concrete node fields (type, proto/tls, server, port) match the
+  // declared Profile identity AND stable-labels.json uniquely maps that identity
+  // to this display name (proving same provenance without accepting corrupt or
+  // wrong-endpoint files).
+  const parsedExpected = parseDeclaredProfileIdentity(expectedIdentity)
+  if (!parsedExpected) return false
+  const actualServer = String(parsed.server || '').trim().toUpperCase()
+  const actualPort = Number(parsed.port)
+  if (actualServer !== parsedExpected.server || actualPort !== parsedExpected.port) {
+    return false
+  }
+  if (parsedExpected.kind === 'openvpn') {
+    const actualProto = String(parsed.proto || '').trim().toUpperCase()
+    if (String(parsed.type || '').toLowerCase() !== 'openvpn') return false
+    if (actualProto !== parsedExpected.proto) return false
+  } else if (parsedExpected.kind === 'https') {
+    if (String(parsed.type || '').toLowerCase() !== 'http' || parsed.tls !== true) {
+      return false
+    }
+  }
+  return hasUniqueStableLabelMapping(engineDir, parsedExpected.canonical, ref.name)
+}
+
 /**
  * Resolves a single lightweight non-secret overlay reference strictly from
  * persisted files on disk (`favorites/`, `retired-favorites/`, or `profiles/`),
@@ -74,10 +205,13 @@ function concreteNodeEndpointSignature(node) {
  * When `ref.identity` is declared:
  * - Both OpenVPN and domain/IPv4 HTTPS identities are compared in canonical
  *   uppercase form so valid domain HTTPS favorites never fail verification.
+ * - Legacy no-8-hex-suffix favorites (`OVPN TCP | JP Tokyo` with unique
+ *   `stable-labels.json` provenance + exact `type/proto/server/port` match, or
+ *   legacy 64-hex label-hash manifests like `HTTPS | Tokyo`) remain readable on
+ *   upgrade while still rejecting corrupt/missing-proto or wrong-endpoint files.
  * - Exact matching backing files (including `retired-favorites/` when a
  *   corrupted/unverifiable `favorites/` copy exists) take precedence.
- * - Both `favorite` AND `candidate` refs fail closed on identity mismatch or
- *   unverifiable disk files when an expected identity was explicitly declared.
+ * - Both `favorite` AND `candidate` refs fail closed on identity mismatch.
  */
 function resolveSingleExitRefWithMeta(engineDir, ref) {
   if (!ref || typeof ref.name !== 'string' || !ref.name) {
@@ -87,6 +221,8 @@ function resolveSingleExitRefWithMeta(engineDir, ref) {
     typeof ref.identity === 'string' && ref.identity.trim()
       ? ref.identity.trim().toUpperCase()
       : ''
+  const expectedEndpoint =
+    typeof ref.endpoint === 'string' ? ref.endpoint.trim().toLowerCase() : ''
 
   if (ref.sourceKind === 'favorite' && typeof ref.refKey === 'string') {
     const safeKey = path.basename(ref.refKey)
@@ -107,12 +243,30 @@ function resolveSingleExitRefWithMeta(engineDir, ref) {
 
     if (expectedIdentity) {
       for (const parsed of candidates) {
-        const rawActual = extractConcreteNodeIdentity(parsed)
+        if (
+          doesDiskFavoriteMatchDeclaredIdentity(
+            engineDir,
+            parsed,
+            ref,
+            expectedIdentity,
+          )
+        ) {
+          const withRefName = structuredClone(parsed)
+          delete withRefName['dialer-proxy']
+          withRefName.name = ref.name
+          return { node: withRefName, reason: 'ok' }
+        }
+      }
+      return { node: null, reason: 'identity_mismatch' }
+    }
+
+    if (expectedEndpoint) {
+      for (const parsed of candidates) {
+        if (!isConcreteExitNodeValid(parsed)) continue
         const withRefName = structuredClone(parsed)
         delete withRefName['dialer-proxy']
         withRefName.name = ref.name
-        const actual = rawActual || extractConcreteNodeIdentity(withRefName)
-        if (actual && actual === expectedIdentity) {
+        if (concreteNodeEndpointSignature(withRefName) === expectedEndpoint) {
           return { node: withRefName, reason: 'ok' }
         }
       }
@@ -971,8 +1125,19 @@ function createProfilePublisher({
       const existingRefs = getRefsForProfile(uid)
       const excludedFavKeySet = await collectExcludedFavoriteKeys()
       const excludedIdSet = await collectExcludedIdentities()
-      const incomingId = resolveIdentityForRef(ref, node)
-      const enrichedRef = incomingId ? { ...ref, identity: incomingId } : ref
+      const rawResolvedId = resolveIdentityForRef(ref, node)
+      // A3-1: Only persist genuine Profile identities (`OVPN ...` / `HTTPS ...`)
+      // in `ref.identity` — never stamp a 64-hex label hash as a Profile identity.
+      const concreteId = parseDeclaredProfileIdentity(rawResolvedId)
+        ? rawResolvedId
+        : ''
+      const endpointSig = concreteNodeEndpointSignature(node)
+      const enrichedRef = {
+        ...ref,
+        ...(concreteId ? { identity: concreteId } : {}),
+        ...(!concreteId && endpointSig ? { endpoint: endpointSig } : {}),
+      }
+      if (!concreteId) delete enrichedRef.identity
 
       // A3-1 Option 1: Always verify quality eligibility BEFORE `alreadyPresent`
       // so a rejected candidate/favorite ref never slips through as `synced: true`.
@@ -990,6 +1155,8 @@ function createProfilePublisher({
         )
         return { ok: true, synced: false, skipped: 'quality_rejected' }
       }
+
+      const incomingId = concreteId || rawResolvedId
 
       const existingIdx = existingRefs.findIndex((r) => r.name === ref.name)
       if (existingIdx >= 0) {

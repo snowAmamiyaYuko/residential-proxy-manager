@@ -31,6 +31,7 @@ export interface LastScreenSummary {
 
 export type TaskRoundSource =
   | 'settled'
+  | 'settled_partial_report'
   | 'settled_without_report'
   | 'report_estimate'
   | 'unreadable'
@@ -314,14 +315,17 @@ function parseCheckedAtMs(value?: string): number {
   return Number.isFinite(parsed) ? parsed : Number.NaN
 }
 
-function isDecisiveReportRow(row: Record<string, string>): boolean {
-  if (row.Status === 'Passed' && Boolean(row.ExitIP?.trim())) return true
-  if (row.Status === 'Failed') return false
+function isCompleteQualityRow(row: Record<string, string>): boolean {
   const hasIp = Boolean(row.ExitIP?.trim())
   const score = metric(row.FraudScore)
   const hasValidScore = score !== null && score >= 0 && score <= 100
   const res = parseResidentialTriState(row.Residential)
   return hasIp && hasValidScore && res !== null
+}
+
+function isDecisiveReportRow(row: Record<string, string>): boolean {
+  if (row.Status === 'Failed') return false
+  return isCompleteQualityRow(row)
 }
 
 function isNewerReportRow(
@@ -433,6 +437,7 @@ function parseReport(csv: string) {
   )
     throw new Error('Missing fields')
   const passed = new Map<string, Record<string, string>>()
+  const completePassedIds = new Set<string>()
   const decisive = new Map<string, Record<string, string>>()
   const allRows = new Map<string, Record<string, string>>()
   const eventsById = new Map<string, QualityEvidence[]>()
@@ -454,9 +459,12 @@ function parseReport(csv: string) {
       if (isNewerReportRow(entry, passed.get(id))) {
         passed.set(id, entry)
       }
+      if (isCompleteQualityRow(entry)) {
+        completePassedIds.add(id)
+      }
     }
   }
-  return { passed, decisive, allRows, eventsById }
+  return { passed, completePassedIds, decisive, allRows, eventsById }
 }
 
 function parseHistory(text: string) {
@@ -545,6 +553,7 @@ export async function loadArchive(
     round: string
     readable: boolean
     passedIds: Set<string>
+    completePassedIds: Set<string>
     maxCheckedAt: number
     metaMtimeMs?: number
   }
@@ -561,6 +570,7 @@ export async function loadArchive(
       const text = await files.get(reportPath)!()
       const {
         passed: roundPasses,
+        completePassedIds,
         decisive: roundDecisive,
         allRows,
         eventsById,
@@ -579,6 +589,7 @@ export async function loadArchive(
         round: roundName,
         readable: true,
         passedIds: new Set(roundPasses.keys()),
+        completePassedIds,
         maxCheckedAt: roundMaxCheckedAt,
         metaMtimeMs: meta?.mtimeMs,
       })
@@ -608,6 +619,7 @@ export async function loadArchive(
         round: roundName,
         readable: false,
         passedIds: new Set(),
+        completePassedIds: new Set(),
         maxCheckedAt: Number.NaN,
         metaMtimeMs: meta?.mtimeMs,
       })
@@ -621,6 +633,7 @@ export async function loadArchive(
         round: meta.round,
         readable: false,
         passedIds: new Set(),
+        completePassedIds: new Set(),
         maxCheckedAt: Number.NaN,
         metaMtimeMs: meta.mtimeMs,
       })
@@ -635,32 +648,54 @@ export async function loadArchive(
 
   const sameSecondKey = (roundName: string): string => roundName.slice(0, 19)
 
-  // Order all known rounds newest -> oldest using real CheckedAt / mtime first
-  // (never letting same-second random suffixes reverse chronological order).
-  const orderedRounds = [...parsedRounds.values()].sort((a, b) => {
-    const ta = effectiveRoundTs(a)
-    const tb = effectiveRoundTs(b)
-    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
-      return tb - ta
+  // Shared top-round resolver (A3-2): used by BOTH no-summary AND stale-summary
+  // (`newerOtherRound`) branches so same-second exact-ms ties or missing-mtimeMs
+  // unreadable reports never depend on random directory suffixes!
+  const resolveTopReportRound = (
+    candidates: ParsedRoundInfo[],
+  ): { round: string; readable: boolean; passedIds: Set<string> } | undefined => {
+    if (candidates.length === 0) return undefined
+    const sorted = [...candidates].sort((a, b) => {
+      const ta = effectiveRoundTs(a)
+      const tb = effectiveRoundTs(b)
+      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
+        return tb - ta
+      }
+      return b.round.localeCompare(a.round)
+    })
+    const top = sorted[0]
+    if (!top.readable) {
+      return { round: top.round, readable: false, passedIds: new Set() }
     }
-    return b.round.localeCompare(a.round)
-  })
-  const newestKnownRound = orderedRounds[0]
+    const topTs = effectiveRoundTs(top)
+    const ambiguousUnreadable = sorted.find((other) => {
+      if (other.round === top.round || other.readable) return false
+      if (sameSecondKey(other.round) !== sameSecondKey(top.round)) return false
+      // Strictly proven earlier ONLY when `other` has a real mtimeMs < topTs.
+      if (
+        Number.isFinite(other.metaMtimeMs) &&
+        Number.isFinite(topTs) &&
+        (other.metaMtimeMs as number) < topTs
+      ) {
+        return false
+      }
+      return true
+    })
+    if (ambiguousUnreadable) {
+      return {
+        round: ambiguousUnreadable.round,
+        readable: false,
+        passedIds: new Set(),
+      }
+    }
+    return {
+      round: top.round,
+      readable: true,
+      passedIds: new Set(top.completePassedIds),
+    }
+  }
 
-  // A3-2: If there is an unreadable round in the EXACT same second as the top
-  // round AND sub-second mtime could not establish which one was later, treat
-  // the current round order as ambiguous/unreadable instead of trusting random suffixes!
-  const hasAmbiguousSameSecondUnreadable = Boolean(
-    newestKnownRound &&
-      newestKnownRound.readable &&
-      orderedRounds.some(
-        (other) =>
-          other.round !== newestKnownRound.round &&
-          !other.readable &&
-          sameSecondKey(other.round) === sameSecondKey(newestKnownRound.round) &&
-          !Number.isFinite(other.metaMtimeMs),
-      ),
-  )
+  const allKnownRounds = [...parsedRounds.values()]
 
   let lastScreen: LastScreenSummary | undefined
   const lastScreenReader = files.get('last-screen.json')
@@ -673,34 +708,41 @@ export async function loadArchive(
   }
 
   // A3-2: Reconcile settled `last-screen.json` summary against all visible reports
-  // & snapshot metadata so missing/oversized/truncated CSVs, same-second random
-  // suffixes, and 0-candidate tasks never resurrect older rounds OR evaluate
-  // current-round `settled_without_report` passes with stale prior-round scores!
+  // & snapshot metadata so missing/oversized/truncated/partial CSVs, same-second
+  // exact-ms ties, and 0-candidate tasks never leak prior-round scores!
   let taskRoundSource: TaskRoundSource = 'none'
   let settledPassedIds: string[] | undefined
   let missingCurrentRoundEvidenceCount = 0
 
   if (lastScreen && Array.isArray(lastScreen.passedIds)) {
-    // Check if any OTHER report round is strictly newer than `lastScreen.lastAt`.
-    let newerOtherRound: ParsedRoundInfo | undefined
-    for (const info of orderedRounds) {
+    // Collect ALL other report rounds strictly newer than `lastScreen.lastAt`,
+    // plus any same-second sibling rounds (so an unreadable same-second sibling
+    // without `mtimeMs` is always evaluated by `resolveTopReportRound` too).
+    const newerBase = allKnownRounds.filter((info) => {
       if (lastScreen.reportRound && info.round === lastScreen.reportRound) {
-        continue
+        return false
       }
       const otherTs = effectiveRoundTs(info)
-      if (Number.isFinite(otherTs) && otherTs > lastScreen.lastAt) {
-        newerOtherRound = info
-        break
-      }
-    }
+      return Number.isFinite(otherTs) && otherTs > lastScreen.lastAt
+    })
+    const newerSecondKeys = new Set(
+      newerBase.map((info) => sameSecondKey(info.round)),
+    )
+    const newerOtherRounds = allKnownRounds.filter(
+      (info) =>
+        !(lastScreen.reportRound && info.round === lastScreen.reportRound) &&
+        (newerBase.includes(info) ||
+          newerSecondKeys.has(sameSecondKey(info.round))),
+    )
+    const topNewerOther = resolveTopReportRound(newerOtherRounds)
 
-    if (newerOtherRound) {
+    if (topNewerOther) {
       // A genuinely newer CSV exists after an older `last-screen.json`
-      latestTaskRound = newerOtherRound.round
-      if (newerOtherRound.readable) {
+      latestTaskRound = topNewerOther.round
+      if (topNewerOther.readable) {
         latestTaskRoundUnreadable = false
         taskRoundSource = 'report_estimate'
-        latestTaskPassedProfiles = new Set(newerOtherRound.passedIds)
+        latestTaskPassedProfiles = new Set(topNewerOther.passedIds)
       } else {
         latestTaskRoundUnreadable = true
         taskRoundSource = 'unreadable'
@@ -712,14 +754,33 @@ export async function loadArchive(
       settledPassedIds = [...lastScreen.passedIds]
       const matchedRound = parsedRounds.get(lastScreen.reportRound)
       const reportReadable = Boolean(matchedRound?.readable)
-      if (reportReadable) {
-        latestTaskRoundUnreadable = false
-        taskRoundSource = 'settled'
-        latestTaskPassedProfiles = new Set(lastScreen.passedIds)
+      if (reportReadable && matchedRound) {
+        // Per-item evidence verification (A3-2): only identities that actually
+        // have a complete current-round Passed row in THIS report enter
+        // `latestTaskPassedProfiles` for threshold re-evaluation!
+        const verifiedIds = new Set<string>()
+        let missingCount = 0
+        for (const id of lastScreen.passedIds) {
+          if (matchedRound.completePassedIds.has(id)) {
+            verifiedIds.add(id)
+          } else {
+            missingCount++
+          }
+        }
+        latestTaskPassedProfiles = verifiedIds
+        missingCurrentRoundEvidenceCount = missingCount
+        if (missingCount === 0) {
+          latestTaskRoundUnreadable = false
+          taskRoundSource = 'settled'
+        } else if (verifiedIds.size === 0) {
+          latestTaskRoundUnreadable = true
+          taskRoundSource = 'settled_without_report'
+        } else {
+          latestTaskRoundUnreadable = true
+          taskRoundSource = 'settled_partial_report'
+        }
       } else {
         // Missing, oversized (>12 MiB), or truncated CSV for this settled round:
-        // preserve `settledPassedIds` & `latestTaskRoundUnreadable = true`, AND
-        // NEVER mix prior-round CSV metrics into current-round preflight filtering!
         latestTaskRoundUnreadable = true
         if (lastScreen.passedIds.length === 0) {
           taskRoundSource = 'settled'
@@ -738,16 +799,19 @@ export async function loadArchive(
       settledPassedIds = [...lastScreen.passedIds]
       latestTaskPassedProfiles = new Set(lastScreen.passedIds)
     }
-  } else if (newestKnownRound) {
-    latestTaskRound = newestKnownRound.round
-    if (newestKnownRound.readable && !hasAmbiguousSameSecondUnreadable) {
-      latestTaskRoundUnreadable = false
-      taskRoundSource = 'report_estimate'
-      latestTaskPassedProfiles = new Set(newestKnownRound.passedIds)
-    } else {
-      latestTaskRoundUnreadable = true
-      taskRoundSource = 'unreadable'
-      latestTaskPassedProfiles = new Set()
+  } else {
+    const topRound = resolveTopReportRound(allKnownRounds)
+    if (topRound) {
+      latestTaskRound = topRound.round
+      if (topRound.readable) {
+        latestTaskRoundUnreadable = false
+        taskRoundSource = 'report_estimate'
+        latestTaskPassedProfiles = new Set(topRound.passedIds)
+      } else {
+        latestTaskRoundUnreadable = true
+        taskRoundSource = 'unreadable'
+        latestTaskPassedProfiles = new Set()
+      }
     }
   }
 

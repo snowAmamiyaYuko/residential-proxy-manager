@@ -1384,5 +1384,247 @@ describe('quality-library', () => {
         }).counts.totalSelected,
       ).toBe(0)
     }
+
+    // Round 12 Codex A3-2 remaining cases:
+    // (1) Header-only CSV, partial CSV (only Y of [X,Y]), and Passed row with blank FraudScore
+    //     must be 100% invariant to Round 1's old X score (2 vs 6 vs absent)!
+    const idX2 = 'OVPN TCP 198.51.171.1:1194 A3210001'
+    const lblX2 = 'OVPN TCP | 60.0 Mbps | JP Tokyo | 203.0.113.71 | A3210001'
+    const idY2 = 'OVPN TCP 198.51.171.2:1194 A3210002'
+    const lblY2 = 'OVPN TCP | 60.0 Mbps | JP Osaka | 203.0.113.72 | A3210002'
+    const hdr =
+      '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"'
+    const rowY2Valid = `"${idY2}","Passed","203.0.113.72","2","true","60","85","JP","Osaka","Osaka","2026-12-23T11:00:00Z",""`
+    const rowX2Valid = `"${idX2}","Passed","203.0.113.71","2","true","60","85","JP","Tokyo","Chuo","2026-12-23T11:00:00Z",""`
+    const rowX2BlankRisk = `"${idX2}","Passed","203.0.113.71","","true","60","85","JP","Tokyo","Chuo","2026-12-23T11:00:00Z",""`
+
+    const runPerItemCase = async (
+      passedIds: string[],
+      r2Csv: string,
+      oldXRisk: number | null,
+    ) => {
+      const files = new Map<string, () => Promise<string>>([
+        [
+          'stable-labels.json',
+          async () => JSON.stringify({ [idX2]: lblX2, [idY2]: lblY2 }),
+        ],
+        ['reports/2026-12-23_11-00-00_222222/results.csv', async () => r2Csv],
+        [
+          'last-screen.json',
+          async () =>
+            JSON.stringify({
+              version: 2,
+              taskId: '2026-12-23_11-00-00_222222',
+              reportRound: '2026-12-23_11-00-00_222222',
+              lastAt: Date.parse('2026-12-23T11:01:00Z'),
+              status: 'completed',
+              total: passedIds.length,
+              passed: passedIds.length,
+              passedIds,
+            }),
+        ],
+      ])
+      if (oldXRisk !== null) {
+        files.set(
+          'reports/2026-12-23_09-00-00_111111/results.csv',
+          async () =>
+            [
+              hdr,
+              `"${idX2}","Passed","203.0.113.71","${oldXRisk}","true","60","85","JP","Tokyo","Chuo","2026-12-23T09:00:00Z",""`,
+            ].join('\r\n'),
+        )
+      }
+      const arc = await loadArchive(async () => files)
+      const ents = entriesFromArchive(arc, preflightCond)
+      const roundIds = arc.lines
+        .filter((l) => l.inLatestTaskRound === true)
+        .map((l) => (l.profileId || l.key).trim().toUpperCase())
+      return {
+        arc,
+        tested: selectPublishPlan({
+          entries: ents,
+          conditions: { publishMode: 'tested', publishLimit: 12 },
+          currentRoundPassedIds: roundIds,
+        }).counts.totalSelected,
+        combinedNew: selectPublishPlan({
+          entries: ents,
+          conditions: { publishMode: 'combined', publishLimit: 12 },
+          currentRoundPassedIds: roundIds,
+        }).counts.testedAdded,
+      }
+    }
+
+    for (const oldRisk of [2, 6, null]) {
+      // Header-only CSV -> 0 re-evaluated, missing=1
+      const headerOnly = await runPerItemCase([idX2], hdr, oldRisk)
+      expect(headerOnly.tested).toBe(0)
+      expect(headerOnly.combinedNew).toBe(0)
+      expect(headerOnly.arc.missingCurrentRoundEvidenceCount).toBe(1)
+
+      // Partial CSV (only Y present of [X, Y]) -> only Y re-evaluated (1), missing=1
+      const partialOnlyY = await runPerItemCase(
+        [idX2, idY2],
+        [hdr, rowY2Valid].join('\r\n'),
+        oldRisk,
+      )
+      expect(partialOnlyY.tested).toBe(1)
+      expect(partialOnlyY.combinedNew).toBe(1)
+      expect(partialOnlyY.arc.settledPassedIds).toEqual([idX2, idY2])
+      expect(partialOnlyY.arc.missingCurrentRoundEvidenceCount).toBe(1)
+      expect(partialOnlyY.arc.taskRoundSource).toBe('settled_partial_report')
+
+      // Passed row with blank FraudScore -> 0 re-evaluated, missing=1
+      const blankRisk = await runPerItemCase(
+        [idX2],
+        [hdr, rowX2BlankRisk].join('\r\n'),
+        oldRisk,
+      )
+      expect(blankRisk.tested).toBe(0)
+      expect(blankRisk.combinedNew).toBe(0)
+      expect(blankRisk.arc.missingCurrentRoundEvidenceCount).toBe(1)
+
+      // Restoring both valid rows -> 2 re-evaluated, missing=0
+      const bothValid = await runPerItemCase(
+        [idX2, idY2],
+        [hdr, rowX2Valid, rowY2Valid].join('\r\n'),
+        oldRisk,
+      )
+      expect(bothValid.tested).toBe(2)
+      expect(bothValid.combinedNew).toBe(2)
+      expect(bothValid.arc.missingCurrentRoundEvidenceCount).toBeUndefined()
+      expect(bothValid.arc.taskRoundSource).toBe('settled')
+    }
+
+    // (2) Same-second exact-ms tie (both 100ms, swapping `abcdef`/`000001`),
+    //     older v2 summary + same-second unreadable without mtimeMs, AND strictly-earlier unreadable control
+    for (const [readableSuffix, unreadableSuffix] of [
+      ['abcdef', '000001'],
+      ['000001', 'abcdef'],
+    ]) {
+      const exactTieArc = await loadArchive(
+        async () =>
+          new Map<string, () => Promise<string>>([
+            ['stable-labels.json', async () => JSON.stringify({ [idInv]: lblInv })],
+            [
+              `reports/2026-12-23_10-00-01_${readableSuffix}/results.csv`,
+              async () => sameSecReadable,
+            ],
+            [
+              'archive-meta.json',
+              async () =>
+                JSON.stringify({
+                  version: 1,
+                  newestReportRound: `2026-12-23_10-00-01_${unreadableSuffix}`,
+                  reports: [
+                    {
+                      round: `2026-12-23_10-00-01_${unreadableSuffix}`,
+                      readable: false,
+                      reason: 'read_error',
+                      mtimeMs: Date.parse('2026-12-23T10:00:01.100Z'), // EXACT tie with readable CheckedAt!
+                    },
+                    {
+                      round: `2026-12-23_10-00-01_${readableSuffix}`,
+                      readable: true,
+                      mtimeMs: Date.parse('2026-12-23T10:00:01.100Z'),
+                    },
+                  ],
+                }),
+            ],
+          ]),
+      )
+      expect(exactTieArc.taskRoundSource).toBe('unreadable')
+      expect(
+        selectPublishPlan({
+          entries: entriesFromArchive(exactTieArc, preflightCond),
+          conditions: { publishMode: 'tested', publishLimit: 12 },
+          currentRoundPassedIds: exactTieArc.lines
+            .filter((l) => l.inLatestTaskRound === true)
+            .map((l) => (l.profileId || l.key).trim().toUpperCase()),
+        }).counts.totalSelected,
+      ).toBe(0)
+    }
+
+    // Older v2 summary + newer same-second readable & unreadable (without mtimeMs) -> unreadable, tested=0
+    const olderSummarySameSecArc = await loadArchive(
+      async () =>
+        new Map<string, () => Promise<string>>([
+          ['stable-labels.json', async () => JSON.stringify({ [idInv]: lblInv })],
+          [
+            'reports/2026-12-23_10-00-01_abcdef/results.csv',
+            async () => sameSecReadable,
+          ],
+          [
+            'archive-meta.json',
+            async () =>
+              JSON.stringify({
+                version: 1,
+                newestReportRound: '2026-12-23_10-00-01_000001',
+                reports: [
+                  {
+                    round: '2026-12-23_10-00-01_000001',
+                    readable: false,
+                    reason: 'read_error',
+                  },
+                  {
+                    round: '2026-12-23_10-00-01_abcdef',
+                    readable: true,
+                    mtimeMs: Date.parse('2026-12-23T10:00:01.100Z'),
+                  },
+                ],
+              }),
+          ],
+          [
+            'last-screen.json',
+            async () =>
+              JSON.stringify({
+                version: 2,
+                taskId: '2026-12-23_09-00-00_111111',
+                reportRound: '2026-12-23_09-00-00_111111',
+                lastAt: Date.parse('2026-12-23T09:00:05Z'),
+                status: 'all_failed',
+                total: 1,
+                passed: 0,
+                passedIds: [],
+              }),
+          ],
+        ]),
+    )
+    expect(olderSummarySameSecArc.taskRoundSource).toBe('unreadable')
+    expect(olderSummarySameSecArc.lines[0].inLatestTaskRound).toBe(false)
+
+    // Control: unreadable strictly EARLIER (50ms < 100ms) than readable -> readable wins cleanly!
+    const earlierUnreadableControl = await loadArchive(
+      async () =>
+        new Map<string, () => Promise<string>>([
+          ['stable-labels.json', async () => JSON.stringify({ [idInv]: lblInv })],
+          [
+            'reports/2026-12-23_10-00-01_000001/results.csv',
+            async () => sameSecReadable,
+          ],
+          [
+            'archive-meta.json',
+            async () =>
+              JSON.stringify({
+                version: 1,
+                newestReportRound: '2026-12-23_10-00-01_000001',
+                reports: [
+                  {
+                    round: '2026-12-23_10-00-01_000001',
+                    readable: true,
+                    mtimeMs: Date.parse('2026-12-23T10:00:01.100Z'),
+                  },
+                  {
+                    round: '2026-12-23_10-00-01_abcdef',
+                    readable: false,
+                    reason: 'read_error',
+                    mtimeMs: Date.parse('2026-12-23T10:00:01.050Z'),
+                  },
+                ],
+              }),
+          ],
+        ]),
+    )
+    expect(earlierUnreadableControl.taskRoundSource).toBe('report_estimate')
+    expect(earlierUnreadableControl.lines[0].inLatestTaskRound).toBe(true)
   })
 })
