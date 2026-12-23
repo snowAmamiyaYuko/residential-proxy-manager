@@ -16,6 +16,7 @@ export interface QualityEvidence {
 
 export interface LineRecord {
   key: string
+  profileId?: string
   label: string
   location: string
   ip: string
@@ -27,7 +28,10 @@ export interface LineRecord {
   measured: string
   favorite: boolean
   inLatestRound?: boolean
+  inLatestTaskRound?: boolean
   latestEvidence?: QualityEvidence
+  latestDecisiveEvidence?: QualityEvidence
+  qualityEvents?: QualityEvidence[]
 }
 export interface Check {
   key: string
@@ -46,6 +50,7 @@ export interface Archive {
   progress?: { done: number; total: number; active: string[] }
   checkedAt?: number
   latestRound?: string
+  latestTaskRound?: string
   archivedReports?: number
 }
 
@@ -261,6 +266,16 @@ function parseCheckedAtMs(value?: string): number {
   return Number.isFinite(parsed) ? parsed : Number.NaN
 }
 
+function isDecisiveReportRow(row: Record<string, string>): boolean {
+  if (row.Status === 'Passed' && Boolean(row.ExitIP?.trim())) return true
+  if (row.Status === 'Failed') return false
+  const hasIp = Boolean(row.ExitIP?.trim())
+  const score = metric(row.FraudScore)
+  const hasValidScore = score !== null && score >= 0 && score <= 100
+  const res = parseResidentialTriState(row.Residential)
+  return hasIp && hasValidScore && res !== null
+}
+
 function isNewerReportRow(
   candidate: Record<string, string>,
   existing: Record<string, string> | undefined,
@@ -269,9 +284,24 @@ function isNewerReportRow(
   const candTs = parseCheckedAtMs(candidate.CheckedAt)
   const prevTs = parseCheckedAtMs(existing.CheckedAt)
   if (Number.isFinite(candTs) && Number.isFinite(prevTs)) {
-    return candTs > prevTs
+    if (candTs !== prevTs) return candTs > prevTs
+    return isDecisiveReportRow(candidate) && !isDecisiveReportRow(existing)
   }
+  if (Number.isFinite(candTs) && !Number.isFinite(prevTs)) return true
   return false
+}
+
+function toQualityEvidence(row: Record<string, string>): QualityEvidence {
+  return {
+    status: row.Status || '',
+    ip: row.ExitIP?.trim() || '',
+    risk: metric(row.FraudScore),
+    residential: parseResidentialTriState(row.Residential),
+    speed: metric(row.Mbps),
+    delay: metric(row.DelayMs),
+    measured: row.CheckedAt || '',
+    ...(row.Detail ? { detail: row.Detail } : {}),
+  }
 }
 
 function parseReport(csv: string) {
@@ -284,6 +314,7 @@ function parseReport(csv: string) {
   )
     throw new Error('Missing fields')
   const passed = new Map<string, Record<string, string>>()
+  const decisive = new Map<string, Record<string, string>>()
   const allRows = new Map<string, Record<string, string>>()
   for (const row of rows) {
     if (row.length !== fields.length) throw new Error('Incomplete report')
@@ -293,13 +324,16 @@ function parseReport(csv: string) {
     if (isNewerReportRow(entry, allRows.get(id))) {
       allRows.set(id, entry)
     }
+    if (isDecisiveReportRow(entry) && isNewerReportRow(entry, decisive.get(id))) {
+      decisive.set(id, entry)
+    }
     if (entry.Status === 'Passed' && entry.ExitIP?.trim()) {
       if (isNewerReportRow(entry, passed.get(id))) {
         passed.set(id, entry)
       }
     }
   }
-  return { passed, allRows }
+  return { passed, decisive, allRows }
 }
 
 function parseHistory(text: string) {
@@ -361,9 +395,12 @@ export async function loadArchive(
     if (match) favorites.add(match[1])
   }
   const latest = new Map<string, Record<string, string>>()
+  const latestDecisive = new Map<string, Record<string, string>>()
   const latestAny = new Map<string, Record<string, string>>()
   const latestRoundProfiles = new Set<string>()
+  const latestTaskPassedProfiles = new Set<string>()
   let latestRound: string | undefined
+  let latestTaskRound: string | undefined
   let unreadable = 0
   const reportPaths = [...files.keys()]
     .filter((name) => report.test(name))
@@ -373,13 +410,23 @@ export async function loadArchive(
   for (const path of reportPaths) {
     try {
       const text = await files.get(path)!()
-      const { passed: roundPasses, allRows } = parseReport(text)
+      const { passed: roundPasses, decisive: roundDecisive, allRows } = parseReport(text)
+      const roundName = path.split('/')[1]
+      if (!latestTaskRound) {
+        latestTaskRound = roundName
+        for (const id of roundPasses.keys()) latestTaskPassedProfiles.add(id)
+      }
       if (!latestRound && roundPasses.size > 0) {
-        latestRound = path.split('/')[1]
+        latestRound = roundName
         for (const id of roundPasses.keys()) latestRoundProfiles.add(id)
       }
       for (const [id, pass] of roundPasses) {
         if (isNewerReportRow(pass, latest.get(id))) latest.set(id, pass)
+      }
+      for (const [id, dec] of roundDecisive) {
+        if (isNewerReportRow(dec, latestDecisive.get(id))) {
+          latestDecisive.set(id, dec)
+        }
       }
       for (const [id, row] of allRows) {
         if (isNewerReportRow(row, latestAny.get(id))) latestAny.set(id, row)
@@ -399,38 +446,62 @@ export async function loadArchive(
   for (const profile of new Set([
     ...labelsById.keys(),
     ...latest.keys(),
+    ...latestDecisive.keys(),
     ...latestAny.keys(),
   ])) {
     const label = labelsById.get(profile) ?? profile
     const key = await labelKey(label)
     const pinned = favorites.has(key)
     const row = latest.get(profile)
+    const decisiveRow = latestDecisive.get(profile)
     const recentRow = latestAny.get(profile)
     if (!row && !pinned) continue
     if (pinned) matched.add(key)
     const location = row
       ? lineLocation(row.Country || '', row.Region || '', row.City || '')
-      : recentRow
+      : decisiveRow
         ? lineLocation(
-            recentRow.Country || '',
-            recentRow.Region || '',
-            recentRow.City || '',
+            decisiveRow.Country || '',
+            decisiveRow.Region || '',
+            decisiveRow.City || '',
           )
-        : '—'
-    const latestEvidence: QualityEvidence | undefined = recentRow
-      ? {
-          status: recentRow.Status || '',
-          ip: recentRow.ExitIP?.trim() || '',
-          risk: metric(recentRow.FraudScore),
-          residential: parseResidentialTriState(recentRow.Residential),
-          speed: metric(recentRow.Mbps),
-          delay: metric(recentRow.DelayMs),
-          measured: recentRow.CheckedAt || '',
-          ...(recentRow.Detail ? { detail: recentRow.Detail } : {}),
-        }
+        : recentRow
+          ? lineLocation(
+              recentRow.Country || '',
+              recentRow.Region || '',
+              recentRow.City || '',
+            )
+          : '—'
+    const latestEvidence = recentRow ? toQualityEvidence(recentRow) : undefined
+    const latestDecisiveEvidence = decisiveRow
+      ? toQualityEvidence(decisiveRow)
       : undefined
+    const rawEvents: QualityEvidence[] = []
+    for (const candidateRow of [row, decisiveRow, recentRow]) {
+      if (!candidateRow) continue
+      const ev = toQualityEvidence(candidateRow)
+      const dup = rawEvents.some(
+        (existing) =>
+          existing.measured === ev.measured &&
+          existing.status === ev.status &&
+          existing.ip === ev.ip &&
+          existing.risk === ev.risk &&
+          existing.residential === ev.residential,
+      )
+      if (!dup) rawEvents.push(ev)
+    }
+    rawEvents.sort((a, b) => {
+      const ta = parseCheckedAtMs(a.measured)
+      const tb = parseCheckedAtMs(b.measured)
+      const diff = (Number.isFinite(ta) ? ta : 0) - (Number.isFinite(tb) ? tb : 0)
+      if (diff !== 0) return diff
+      const aDec = a.status === 'Passed' || a.status === 'Filtered' ? 1 : 0
+      const bDec = b.status === 'Passed' || b.status === 'Filtered' ? 1 : 0
+      return aDec - bDec
+    })
     lines.push({
       key,
+      profileId: profile,
       label,
       location,
       ip: row?.ExitIP?.trim() || '',
@@ -442,7 +513,10 @@ export async function loadArchive(
       measured: row?.CheckedAt || '',
       favorite: pinned,
       inLatestRound: latestRoundProfiles.has(profile),
+      inLatestTaskRound: latestTaskPassedProfiles.has(profile),
       ...(latestEvidence ? { latestEvidence } : {}),
+      ...(latestDecisiveEvidence ? { latestDecisiveEvidence } : {}),
+      ...(rawEvents.length > 0 ? { qualityEvents: rawEvents } : {}),
     })
   }
   const history = files.get('patrol-history.json')
@@ -495,6 +569,7 @@ export async function loadArchive(
     unreadable,
     unmatched: favorites.size - matched.size,
     latestRound,
+    latestTaskRound,
     archivedReports: reportPaths.length,
   }
 }

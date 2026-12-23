@@ -19,7 +19,10 @@ const {
   DEFAULT_CLASH_VERGE_DIR,
   importClashVergeProfiles,
 } = require('./import-clash.cjs')
-const { createLineEngine } = require('./line-engine.cjs')
+const {
+  createLineEngine,
+  readExcludedFavoriteKeysForEngine,
+} = require('./line-engine.cjs')
 const { httpGetViaProxy } = require('./ovpn-feed.cjs')
 const {
   DEFAULT_MAX_BODY_BYTES,
@@ -2164,6 +2167,8 @@ async function startDesktopClient(options = {}) {
       }
       return [...names]
     },
+    getExcludedFavoriteKeys: () =>
+      readExcludedFavoriteKeysForEngine(engineDir, qualityLib),
     reloadCoreConfig: (opts) => reloadCoreConfig(opts),
     runSerialized: runConfigMutation,
     writeLog: writeLauncherLog,

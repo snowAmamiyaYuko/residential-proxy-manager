@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
+import { loadArchive } from './line-archive'
 import {
   applyScreeningResult,
   createDefaultScreeningConditions,
@@ -7,6 +8,7 @@ import {
   entriesFromArchive,
   evaluateCoreQuality,
   extractNodeIdentity,
+  isRejectedForPublish,
   normalizeIp,
   planConfirmedQualityPrune,
   recordPatrolOutcome,
@@ -735,5 +737,225 @@ describe('quality-library', () => {
       topTestedId,
     ])
     expect(missingPlan.counts.testedAdded).toBe(12)
+  })
+
+  it('closes Round 8 Codex findings: A1-1 (Passed->Filtered->Failed), A2-1 (stepFailed), A2-2 (t1/t3/t2 late screening), A3-1 (rejected+IP drift), A3-2 (0-pass task round), A3-3 (profileId tie-break)', async () => {
+    const cond = createDefaultScreeningConditions()
+    const t1 = 1_760_000_000_000
+    const t2 = t1 + 10_000
+    const t3 = t1 + 20_000
+
+    // A2-1: Failed screening step with valid IPPure fields (e.g. speed-test timeout at minMbps=0)
+    // MUST NEVER create a passed verdict or 30d cooldown
+    const freshNonFav = createQualityEntry({
+      identity: 'OVPN TCP 198.51.100.81:1194 A2010001',
+      protocol: 'openvpn',
+      displayName: 'SpeedTimeoutNode',
+      source: 'vpngate',
+      favorite: false,
+    })
+    const { entry: afterStepFail, verdict: stepFailVerdict } =
+      applyScreeningResult(
+        freshNonFav,
+        {
+          exitIp: '203.0.113.81',
+          fraudScore: 1,
+          residential: true,
+          delayMs: 80,
+          stepFailed: true,
+        },
+        cond,
+        t1,
+      )
+    expect(stepFailVerdict.verdict).toBe('incomplete')
+    expect(afterStepFail.quality.status).not.toBe('passed')
+    expect(afterStepFail.liveStatus).toBe('recheck_needed')
+    expect(afterStepFail.cooldownUntil).toBeUndefined()
+    expect(shouldSkipForCooldown(afterStepFail, t1 + 1000)).toBe(false)
+
+    // A2-2: t1 IP1 passed -> t3 patrol sees IP2 -> late t2 IP1 passed arrives
+    // MUST NOT revert currentExitIp to IP1, MUST NOT restore passed/cooldown!
+    const { entry: atT1 } = applyScreeningResult(
+      createQualityEntry({
+        identity: 'OVPN TCP 198.51.100.82:1194 A2020001',
+        protocol: 'openvpn',
+        displayName: 'OutOfOrderNode',
+        source: 'vpngate',
+        favorite: false,
+      }),
+      {
+        exitIp: '203.0.113.1',
+        fraudScore: 1,
+        residential: true,
+        speedMbps: 60,
+        delayMs: 80,
+      },
+      cond,
+      t1,
+    )
+    const atT3PatrolIp2 = recordPatrolOutcome(
+      atT1,
+      { state: 'ok', ip: '203.0.113.2', latencyMs: 85 },
+      t3,
+    )
+    expect(atT3PatrolIp2.currentExitIp).toBe('203.0.113.2')
+    expect(atT3PatrolIp2.quality.status).toBe('invalidated_by_ip_change')
+
+    const { entry: afterLateT2 } = applyScreeningResult(
+      atT3PatrolIp2,
+      {
+        exitIp: '203.0.113.1',
+        fraudScore: 1,
+        residential: true,
+        speedMbps: 65,
+        delayMs: 75,
+      },
+      cond,
+      t2,
+    )
+    expect(afterLateT2.currentExitIp).toBe('203.0.113.2')
+    expect(afterLateT2.quality.status).toBe('invalidated_by_ip_change')
+    expect(afterLateT2.liveStatus).toBe('recheck_needed')
+    expect(afterLateT2.recheckReason).toBe('ip_changed')
+    expect(afterLateT2.cooldownUntil).toBeUndefined()
+    expect(shouldSkipForCooldown(afterLateT2, t3 + 1000)).toBe(false)
+
+    // Also test t1 IP1 pass -> t3 offline -> late t2 IP1 pass must stay offline, no cooldown
+    const atT3Offline = recordPatrolOutcome(atT1, { state: 'offline' }, t3)
+    const { entry: afterLateT2OnOffline } = applyScreeningResult(
+      atT3Offline,
+      {
+        exitIp: '203.0.113.1',
+        fraudScore: 1,
+        residential: true,
+        speedMbps: 65,
+        delayMs: 75,
+      },
+      cond,
+      t2,
+    )
+    expect(afterLateT2OnOffline.liveStatus).toBe('offline')
+
+    // A3-1 gap 3: Rejected favorite + subsequent IP drift MUST stay excluded until full re-screen passes!
+    const favRejected = applyScreeningResult(
+      createQualityEntry({
+        identity: 'OVPN TCP 198.51.100.83:1194 A3010001',
+        protocol: 'openvpn',
+        displayName: 'RejectedThenDriftedFav',
+        source: 'vpngate',
+        favorite: true,
+      }),
+      {
+        exitIp: '203.0.113.83',
+        fraudScore: 92,
+        residential: false,
+      },
+      cond,
+      t1,
+    ).entry
+    expect(isRejectedForPublish(favRejected)).toBe(true)
+
+    const favDrifted = recordPatrolOutcome(
+      favRejected,
+      { state: 'ok', ip: '203.0.113.183', latencyMs: 90 },
+      t2,
+    )
+    expect(favDrifted.quality.status).toBe('invalidated_by_ip_change')
+    expect(favDrifted.lastDecisiveStatus).toBe('rejected')
+    expect(isRejectedForPublish(favDrifted)).toBe(true)
+    const planAfterDrift = selectPublishPlan({
+      entries: [favDrifted],
+      conditions: { publishMode: 'favorites', publishLimit: 12 },
+    })
+    expect(planAfterDrift.counts.totalSelected).toBe(0)
+    expect(planAfterDrift.counts.excludedRejectedFavorites).toBe(1)
+
+    // Only a complete passing re-screen restores publish eligibility
+    const { entry: favRePassed } = applyScreeningResult(
+      favDrifted,
+      {
+        exitIp: '203.0.113.183',
+        fraudScore: 2,
+        residential: true,
+        speedMbps: 55,
+        delayMs: 88,
+      },
+      cond,
+      t3,
+    )
+    expect(isRejectedForPublish(favRePassed)).toBe(false)
+    expect(
+      selectPublishPlan({
+        entries: [favRePassed],
+        conditions: { publishMode: 'favorites', publishLimit: 12 },
+      }).counts.totalSelected,
+    ).toBe(1)
+
+    // A1-1 + A3-2 + A3-3 end-to-end through loadArchive -> entriesFromArchive -> selectPublishPlan
+    const r1 = [
+      '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+      '"OVPN TCP 198.51.100.91:1194 F0000001","Passed","203.0.113.91","2","true","50.0","90","JP","Tokyo","Minato","2026-12-19T08:00:00Z",""',
+      '"OVPN TCP 198.51.100.92:1194 F0000002","Passed","203.0.113.92","2","true","50.0","90","JP","Tokyo","Minato","2026-12-19T08:00:00Z",""',
+    ].join('\r\n')
+    const r2 = [
+      '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+      '"OVPN TCP 198.51.100.91:1194 F0000001","Filtered","203.0.113.91","2","false","","90","JP","Tokyo","Minato","2026-12-20T08:00:00Z","non_residential_ip"',
+    ].join('\r\n')
+    const r3 = [
+      '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+      '"OVPN TCP 198.51.100.91:1194 F0000001","Failed","","","","","","JP","Tokyo","Minato","2026-12-21T08:00:00Z","timeout"',
+    ].join('\r\n')
+    const label91 = 'OVPN TCP | 50.0 Mbps | JP Tokyo | 203.0.113.91 | F0000001'
+    const label92 = 'OVPN TCP | 50.0 Mbps | JP Tokyo | 203.0.113.92 | F0000002'
+    const shaHex = async (text: string) => {
+      const buf = await crypto.subtle.digest(
+        'SHA-256',
+        new TextEncoder().encode(text),
+      )
+      return Array.from(new Uint8Array(buf), (b) =>
+        b.toString(16).padStart(2, '0'),
+      ).join('')
+    }
+    const hash91 = await shaHex(label91)
+    const files = new Map<string, () => Promise<string>>([
+      [
+        'stable-labels.json',
+        async () =>
+          JSON.stringify({
+            'OVPN TCP 198.51.100.91:1194 F0000001': label91,
+            'OVPN TCP 198.51.100.92:1194 F0000002': label92,
+          }),
+      ],
+      [`favorites/${hash91}.json`, async () => ''],
+      ['reports/2026-12-19_08-00-00_aaaaaa/results.csv', async () => r1],
+      ['reports/2026-12-20_08-00-00_bbbbbb/results.csv', async () => r2],
+      ['reports/2026-12-21_08-00-00_cccccc/results.csv', async () => r3],
+    ])
+    const archive = await loadArchive(async () => files)
+    const entries = entriesFromArchive(archive, cond)
+
+    // A1-1: Passed -> Filtered -> Failed favorite MUST stay rejected + recheck_needed -> excluded!
+    const fav91 = entries.find(
+      (e) => e.identity === 'OVPN TCP 198.51.100.91:1194 F0000001',
+    )!
+    expect(fav91.quality.status).toBe('rejected')
+    expect(fav91.liveStatus).toBe('recheck_needed')
+    expect(
+      selectPublishPlan({
+        entries,
+        conditions: { publishMode: 'favorites', publishLimit: 12 },
+      }).counts,
+    ).toMatchObject({ totalSelected: 0, excludedRejectedFavorites: 1 })
+
+    // A3-2: Round 3 had 0 passes -> tested mode MUST return 0 (never resurrect Round 1!)
+    expect(
+      selectPublishPlan({
+        entries,
+        conditions: { publishMode: 'tested', publishLimit: 12 },
+        currentRoundPassedIds: archive.lines
+          .filter((l) => l.inLatestTaskRound === true)
+          .map((l) => (l.profileId || l.key).trim().toUpperCase()),
+      }).counts.totalSelected,
+    ).toBe(0)
   })
 })

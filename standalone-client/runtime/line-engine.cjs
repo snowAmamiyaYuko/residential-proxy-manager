@@ -436,6 +436,7 @@ function syncScreeningQualityState({
   qualityLib,
 }) {
   const state = readQualityState(engineDir)
+  const appliedOutcomes = new Map()
   for (const row of rows || []) {
     const identity = String(row?.Profile || '').trim().toUpperCase()
     if (!identity) continue
@@ -460,8 +461,9 @@ function syncScreeningQualityState({
     const rowNow = Number.isFinite(parsedTs) ? parsedTs : now
     const location =
       [row.Country, row.Region, row.City].filter(Boolean).join(' ') || undefined
+    const stepFailed = row.Status === 'Failed'
 
-    const { entry: updated } = qualityLib.applyScreeningResult(
+    const { entry: updated, verdict } = qualityLib.applyScreeningResult(
       baseEntry,
       {
         exitIp: row.ExitIP ?? null,
@@ -470,18 +472,37 @@ function syncScreeningQualityState({
         residential: row.Residential ?? null,
         speedMbps: Number.isFinite(row.Mbps) ? row.Mbps : null,
         delayMs: Number.isFinite(row.DelayMs) ? row.DelayMs : null,
+        stepFailed,
       },
       conditions,
       rowNow,
     )
     state.entries[identity] = updated
 
+    const freshPassed =
+      !stepFailed &&
+      row.Status === 'Passed' &&
+      updated.quality.status === 'passed' &&
+      updated.quality.measuredAt === rowNow &&
+      updated.liveStatus === 'online'
+    const freshPruneEligible =
+      !stepFailed &&
+      Boolean(verdict.pruneEligible) &&
+      updated.quality.status === 'rejected' &&
+      updated.quality.measuredAt === rowNow
+    appliedOutcomes.set(identity, {
+      entry: updated,
+      verdict,
+      freshPassed,
+      freshPruneEligible,
+    })
+
     if (!qualityLib.shouldSkipForCooldown(updated, now)) {
       clearPassCooldown(engineDir, identity)
     }
   }
   writeQualityState(engineDir, state)
-  return { state }
+  return { state, appliedOutcomes }
 }
 
 /**
@@ -548,14 +569,369 @@ function getExcludedFavoriteKeysFromQualityState({
 }) {
   const excluded = new Set()
   const entries = qualityState?.entries || {}
+  const isRejected =
+    typeof qualityLib?.isRejectedForPublish === 'function'
+      ? qualityLib.isRejectedForPublish
+      : (entry) => entry?.quality?.status === 'rejected'
   for (const fav of favorites || []) {
     if (!fav?.name) continue
     const { identity } = resolveNodeIdentity(fav, labels, qualityLib)
-    if (entries[identity]?.quality?.status === 'rejected') {
+    if (entries[identity] && isRejected(entries[identity])) {
       excluded.add(sha256(fav.name))
     }
   }
   return excluded
+}
+
+function readExcludedFavoriteKeysForEngine(engineDir, qualityLib) {
+  const favorites = readFavoriteNodes(engineDir)
+  const labels = readJsonSafe(path.join(engineDir, 'stable-labels.json'), {})
+  const qualityState = readQualityState(engineDir)
+  return getExcludedFavoriteKeysFromQualityState({
+    favorites,
+    labels,
+    qualityState,
+    qualityLib,
+  })
+}
+
+/**
+ * Pure injectable single-candidate screening pipeline (A2-1):
+ * - Preserves verified `ExitIP` (plus any valid partial fields) BEFORE throwing
+ *   on incomplete IPPure data, so downstream quality state immediately
+ *   invalidates any prior IP's score.
+ * - Keeps `row.Status = 'Failed'` whenever IPPure, delay, or download speed
+ *   test fails so failed attempts never pass or enter cooldown.
+ */
+async function screenCandidateWithDeps({
+  bench,
+  slot,
+  node,
+  frontName,
+  entryPort,
+  cond,
+  signal,
+  mihomoApiFn = mihomoApi,
+  httpsDownloadFn = httpsDownloadViaProxy,
+  lookupGeoFn = async () => null,
+  nowFn = () => Date.now(),
+  qualityLib,
+}) {
+  const row = {
+    Profile: node.name,
+    Status: 'Failed',
+    Front: frontName,
+    CheckedAt: new Date(nowFn()).toISOString(),
+  }
+  try {
+    const q = `?url=${encodeURIComponent(DELAY_URL)}&timeout=16000`
+    const delayRes = await mihomoApiFn(
+      bench.endpoint,
+      `/proxies/${encodeURIComponent(node.name)}/delay${q}`,
+      { timeout: 18000, signal },
+    )
+    row.DelayMs = delayRes.delay
+    await mihomoApiFn(
+      bench.endpoint,
+      `/proxies/${encodeURIComponent(slot.name)}`,
+      { method: 'PUT', body: { name: node.name }, signal },
+    )
+    const quality = JSON.parse(
+      await httpsDownloadFn({
+        host: 'my.ippure.com',
+        reqPath: '/v1/info',
+        proxyPort: slot.port,
+        timeout: 12000,
+        maxBytes: 65536,
+        signal,
+      }),
+    )
+    // A2-1: Preserve verified IP & partial fields BEFORE validating completeness
+    // so an incomplete reply on a NEW IP still invalidates the old IP's score!
+    const normalizedIp = qualityLib?.normalizeIp
+      ? qualityLib.normalizeIp(quality?.ip)
+      : net.isIP(quality?.ip)
+        ? String(quality.ip).trim()
+        : undefined
+    if (normalizedIp) row.ExitIP = normalizedIp
+    if (
+      typeof quality?.fraudScore === 'number' &&
+      Number.isFinite(quality.fraudScore) &&
+      quality.fraudScore >= 0 &&
+      quality.fraudScore <= 100
+    ) {
+      row.FraudScore = quality.fraudScore
+    }
+    if (typeof quality?.isResidential === 'boolean') {
+      row.Residential = quality.isResidential
+    }
+    if (quality?.countryCode) row.Country = quality.countryCode
+    if (quality?.region) row.Region = quality.region
+    if (quality?.city) row.City = quality.city
+    if (quality?.asn) row.ASN = quality.asn
+    if (quality?.asOrganization) row.ASOrganization = quality.asOrganization
+
+    if (
+      !normalizedIp ||
+      typeof quality?.isResidential !== 'boolean' ||
+      typeof quality?.fraudScore !== 'number' ||
+      !Number.isFinite(quality.fraudScore) ||
+      quality.fraudScore < 0 ||
+      quality.fraudScore > 100
+    ) {
+      throw new Error('IPPure 返回的数据不完整')
+    }
+    // Refresh DelayMs against google.co.jp once the tunnel is warmed up
+    try {
+      const warmQ = `?url=${encodeURIComponent(DELAY_URL)}&timeout=10000`
+      const warmRes = await mihomoApiFn(
+        bench.endpoint,
+        `/proxies/${encodeURIComponent(node.name)}/delay${warmQ}`,
+        { timeout: 12000, signal },
+      )
+      if (Number.isFinite(warmRes?.delay) && warmRes.delay > 0) {
+        row.DelayMs = warmRes.delay
+      }
+    } catch {
+      signal?.throwIfAborted?.()
+    }
+
+    const coreCheck = qualityLib.evaluateCoreQuality(
+      {
+        exitIp: row.ExitIP,
+        fraudScore: row.FraudScore,
+        residential: row.Residential,
+        delayMs: row.DelayMs,
+      },
+      { ...cond, minMbps: 0 },
+    )
+    if (coreCheck.verdict !== 'passed') {
+      row.Status = 'Filtered'
+      row.Detail = coreCheck.reasons.join(', ')
+      row._pruneEligible = coreCheck.pruneEligible
+      return row
+    }
+
+    // Enrich passed node location with ip-api.com lang=zh-CN (regionName + city)
+    const ipApiGeo = await lookupGeoFn(row.ExitIP, entryPort, signal)
+    if (ipApiGeo) {
+      if (ipApiGeo.countryCode) row.Country = ipApiGeo.countryCode
+      if (ipApiGeo.regionName) row.Region = ipApiGeo.regionName
+      if (ipApiGeo.city) row.City = ipApiGeo.city
+    }
+
+    const speedBytes =
+      Math.max(1, Math.min(64, Number(cond.speedTestMiB || 8))) * 1024 * 1024
+    const speedRes = JSON.parse(
+      await httpsDownloadFn({
+        host: 'speed.cloudflare.com',
+        reqPath: `/__down?bytes=${speedBytes}`,
+        proxyPort: slot.port,
+        timeout: 27000,
+        maxBytes: speedBytes,
+        measure: true,
+        signal,
+      }),
+    )
+    row.Mbps = Math.round(speedRes.mbps * 100) / 100
+
+    const fullCheck = qualityLib.evaluateCoreQuality(
+      {
+        exitIp: row.ExitIP,
+        fraudScore: row.FraudScore,
+        residential: row.Residential,
+        speedMbps: row.Mbps,
+        delayMs: row.DelayMs,
+      },
+      cond,
+    )
+    row.Status = fullCheck.verdict === 'passed' ? 'Passed' : 'Filtered'
+    if (fullCheck.verdict !== 'passed') {
+      row.Detail = fullCheck.reasons.join(', ')
+      row._pruneEligible = fullCheck.pruneEligible
+    }
+  } catch (err) {
+    if (signal?.aborted) throw err
+    row.Status = 'Failed'
+    row.Detail = err?.message || String(err)
+  } finally {
+    row.CheckedAt = new Date(nowFn()).toISOString()
+  }
+  return row
+}
+
+/**
+ * Shared post-screening settlement (A2-2 + A3-1):
+ * - Synchronizes `quality-state.json` FIRST so stale screening rows cannot
+ *   drive auto-favorite, cooldown, publish, or pruning.
+ * - Distinguishes a validly completed screening round with an empty eligible
+ *   publish set (e.g. `tested` with 0 passes after screening `rows.length > 0`)
+ *   from an aborted/empty-cache round so stale overlay refs are cleaned up
+ *   while active exits stay protected.
+ */
+async function settleScreeningRound({
+  engineDir,
+  rows,
+  byProfileId,
+  conditions: cond,
+  publishBaseline,
+  onPublishExits,
+  verifyPublishBaseline,
+  getReferencedCandidateFiles,
+  now = Date.now(),
+  qualityLib,
+}) {
+  const labelsFile = path.join(engineDir, 'stable-labels.json')
+  const labels = readJsonSafe(labelsFile, {})
+  const latestFavorites = readFavoriteNodes(engineDir)
+  const latestFavIds = new Set(
+    latestFavorites
+      .map((n) => resolveNodeIdentity(n, labels, qualityLib).identity)
+      .filter(Boolean),
+  )
+
+  const { state: qualityStateAfter, appliedOutcomes } =
+    syncScreeningQualityState({
+      engineDir,
+      rows,
+      labels,
+      favoriteIds: latestFavIds,
+      conditions: cond,
+      now,
+      qualityLib,
+    })
+
+  // A2-2: Only rows that actually produced a fresh, non-superseded Passed state
+  // may drive stable labels, auto-favorite, 30-day cooldown, or publish.
+  const freshPassedRows = sortScreenRows(rows).filter((r) => {
+    const id = String(r?.Profile || '').trim().toUpperCase()
+    return appliedOutcomes.get(id)?.freshPassed === true
+  })
+
+  const autoFavorite = cond.favoriteMode === 'auto'
+  let qualityStateDirty = false
+  for (const row of freshPassedRows) {
+    const id = row.Profile.toUpperCase()
+    if (!labels[id]) {
+      labels[id] = formatDisplayLabel(row)
+    }
+    const finalLabel = labels[id]
+    if (autoFavorite) {
+      const item = byProfileId?.get?.(id)
+      if (item && !latestFavIds.has(id)) {
+        const savedNode = structuredClone(item.node)
+        delete savedNode['dialer-proxy']
+        savedNode.name = finalLabel
+        atomicWrite(
+          path.join(engineDir, 'favorites', `${sha256(finalLabel)}.json`),
+          JSON.stringify(savedNode, null, 2),
+        )
+        latestFavorites.push(savedNode)
+        latestFavIds.add(id)
+      }
+      clearPassCooldown(engineDir, id)
+      if (qualityStateAfter.entries[id]) {
+        qualityStateAfter.entries[id].favorite = true
+        qualityStateAfter.entries[id].displayName = finalLabel
+        qualityStateAfter.entries[id].cooldownUntil = undefined
+        qualityStateDirty = true
+      }
+    } else if (!latestFavIds.has(id)) {
+      rememberPassCooldown(engineDir, id, finalLabel, now)
+      if (qualityStateAfter.entries[id]) {
+        qualityStateAfter.entries[id].displayName = finalLabel
+        qualityStateDirty = true
+      }
+    }
+  }
+  atomicWrite(labelsFile, JSON.stringify(labels, null, 2))
+  if (qualityStateDirty) {
+    writeQualityState(engineDir, qualityStateAfter)
+  }
+
+  const { plan, publishExits, publishRefs, excludedFavoriteKeys } =
+    buildEnginePublishPlan({
+      latestFavorites,
+      passedRows: freshPassedRows,
+      byProfileId,
+      labels,
+      qualityState: qualityStateAfter,
+      conditions: cond,
+      now,
+      qualityLib,
+    })
+
+  const passedKeys = freshPassedRows.map((row) => {
+    const id = row.Profile.toUpperCase()
+    return sha256(labels[id] || formatDisplayLabel(row))
+  })
+
+  let published = 0
+  let publishSkipped = null
+  const hasCompletedScreening = Array.isArray(rows) && rows.length > 0
+  // A3-1: A completed screening round with an empty eligible plan (including
+  // `tested` with 0 passes) MUST invoke publish so inactive stale/rejected refs
+  // are removed from overlay while active exits remain protected.
+  const shouldPublish =
+    publishExits.length > 0 ||
+    hasCompletedScreening ||
+    (cond.publishMode !== 'tested' && excludedFavoriteKeys.size > 0)
+
+  if (shouldPublish && typeof onPublishExits === 'function') {
+    const pubOutcome = await onPublishExits({
+      baseline: publishBaseline,
+      refs: publishRefs,
+      exits: publishExits,
+      publishMode: cond.publishMode,
+      excludedFavoriteKeys,
+    })
+    if (pubOutcome && typeof pubOutcome === 'object') {
+      published = Number(pubOutcome.published || 0)
+      publishSkipped = pubOutcome.skipped || null
+    } else {
+      published = publishExits.length
+      publishSkipped = null
+    }
+  } else if (typeof verifyPublishBaseline === 'function') {
+    const baseCheck = verifyPublishBaseline(publishBaseline)
+    if (baseCheck && !baseCheck.valid) {
+      publishSkipped = baseCheck.reason || 'baseline_changed'
+    }
+  }
+
+  // Confirmed bad quality pruning AFTER publish settles cleanly (R-P2-03 + A2-2):
+  let pruned = 0
+  if (!publishSkipped) {
+    const protectedFiles =
+      typeof getReferencedCandidateFiles === 'function'
+        ? getReferencedCandidateFiles()
+        : new Set()
+    for (const row of rows || []) {
+      const id = String(row?.Profile || '').trim().toUpperCase()
+      if (!appliedOutcomes.get(id)?.freshPruneEligible) continue
+      if (latestFavIds.has(id)) continue
+      const item = byProfileId?.get?.(id)
+      if (
+        item &&
+        !protectedFiles.has(path.basename(item.fullPath)) &&
+        fs.existsSync(item.fullPath)
+      ) {
+        fs.rmSync(item.fullPath, { force: true })
+        pruned++
+      }
+    }
+  }
+
+  return {
+    plan,
+    freshPassedRows,
+    passedKeys,
+    published,
+    publishSkipped,
+    pruned,
+    excludedFavoriteKeys,
+    qualityState: qualityStateAfter,
+  }
 }
 
 /**
@@ -1329,128 +1705,19 @@ function createLineEngine({
     cond,
     signal,
   ) {
-    const row = {
-      Profile: node.name,
-      Status: 'Failed',
-      Front: frontName,
-      CheckedAt: new Date().toISOString(),
-    }
-    try {
-      const q = `?url=${encodeURIComponent(DELAY_URL)}&timeout=16000`
-      const delayRes = await mihomoApi(
-        bench.endpoint,
-        `/proxies/${encodeURIComponent(node.name)}/delay${q}`,
-        { timeout: 18000, signal },
-      )
-      row.DelayMs = delayRes.delay
-      await mihomoApi(
-        bench.endpoint,
-        `/proxies/${encodeURIComponent(slot.name)}`,
-        { method: 'PUT', body: { name: node.name }, signal },
-      )
-      const quality = JSON.parse(
-        await httpsDownloadViaProxy({
-          host: 'my.ippure.com',
-          reqPath: '/v1/info',
-          proxyPort: slot.port,
-          timeout: 12000,
-          maxBytes: 65536,
-          signal,
-        }),
-      )
-      if (
-        !net.isIP(quality.ip) ||
-        typeof quality.isResidential !== 'boolean' ||
-        !Number.isFinite(quality.fraudScore) ||
-        quality.fraudScore < 0 ||
-        quality.fraudScore > 100
-      ) {
-        throw new Error('IPPure 返回的数据不完整')
-      }
-      // Refresh DelayMs against google.co.jp once the tunnel is warmed up
-      try {
-        const warmQ = `?url=${encodeURIComponent(DELAY_URL)}&timeout=10000`
-        const warmRes = await mihomoApi(
-          bench.endpoint,
-          `/proxies/${encodeURIComponent(node.name)}/delay${warmQ}`,
-          { timeout: 12000, signal },
-        )
-        if (Number.isFinite(warmRes?.delay) && warmRes.delay > 0) {
-          row.DelayMs = warmRes.delay
-        }
-      } catch {
-        signal.throwIfAborted()
-      }
-      Object.assign(row, {
-        ExitIP: quality.ip,
-        FraudScore: quality.fraudScore,
-        Residential: quality.isResidential,
-        Country: quality.countryCode,
-        Region: quality.region,
-        City: quality.city,
-        ASN: quality.asn,
-        ASOrganization: quality.asOrganization,
-      })
-
-      const coreCheck = qualityLib.evaluateCoreQuality(
-        {
-          exitIp: row.ExitIP,
-          fraudScore: row.FraudScore,
-          residential: row.Residential,
-          delayMs: row.DelayMs,
-        },
-        { ...cond, minMbps: 0 },
-      )
-      if (coreCheck.verdict !== 'passed') {
-        row.Status = 'Filtered'
-        row.Detail = coreCheck.reasons.join(', ')
-        row._pruneEligible = coreCheck.pruneEligible
-        return row
-      }
-
-      // Enrich passed node location with ip-api.com lang=zh-CN (regionName + city)
-      const ipApiGeo = await lookupIpApiGeo(row.ExitIP, entryPort, signal)
-      if (ipApiGeo) {
-        if (ipApiGeo.countryCode) row.Country = ipApiGeo.countryCode
-        if (ipApiGeo.regionName) row.Region = ipApiGeo.regionName
-        if (ipApiGeo.city) row.City = ipApiGeo.city
-      }
-
-      const speedBytes =
-        Math.max(1, Math.min(64, Number(cond.speedTestMiB || 8))) * 1024 * 1024
-      const speedRes = JSON.parse(
-        await httpsDownloadViaProxy({
-          host: 'speed.cloudflare.com',
-          reqPath: `/__down?bytes=${speedBytes}`,
-          proxyPort: slot.port,
-          timeout: 27000,
-          maxBytes: speedBytes,
-          measure: true,
-          signal,
-        }),
-      )
-      row.Mbps = Math.round(speedRes.mbps * 100) / 100
-
-      const fullCheck = qualityLib.evaluateCoreQuality(
-        {
-          exitIp: row.ExitIP,
-          fraudScore: row.FraudScore,
-          residential: row.Residential,
-          speedMbps: row.Mbps,
-          delayMs: row.DelayMs,
-        },
-        cond,
-      )
-      row.Status = fullCheck.verdict === 'passed' ? 'Passed' : 'Filtered'
-      if (fullCheck.verdict !== 'passed') {
-        row.Detail = fullCheck.reasons.join(', ')
-        row._pruneEligible = fullCheck.pruneEligible
-      }
-    } catch (err) {
-      if (signal.aborted) throw err
-      row.Detail = err?.message || String(err)
-    }
-    return row
+    return screenCandidateWithDeps({
+      bench,
+      slot,
+      node,
+      frontName,
+      entryPort,
+      cond,
+      signal,
+      mihomoApiFn: mihomoApi,
+      httpsDownloadFn: httpsDownloadViaProxy,
+      lookupGeoFn: lookupIpApiGeo,
+      qualityLib,
+    })
   }
 
   async function startScreen({ skipDownload = false } = {}) {
@@ -1585,151 +1852,39 @@ function createLineEngine({
           saveReportRound(engineDir, rows)
         }
 
-        // Update stable-labels.json and pass cooldowns (measurement facts).
-        // Re-read fresh favorites right before building publish list so user
-        // favorite changes made during screening are respected.
-        const labels = readJsonSafe(labelsFile, {})
-        const passedRows = sortScreenRows(rows).filter(
-          (r) => r.Status === 'Passed',
-        )
-        const latestFavorites = readFavoriteNodes(engineDir)
-        const latestFavIds = new Set(
-          latestFavorites
-            .map((n) => resolveNodeIdentity(n, labels, qualityLib).identity)
-            .filter(Boolean),
-        )
-        const autoFavorite = cond.favoriteMode === 'auto'
-        for (const row of passedRows) {
-          const id = row.Profile.toUpperCase()
-          if (!labels[id]) {
-            labels[id] = formatDisplayLabel(row)
-          }
-          const finalLabel = labels[id]
-          if (autoFavorite) {
-            // Auto mode: immediately append passed line to favorites and clear any freeze cooldown
-            const item = byProfileId.get(id)
-            if (item && !latestFavIds.has(id)) {
-              const savedNode = structuredClone(item.node)
-              delete savedNode['dialer-proxy']
-              savedNode.name = finalLabel
-              atomicWrite(
-                path.join(engineDir, 'favorites', `${sha256(finalLabel)}.json`),
-                JSON.stringify(savedNode, null, 2),
-              )
-              latestFavorites.push(savedNode)
-              latestFavIds.add(id)
-            }
-            clearPassCooldown(engineDir, id)
-          } else if (!latestFavIds.has(id)) {
-            // Manual mode (default): freeze passed non-favorites for 30 days until manually favorited
-            rememberPassCooldown(engineDir, id, finalLabel)
-          }
-        }
-        atomicWrite(labelsFile, JSON.stringify(labels, null, 2))
-
-        // Persist ALL screening evidence (Passed / Filtered / incomplete Failed)
-        // into `quality-state.json` before building the unified publish plan (A1 + A2).
-        const screenFinishedAt = Date.now()
-        const { state: qualityStateAfter } = syncScreeningQualityState({
+        const settled = await settleScreeningRound({
           engineDir,
           rows,
-          labels,
-          favoriteIds: latestFavIds,
+          byProfileId,
           conditions: cond,
-          now: screenFinishedAt,
+          publishBaseline,
+          onPublishExits,
+          verifyPublishBaseline,
+          getReferencedCandidateFiles,
+          now: Date.now(),
           qualityLib,
         })
-
-        // Build publishable exit nodes & lightweight non-secret refs using the
-        // EXACT shared `qualityLib.selectPublishPlan` (A3 / P1-08):
-        // - Independent favorite quota (all eligible favorites + up to publishLimit new passes)
-        // - Option 1: confirmed-bad favorites exit the publish set while favorite JSON stays intact
-        const { publishExits, publishRefs, excludedFavoriteKeys } =
-          buildEnginePublishPlan({
-            latestFavorites,
-            passedRows,
-            byProfileId,
-            labels,
-            qualityState: qualityStateAfter,
-            conditions: cond,
-            now: screenFinishedAt,
-            qualityLib,
-          })
-
-        const passedKeys = passedRows.map((row) => {
-          const id = row.Profile.toUpperCase()
-          return sha256(labels[id] || formatDisplayLabel(row))
-        })
-        screenState.passedKeys = passedKeys
-
-        // Stage & commit publish FIRST; only prune confirmed-bad cache files AFTER publish settles.
-        const shouldPublish =
-          publishExits.length > 0 ||
-          (cond.publishMode !== 'tested' && excludedFavoriteKeys.size > 0)
-        if (shouldPublish && typeof onPublishExits === 'function') {
-          const pubOutcome = await onPublishExits({
-            baseline: publishBaseline,
-            refs: publishRefs,
-            exits: publishExits,
-            publishMode: cond.publishMode,
-            excludedFavoriteKeys,
-          })
-          if (pubOutcome && typeof pubOutcome === 'object') {
-            screenState.published = Number(pubOutcome.published || 0)
-            screenState.publishSkipped = pubOutcome.skipped || null
-          } else {
-            screenState.published = publishExits.length
-            screenState.publishSkipped = null
-          }
-        } else if (typeof verifyPublishBaseline === 'function') {
-          // R-P2-03: Even on 0-pass rounds with no publish callback, check baseline
-          // independently before pruning confirmed-bad candidates.
-          const baseCheck = verifyPublishBaseline(publishBaseline)
-          if (baseCheck && !baseCheck.valid) {
-            screenState.publishSkipped = baseCheck.reason || 'baseline_changed'
-          }
-        }
-
-        // Confirmed bad quality pruning AFTER publish settles cleanly (R-P2-03):
-        // Skip cache deletion if publish was skipped due to stale profile/base edit.
-        let pruned = 0
-        if (!screenState.publishSkipped) {
-          const protectedFiles =
-            typeof getReferencedCandidateFiles === 'function'
-              ? getReferencedCandidateFiles()
-              : new Set()
-          for (const row of rows) {
-            if (!row._pruneEligible) continue
-            const id = row.Profile.toUpperCase()
-            if (latestFavIds.has(id)) continue
-            const item = byProfileId.get(id)
-            if (
-              item &&
-              !protectedFiles.has(path.basename(item.fullPath)) &&
-              fs.existsSync(item.fullPath)
-            ) {
-              fs.rmSync(item.fullPath, { force: true })
-              pruned++
-            }
-          }
-        }
-        screenState.pruned = pruned
+        screenState.passed = settled.freshPassedRows.length
+        screenState.passedKeys = settled.passedKeys
+        screenState.published = settled.published
+        screenState.publishSkipped = settled.publishSkipped
+        screenState.pruned = settled.pruned
 
         screenState.lastAt = Date.now()
         atomicWrite(
           lastScreenFile,
           JSON.stringify({
             lastAt: screenState.lastAt,
-            passed: passedRows.length,
-            pruned,
+            passed: settled.freshPassedRows.length,
+            pruned: settled.pruned,
             published: screenState.published,
             publishSkipped: screenState.publishSkipped,
-            passedKeys,
+            passedKeys: settled.passedKeys,
           }),
         )
         writeLog(
           'INFO',
-          `Built-in screen finished: tested=${rows.length}, passed=${passedRows.length}, pruned=${pruned}, published=${screenState.published}`,
+          `Built-in screen finished: tested=${rows.length}, passed=${settled.freshPassedRows.length}, pruned=${settled.pruned}, published=${screenState.published}`,
         )
       } catch (err) {
         if (!signal.aborted) {
@@ -2074,5 +2229,8 @@ module.exports = {
   syncScreeningQualityState,
   planScreeningCandidates,
   getExcludedFavoriteKeysFromQualityState,
+  readExcludedFavoriteKeysForEngine,
   buildEnginePublishPlan,
+  screenCandidateWithDeps,
+  settleScreeningRound,
 }

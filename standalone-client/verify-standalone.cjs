@@ -16,7 +16,10 @@ const {
   buildEnginePublishPlan,
   combinePatrolObservation,
   planScreeningCandidates,
+  readExcludedFavoriteKeysForEngine,
   readQualityState,
+  screenCandidateWithDeps,
+  settleScreeningRound,
   syncPatrolQualityState,
   syncScreeningQualityState,
 } = require('./runtime/line-engine.cjs')
@@ -2201,6 +2204,645 @@ const yaml = require('js-yaml')
     )
     console.log(
       '[PASS] Batch A (A1/A2/A3) Node engine & Option 1 publisher parity verified (quality-state.json persistence across restarts, 13+12=25/13/12 publish modes, Option 1 bad-favorite exclusion + active protection).',
+    )
+
+    // Round 9 Codex Batch A follow-up verification (A2-1, A2-2, A3-1, A1-1, A3-2, A3-3):
+    // 1. A2-1: Real `screenCandidateWithDeps` -> `syncScreeningQualityState` -> disk reload -> `planScreeningCandidates`
+    const a21Dir = path.join(tmpRoot, 'round9-a21')
+    fs.mkdirSync(path.join(a21Dir, 'profiles'), { recursive: true })
+    fs.mkdirSync(path.join(a21Dir, 'retest-cooldown'), { recursive: true })
+    const a21Cond = {
+      ...qualityLib.createDefaultScreeningConditions(),
+      minMbps: 0,
+      publishMode: 'tested',
+      publishLimit: 12,
+    }
+    const a21Id1 = 'OVPN TCP 198.51.130.1:1194 A2100001'
+    const a21Node1 = {
+      name: a21Id1,
+      type: 'openvpn',
+      server: '198.51.130.1',
+      port: 1194,
+      proto: 'tcp',
+    }
+    // Baseline: IP1 passed and cooled down
+    syncScreeningQualityState({
+      engineDir: a21Dir,
+      rows: [
+        {
+          Profile: a21Id1,
+          Status: 'Passed',
+          ExitIP: '203.0.113.11',
+          FraudScore: 2,
+          Residential: true,
+          Mbps: 50,
+          DelayMs: 80,
+          CheckedAt: new Date(tBatch).toISOString(),
+        },
+      ],
+      favoriteIds: new Set(),
+      conditions: a21Cond,
+      now: tBatch,
+      qualityLib,
+    })
+    // (a) IPPure returns valid IP2 but missing fraudScore -> row must retain ExitIP=IP2 and invalidate IP1!
+    const incompleteIp2Row = await screenCandidateWithDeps({
+      bench: { endpoint: { port: 1 } },
+      slot: { name: 'Probe-0', port: 2 },
+      node: a21Node1,
+      frontName: 'HK-01',
+      entryPort: 3,
+      cond: a21Cond,
+      signal: new AbortController().signal,
+      mihomoApiFn: async () => ({ delay: 90 }),
+      httpsDownloadFn: async ({ host }) => {
+        if (host === 'my.ippure.com') {
+          return JSON.stringify({ ip: '203.0.113.22', isResidential: true })
+        }
+        throw new Error('unexpected host')
+      },
+      nowFn: () => tBatch + 10_000,
+      qualityLib,
+    })
+    assert.equal(incompleteIp2Row.Status, 'Failed')
+    assert.equal(incompleteIp2Row.ExitIP, '203.0.113.22')
+    syncScreeningQualityState({
+      engineDir: a21Dir,
+      rows: [incompleteIp2Row],
+      favoriteIds: new Set(),
+      conditions: a21Cond,
+      now: tBatch + 10_000,
+      qualityLib,
+    })
+    const a21StateAfterIp2 = readQualityState(a21Dir)
+    assert.equal(a21StateAfterIp2.entries[a21Id1].currentExitIp, '203.0.113.22')
+    assert.equal(
+      a21StateAfterIp2.entries[a21Id1].quality.status,
+      'invalidated_by_ip_change',
+      'A2-1: IP2 partial IPPure reply must immediately invalidate IP1 score',
+    )
+    assert.equal(
+      planScreeningCandidates({
+        cached: [{ node: a21Node1, fullPath: path.join(a21Dir, 'profiles', 'n1.ovpn') }],
+        favoriteIds: new Set(),
+        cooldowns: new Set([a21Id1]),
+        qualityState: a21StateAfterIp2,
+        now: tBatch + 15_000,
+        qualityLib,
+      }).toTest.length,
+      1,
+    )
+
+    // (b) IPPure succeeds, Cloudflare download speed test times out, minMbps=0 -> MUST NOT pass or enter cooldown!
+    const a21Id2 = 'OVPN TCP 198.51.130.2:1194 A2100002'
+    const a21Node2 = {
+      name: a21Id2,
+      type: 'openvpn',
+      server: '198.51.130.2',
+      port: 1194,
+      proto: 'tcp',
+    }
+    const speedTimeoutRow = await screenCandidateWithDeps({
+      bench: { endpoint: { port: 1 } },
+      slot: { name: 'Probe-0', port: 2 },
+      node: a21Node2,
+      frontName: 'HK-01',
+      entryPort: 3,
+      cond: a21Cond,
+      signal: new AbortController().signal,
+      mihomoApiFn: async () => ({ delay: 85 }),
+      httpsDownloadFn: async ({ host }) => {
+        if (host === 'my.ippure.com') {
+          return JSON.stringify({
+            ip: '203.0.113.33',
+            isResidential: true,
+            fraudScore: 1,
+            countryCode: 'JP',
+          })
+        }
+        throw new Error('Speed download timed out')
+      },
+      nowFn: () => tBatch + 20_000,
+      qualityLib,
+    })
+    assert.equal(speedTimeoutRow.Status, 'Failed')
+    syncScreeningQualityState({
+      engineDir: a21Dir,
+      rows: [speedTimeoutRow],
+      favoriteIds: new Set(),
+      conditions: a21Cond,
+      now: tBatch + 20_000,
+      qualityLib,
+    })
+    const a21StateAfterTimeout = readQualityState(a21Dir)
+    assert.notEqual(
+      a21StateAfterTimeout.entries[a21Id2].quality.status,
+      'passed',
+      'A2-1: Speed-test Failed row must NEVER be promoted to passed at minMbps=0',
+    )
+    assert.equal(
+      qualityLib.shouldSkipForCooldown(
+        a21StateAfterTimeout.entries[a21Id2],
+        tBatch + 25_000,
+      ),
+      false,
+    )
+    assert.equal(
+      planScreeningCandidates({
+        cached: [{ node: a21Node2, fullPath: path.join(a21Dir, 'profiles', 'n2.ovpn') }],
+        favoriteIds: new Set(),
+        cooldowns: new Set(),
+        qualityState: a21StateAfterTimeout,
+        now: tBatch + 25_000,
+        qualityLib,
+      }).toTest.length,
+      1,
+    )
+
+    // (c) Complete success control passes and enters cooldown
+    const completePassRow = await screenCandidateWithDeps({
+      bench: { endpoint: { port: 1 } },
+      slot: { name: 'Probe-0', port: 2 },
+      node: a21Node2,
+      frontName: 'HK-01',
+      entryPort: 3,
+      cond: a21Cond,
+      signal: new AbortController().signal,
+      mihomoApiFn: async () => ({ delay: 82 }),
+      httpsDownloadFn: async ({ host }) => {
+        if (host === 'my.ippure.com') {
+          return JSON.stringify({
+            ip: '203.0.113.33',
+            isResidential: true,
+            fraudScore: 1,
+            countryCode: 'JP',
+          })
+        }
+        return JSON.stringify({ mbps: 42.5 })
+      },
+      nowFn: () => tBatch + 30_000,
+      qualityLib,
+    })
+    assert.equal(completePassRow.Status, 'Passed')
+    syncScreeningQualityState({
+      engineDir: a21Dir,
+      rows: [completePassRow],
+      favoriteIds: new Set(),
+      conditions: a21Cond,
+      now: tBatch + 30_000,
+      qualityLib,
+    })
+    assert.equal(
+      qualityLib.shouldSkipForCooldown(
+        readQualityState(a21Dir).entries[a21Id2],
+        tBatch + 35_000,
+      ),
+      true,
+    )
+
+    // 2. A2-2: t1 IP1 pass -> t3 patrol IP2 -> late t2 IP1 pass via settleScreeningRound must NOT publish/cooldown/overwrite
+    const a22Dir = path.join(tmpRoot, 'round9-a22')
+    fs.mkdirSync(path.join(a22Dir, 'profiles'), { recursive: true })
+    const a22Id = 'OVPN TCP 198.51.131.1:1194 A2200001'
+    const a22Label = 'OVPN TCP | 60.0 Mbps / 80 ms | 住宅·风险1 | JP Tokyo | 203.0.113.41 | A2200001'
+    fs.writeFileSync(
+      path.join(a22Dir, 'stable-labels.json'),
+      JSON.stringify({ [a22Id]: a22Label }),
+      'utf8',
+    )
+    syncScreeningQualityState({
+      engineDir: a22Dir,
+      rows: [
+        {
+          Profile: a22Id,
+          Status: 'Passed',
+          ExitIP: '203.0.113.41',
+          FraudScore: 1,
+          Residential: true,
+          Mbps: 60,
+          DelayMs: 80,
+          CheckedAt: new Date(tBatch).toISOString(),
+        },
+      ],
+      labels: { [a22Id]: a22Label },
+      favoriteIds: new Set(),
+      conditions: a21Cond,
+      now: tBatch,
+      qualityLib,
+    })
+    syncPatrolQualityState({
+      engineDir: a22Dir,
+      nodes: [
+        {
+          name: a22Label,
+          type: 'openvpn',
+          server: '198.51.131.1',
+          port: 1194,
+          proto: 'tcp',
+        },
+      ],
+      rows: [{ key: sha256Text(a22Label), state: 'ok', ip: '203.0.113.42', ms: 85 }],
+      labels: { [a22Id]: a22Label },
+      favoriteIds: new Set(),
+      now: tBatch + 20_000,
+      qualityLib,
+    })
+    const staleSettled = await settleScreeningRound({
+      engineDir: a22Dir,
+      rows: [
+        {
+          Profile: a22Id,
+          Status: 'Passed',
+          ExitIP: '203.0.113.41',
+          FraudScore: 1,
+          Residential: true,
+          Mbps: 62,
+          DelayMs: 78,
+          CheckedAt: new Date(tBatch + 10_000).toISOString(), // t2 < t3
+        },
+      ],
+      byProfileId: new Map(),
+      conditions: { ...a21Cond, publishMode: 'tested', favoriteMode: 'manual' },
+      publishBaseline: null,
+      onPublishExits: async ({ refs }) => ({ ok: true, published: refs.length, skipped: null }),
+      now: tBatch + 25_000,
+      qualityLib,
+    })
+    assert.equal(staleSettled.freshPassedRows.length, 0, 'Late t2 screening must not count as freshPassed')
+    assert.equal(
+      readQualityState(a22Dir).entries[a22Id].currentExitIp,
+      '203.0.113.42',
+    )
+    assert.equal(
+      readQualityState(a22Dir).entries[a22Id].quality.status,
+      'invalidated_by_ip_change',
+    )
+    assert.equal(
+      fs.existsSync(
+        path.join(a22Dir, 'retest-cooldown', `${sha256Text(a22Id)}.json`),
+      ),
+      false,
+      'Late t2 screening must not write cooldown file',
+    )
+
+    // 3. A3-1: Unified Option 1 across ALL publish/favorite entry points:
+    //    (a) tested mode valid round with 0 passes empties inactive old ref;
+    //    (b) unfavorite -> re-favorite rejected node saves disk file but returns synced=false, skipped='quality_rejected';
+    //    (c) active rejected favorite protected while active, then immediately removed by cleanupRetiredUnlocked when user leaves it!
+    const a31Dir = path.join(tmpRoot, 'round9-a31')
+    fs.mkdirSync(path.join(a31Dir, 'favorites'), { recursive: true })
+    const a31Id = 'OVPN TCP 198.51.132.1:1194 A3100001'
+    const a31Name = 'OVPN TCP | 50.0 Mbps | JP Tokyo | 203.0.113.61 | A3100001'
+    const a31Key = sha256Text(a31Name)
+    const a31FavNode = {
+      name: a31Name,
+      type: 'openvpn',
+      server: '198.51.132.1',
+      port: 1194,
+      proto: 'tcp',
+    }
+    fs.writeFileSync(
+      path.join(a31Dir, 'stable-labels.json'),
+      JSON.stringify({ [a31Id]: a31Name }),
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(a31Dir, 'favorites', `${a31Key}.json`),
+      JSON.stringify(a31FavNode, null, 2),
+      'utf8',
+    )
+    let activeProtectedList = []
+    const a31Pub = createProfilePublisher({
+      engineDir: a31Dir,
+      composerLib: {
+        composeChainProfile: (b) => ({ yaml: yaml.dump(b) }),
+        parseProfileYaml: (t) => yaml.load(t),
+      },
+      getCurrentUid: () => 'p-a31',
+      readBaseProfileYaml: () => 'proxies: []\n',
+      getProtectedActiveNodeNames: async () => activeProtectedList,
+      getExcludedFavoriteKeys: () =>
+        readExcludedFavoriteKeysForEngine(a31Dir, qualityLib),
+      reloadCoreConfig: async () => {},
+    })
+    // Seed initial overlay with the favorite
+    await a31Pub.publishOverlay({
+      baseline: a31Pub.captureBaseline(),
+      refs: [{ name: a31Name, sourceKind: 'favorite', refKey: a31Key }],
+      mergeLatestFavorites: false,
+    })
+    assert.equal(a31Pub.getRefsForProfile('p-a31').length, 1)
+
+    // (a) tested mode valid round rejects the favorite & has 0 passes -> overlay MUST be emptied!
+    let testedPublishCalls = 0
+    const testedEmptySettle = await settleScreeningRound({
+      engineDir: a31Dir,
+      rows: [
+        {
+          Profile: a31Id,
+          Status: 'Filtered',
+          ExitIP: '203.0.113.61',
+          FraudScore: 88,
+          Residential: false,
+          CheckedAt: new Date(tBatch + 10_000).toISOString(),
+        },
+      ],
+      byProfileId: new Map(),
+      conditions: { ...a21Cond, publishMode: 'tested', publishLimit: 12 },
+      publishBaseline: a31Pub.captureBaseline(),
+      onPublishExits: async ({ baseline, refs, publishMode, excludedFavoriteKeys }) => {
+        testedPublishCalls++
+        return a31Pub.publishOverlay({
+          baseline,
+          refs,
+          publishMode,
+          excludedFavoriteKeys,
+        })
+      },
+      now: tBatch + 10_000,
+      qualityLib,
+    })
+    assert.equal(testedPublishCalls, 1, 'A3-1: tested mode valid 0-pass round must invoke publish')
+    assert.equal(testedEmptySettle.published, 0)
+    assert.equal(a31Pub.getRefsForProfile('p-a31').length, 0, 'A3-1: inactive stale ref must be removed in tested mode')
+    assert.equal(
+      fs.existsSync(path.join(a31Dir, 'favorites', `${a31Key}.json`)),
+      true,
+      'Favorite disk file stays preserved',
+    )
+
+    // (b) Unfavorite -> manual re-favorite of rejected node must save disk file WITHOUT syncing to overlay!
+    await a31Pub.retireFavoriteFromOverlay({ refKey: a31Key, targetUid: 'p-a31' })
+    const reFavRes = await a31Pub.addFavoriteAtomic({
+      refKey: a31Key,
+      node: a31FavNode,
+      ref: { name: a31Name, sourceKind: 'favorite', refKey: a31Key },
+      targetUid: 'p-a31',
+    })
+    assert.equal(reFavRes.ok, true)
+    assert.equal(reFavRes.synced, false)
+    assert.equal(reFavRes.skipped, 'quality_rejected')
+    assert.equal(a31Pub.getRefsForProfile('p-a31').length, 0)
+    assert.equal(
+      fs.existsSync(path.join(a31Dir, 'favorites', `${a31Key}.json`)),
+      true,
+    )
+
+    // (c) Active protected rejected favorite stays while active, then cleanupRetiredUnlocked drops it once user leaves!
+    // Temporarily simulate it was already in overlay when it became rejected while active
+    const a31ActivePub = createProfilePublisher({
+      engineDir: a31Dir,
+      composerLib: {
+        composeChainProfile: (b) => ({ yaml: yaml.dump(b) }),
+        parseProfileYaml: (t) => yaml.load(t),
+      },
+      getCurrentUid: () => 'p-a31-act',
+      readBaseProfileYaml: () => 'proxies: []\n',
+      getProtectedActiveNodeNames: async () => activeProtectedList,
+      getExcludedFavoriteKeys: () =>
+        readExcludedFavoriteKeysForEngine(a31Dir, qualityLib),
+      reloadCoreConfig: async () => {},
+    })
+    // First put it in manifest before rejection (by writing directly via a pass, then rejecting)
+    syncScreeningQualityState({
+      engineDir: a31Dir,
+      rows: [
+        {
+          Profile: a31Id,
+          Status: 'Passed',
+          ExitIP: '203.0.113.61',
+          FraudScore: 1,
+          Residential: true,
+          Mbps: 50,
+          DelayMs: 80,
+          CheckedAt: new Date(tBatch + 20_000).toISOString(),
+        },
+      ],
+      labels: { [a31Id]: a31Name },
+      favoriteIds: new Set([a31Id]),
+      conditions: a21Cond,
+      now: tBatch + 20_000,
+      qualityLib,
+    })
+    await a31ActivePub.publishOverlay({
+      baseline: a31ActivePub.captureBaseline(),
+      refs: [{ name: a31Name, sourceKind: 'favorite', refKey: a31Key }],
+      mergeLatestFavorites: false,
+    })
+    assert.equal(a31ActivePub.getRefsForProfile('p-a31-act').length, 1)
+    // User is actively using it when it becomes rejected
+    activeProtectedList = [a31Name]
+    syncScreeningQualityState({
+      engineDir: a31Dir,
+      rows: [
+        {
+          Profile: a31Id,
+          Status: 'Filtered',
+          ExitIP: '203.0.113.61',
+          FraudScore: 95,
+          Residential: false,
+          CheckedAt: new Date(tBatch + 30_000).toISOString(),
+        },
+      ],
+      labels: { [a31Id]: a31Name },
+      favoriteIds: new Set([a31Id]),
+      conditions: a21Cond,
+      now: tBatch + 30_000,
+      qualityLib,
+    })
+    await a31ActivePub.publishOverlay({
+      baseline: a31ActivePub.captureBaseline(),
+      refs: [],
+      publishMode: 'favorites',
+      mergeLatestFavorites: true,
+    })
+    assert.deepEqual(
+      a31ActivePub.getRefsForProfile('p-a31-act').map((r) => r.name),
+      [a31Name],
+      'Active rejected favorite must stay protected while in use',
+    )
+    // Now user switches away -> cleanupRetiredUnlocked must immediately drop the rejected ref while keeping favorite file!
+    activeProtectedList = []
+    const cleanOutcome = await a31ActivePub.cleanupRetiredUnlocked('p-a31-act')
+    assert.equal(cleanOutcome.cleaned, 1)
+    assert.equal(a31ActivePub.getRefsForProfile('p-a31-act').length, 0)
+    assert.equal(
+      fs.existsSync(path.join(a31Dir, 'favorites', `${a31Key}.json`)),
+      true,
+      'User favorite file on disk must remain intact after leaving active rejected exit',
+    )
+
+    // 4. A3-3: EXACT cross-end ordered identity parity between frontend
+    //    (loadArchive -> entriesFromArchive -> selectPublishPlan) and Node engine
+    //    (syncScreeningQualityState -> buildEnginePublishPlan) under IDENTICAL tied scores!
+    const nodeModule = require('node:module')
+    if (typeof nodeModule.registerHooks === 'function') {
+      const srcRoot = path.resolve(__dirname, '..', 'src')
+      nodeModule.registerHooks({
+        resolve(specifier, context, nextResolve) {
+          if (specifier.startsWith('@/')) {
+            const rel = specifier.slice(2)
+            const candidate = path.join(srcRoot, `${rel}.ts`)
+            if (fs.existsSync(candidate)) {
+              return nextResolve(pathToFileURL(candidate).href, context)
+            }
+          }
+          return nextResolve(specifier, context)
+        },
+      })
+    }
+    const lineArchiveMod = await import(
+      pathToFileURL(
+        path.resolve(__dirname, '..', 'src', 'services', 'line-archive.ts'),
+      ).href
+    )
+    const parityDir = path.join(tmpRoot, 'round9-a33-parity')
+    fs.mkdirSync(path.join(parityDir, 'favorites'), { recursive: true })
+    fs.mkdirSync(path.join(parityDir, 'profiles'), { recursive: true })
+    const parityLabels = {}
+    const parityFavNodes = []
+    const parityFavIds = new Set()
+    const parityByProfileId = new Map()
+    const parityRows = []
+    const parityNewRows = []
+    const parityVirtualFiles = new Map()
+    const parityCsvLines = [
+      '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+    ]
+
+    // 13 tied favorites + 15 tied newly passed non-favorites (ALL same risk=2, speed=50, delay=90!)
+    for (let i = 1; i <= 13; i++) {
+      const digest8 = `FA0000${String(i).padStart(2, '0')}`
+      const id = `OVPN TCP 198.51.140.${i}:1194 ${digest8}`
+      const label = `OVPN TCP | 50.0 Mbps / 90 ms | 住宅·风险2 | JP Tokyo | 203.0.115.${i} | ${digest8}`
+      parityLabels[id] = label
+      parityFavIds.add(id)
+      const favNode = {
+        name: label,
+        type: 'openvpn',
+        server: `198.51.140.${i}`,
+        port: 1194,
+        proto: 'tcp',
+      }
+      parityFavNodes.push(favNode)
+      const hash = sha256Text(label)
+      fs.writeFileSync(
+        path.join(parityDir, 'favorites', `${hash}.json`),
+        JSON.stringify(favNode, null, 2),
+        'utf8',
+      )
+      parityVirtualFiles.set(`favorites/${hash}.json`, async () => '')
+      const row = {
+        Profile: id,
+        Status: 'Passed',
+        ExitIP: `203.0.115.${i}`,
+        FraudScore: 2,
+        Residential: true,
+        Mbps: 50,
+        DelayMs: 90,
+        CheckedAt: '2026-12-22T08:00:00Z',
+      }
+      parityRows.push(row)
+      parityCsvLines.push(
+        `"${id}","Passed","203.0.115.${i}","2","true","50","90","JP","Tokyo","Minato","2026-12-22T08:00:00Z",""`,
+      )
+    }
+    for (let i = 1; i <= 15; i++) {
+      const digest8 = `EE0000${String(i).padStart(2, '0')}`
+      const id = `OVPN TCP 198.51.141.${i}:1194 ${digest8}`
+      const label = `OVPN TCP | 50.0 Mbps / 90 ms | 住宅·风险2 | JP Osaka | 203.0.116.${i} | ${digest8}`
+      parityLabels[id] = label
+      const fileName = `198.51.141.${i}-1194-tcp-client-${digest8}00000000.ovpn`
+      const fullPath = path.join(parityDir, 'profiles', fileName)
+      fs.writeFileSync(
+        fullPath,
+        fakeOvpn
+          .replace('proto tcp', 'proto tcp-client')
+          .replace('198.51.100.42', `198.51.141.${i}`),
+        'utf8',
+      )
+      parityByProfileId.set(id, {
+        node: {
+          name: id,
+          type: 'openvpn',
+          server: `198.51.141.${i}`,
+          port: 1194,
+          proto: 'tcp',
+        },
+        fullPath,
+      })
+      const row = {
+        Profile: id,
+        Status: 'Passed',
+        ExitIP: `203.0.116.${i}`,
+        FraudScore: 2,
+        Residential: true,
+        Mbps: 50,
+        DelayMs: 90,
+        CheckedAt: '2026-12-22T08:00:00Z',
+      }
+      parityRows.push(row)
+      parityNewRows.push(row)
+      parityCsvLines.push(
+        `"${id}","Passed","203.0.116.${i}","2","true","50","90","JP","Osaka","Osaka","2026-12-22T08:00:00Z",""`,
+      )
+    }
+    parityVirtualFiles.set(
+      'stable-labels.json',
+      async () => JSON.stringify(parityLabels),
+    )
+    parityVirtualFiles.set(
+      'reports/2026-12-22_08-00-00_abcdef/results.csv',
+      async () => parityCsvLines.join('\r\n'),
+    )
+    syncScreeningQualityState({
+      engineDir: parityDir,
+      rows: parityRows,
+      labels: parityLabels,
+      favoriteIds: parityFavIds,
+      conditions: batchACond,
+      now: Date.parse('2026-12-22T08:00:00Z'),
+      qualityLib,
+    })
+    const parityArchive = await lineArchiveMod.loadArchive(
+      async () => parityVirtualFiles,
+    )
+    const parityFrontendEntries = qualityLib.entriesFromArchive(
+      parityArchive,
+      batchACond,
+    )
+    const parityRoundPassedIds = parityArchive.lines
+      .filter((l) => l.inLatestTaskRound === true)
+      .map((l) => (l.profileId || l.key).trim().toUpperCase())
+    const parityQualityState = readQualityState(parityDir)
+
+    for (const mode of ['combined', 'favorites', 'tested']) {
+      const modeCond = { ...batchACond, publishMode: mode, publishLimit: 12 }
+      const frontendIds = qualityLib
+        .selectPublishPlan({
+          entries: parityFrontendEntries,
+          conditions: modeCond,
+          currentRoundPassedIds: parityRoundPassedIds,
+        })
+        .selected.map((e) => e.identity)
+      const engineIds = buildEnginePublishPlan({
+        latestFavorites: parityFavNodes,
+        passedRows: parityRows,
+        byProfileId: parityByProfileId,
+        labels: parityLabels,
+        qualityState: parityQualityState,
+        conditions: modeCond,
+        now: Date.parse('2026-12-22T08:00:00Z'),
+        qualityLib,
+      }).plan.selected.map((e) => e.identity)
+      assert.deepEqual(
+        frontendIds,
+        engineIds,
+        `A3-3: Frontend and Node engine MUST select identical ordered identities under tied scores for mode=${mode}`,
+      )
+    }
+    console.log(
+      '[PASS] Round 9 Batch A follow-up matrix (A2-1 partial IP2 invalidation & speed-timeout no-pass, A2-2 t1/t3/t2 late-screening guard, A3-1 tested-mode empty replace + re-favorite quality_rejected + active-exit leave cleanup, A3-3 exact frontend-vs-engine ordered identity parity under tied scores) verified.',
     )
 
     console.log(

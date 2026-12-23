@@ -61,11 +61,17 @@ export interface QualityNodeEntry {
   recheckReason?: RecheckReason
   inLatestRound?: boolean
   lastCheckedAt?: number
+  /** Latest timestamp when `currentExitIp` was observed (patrol or screening). */
+  ipObservedAt?: number
+  /** Latest timestamp when `liveStatus` / connectivity state was observed. */
+  liveObservedAt?: number
   lastLatencyMs?: number | null
   currentExitIp?: string
   exitHistory: ExitIpObservation[]
   quality: QualityAssessment
   lastPassed?: QualityAssessment
+  /** Last decisive core quality verdict (`passed` | `rejected`), retained across IP invalidation. */
+  lastDecisiveStatus?: 'passed' | 'rejected'
   cooldownUntil?: number
 }
 
@@ -76,6 +82,13 @@ export interface ScreeningMeasurement {
   residential?: boolean | string | null
   speedMbps?: number | null
   delayMs?: number | null
+  /**
+   * True when the screening workflow failed/aborted (e.g. `Status === 'Failed'`,
+   * speed-test timeout, or partial IPPure error). Failed attempts may contribute
+   * an IP observation and invalidate an older IP's score, but can NEVER create a
+   * new `passed` verdict or cooldown.
+   */
+  stepFailed?: boolean
 }
 
 export interface QualityVerdict {
@@ -345,6 +358,9 @@ export function evaluateCoreQuality(
   const score = parseFraudScore(measurement.fraudScore)
   const residential = parseResidentialFlag(measurement.residential)
 
+  if (measurement.stepFailed) {
+    reasons.push('screening_step_failed')
+  }
   // Missing, unreadable, or out-of-range measurements are never grounds for pruning.
   if (!exitIp) reasons.push('missing_exit_ip')
   if (!Number.isFinite(score) || score < 0 || score > 100) {
@@ -449,10 +465,57 @@ export function createQualityEntry(params: {
 function latestAuthoritativeTimestamp(entry: QualityNodeEntry): number {
   return Math.max(
     typeof entry.lastCheckedAt === 'number' ? entry.lastCheckedAt : -Infinity,
+    typeof entry.ipObservedAt === 'number' ? entry.ipObservedAt : -Infinity,
+    typeof entry.liveObservedAt === 'number' ? entry.liveObservedAt : -Infinity,
     typeof entry.quality.measuredAt === 'number'
       ? entry.quality.measuredAt
       : -Infinity,
   )
+}
+
+function effectiveIpTimestamp(entry: QualityNodeEntry): number {
+  return Math.max(
+    typeof entry.ipObservedAt === 'number' ? entry.ipObservedAt : -Infinity,
+    typeof entry.quality.measuredAt === 'number'
+      ? entry.quality.measuredAt
+      : -Infinity,
+  )
+}
+
+function effectiveLiveTimestamp(entry: QualityNodeEntry): number {
+  return Math.max(
+    typeof entry.liveObservedAt === 'number' ? entry.liveObservedAt : -Infinity,
+    typeof entry.lastCheckedAt === 'number' ? entry.lastCheckedAt : -Infinity,
+    typeof entry.quality.measuredAt === 'number'
+      ? entry.quality.measuredAt
+      : -Infinity,
+  )
+}
+
+function inferLastDecisiveStatus(
+  entry: QualityNodeEntry,
+): 'passed' | 'rejected' | undefined {
+  if (entry.quality.status === 'passed') return 'passed'
+  if (entry.quality.status === 'rejected') return 'rejected'
+  return entry.lastDecisiveStatus
+}
+
+/**
+ * Option 1 unified publish-eligibility check (A3-1):
+ * A node is excluded as confirmed-bad if its current quality status is
+ * `rejected` OR if it was `rejected` prior to IP invalidation and has not yet
+ * passed a complete re-screening (patrol IP drift alone can never rehabilitate
+ * a confirmed-bad favorite).
+ */
+export function isRejectedForPublish(entry: QualityNodeEntry): boolean {
+  if (entry.quality.status === 'rejected') return true
+  if (
+    entry.quality.status === 'invalidated_by_ip_change' &&
+    entry.lastDecisiveStatus === 'rejected'
+  ) {
+    return true
+  }
+  return false
 }
 
 export function recordPatrolOutcome(
@@ -486,7 +549,8 @@ export function recordPatrolOutcome(
     return next
   }
 
-  next.lastCheckedAt = now
+  next.lastCheckedAt = Math.max(next.lastCheckedAt ?? -Infinity, now)
+  next.liveObservedAt = now
 
   if (outcome.state !== 'ok') {
     // Transient outage, timeout, or query failure never deletes or rejects a node.
@@ -500,6 +564,7 @@ export function recordPatrolOutcome(
 
   if (observedIp) {
     next.currentExitIp = observedIp
+    next.ipObservedAt = now
   }
   next.lastLatencyMs =
     typeof outcome.latencyMs === 'number' && Number.isFinite(outcome.latencyMs)
@@ -512,7 +577,9 @@ export function recordPatrolOutcome(
   )
 
   if (ipChanged) {
-    // A changed exit IP immediately invalidates any prior score until full re-screening.
+    // A changed exit IP immediately invalidates any prior score until full re-screening,
+    // while preserving `lastDecisiveStatus` so rejected nodes cannot launder back via patrol.
+    next.lastDecisiveStatus = inferLastDecisiveStatus(entry)
     next.quality = {
       ...next.quality,
       status: 'invalidated_by_ip_change',
@@ -573,30 +640,60 @@ export function applyScreeningResult(
     ...(entry.lastPassed ? { lastPassed: { ...entry.lastPassed } } : {}),
   }
 
-  // A2 (P1-07): Late screening data cannot overwrite a newer valid screening.
-  // At the exact same millisecond, a decisive screening beats an incomplete one.
   const prevMeasuredAt = entry.quality.measuredAt
-  if (
+  const prevIpTs = effectiveIpTimestamp(entry)
+  const prevLiveTs = effectiveLiveTimestamp(entry)
+  const score = parseFraudScore(measurement.fraudScore)
+  const residential = parseResidentialFlag(measurement.residential)
+
+  // A2-2 (P1-07): Late screening data cannot overwrite a newer valid screening,
+  // NOR can it overwrite a newer patrol / incomplete IP-change / offline observation!
+  const staleVsQuality =
     typeof prevMeasuredAt === 'number' &&
     (now < prevMeasuredAt ||
       (now === prevMeasuredAt &&
         verdict.verdict === 'incomplete' &&
         entry.quality.status !== 'unverified'))
-  ) {
+  const staleVsIp = now < prevIpTs
+  const staleVsLive = now < prevLiveTs
+
+  if (staleVsQuality || staleVsIp || staleVsLive) {
+    // Still preserve dated `lastPassed` history if this older passed screening is
+    // newer than any recorded `lastPassed`, without mutating current IP, liveStatus,
+    // quality status, recheckReason, or cooldown!
+    if (
+      verdict.verdict === 'passed' &&
+      now > (entry.lastPassed?.measuredAt ?? -Infinity)
+    ) {
+      next.lastPassed = {
+        status: 'passed',
+        exitIp: observedIp,
+        fraudScore: score,
+        residential: residential ?? null,
+        speedMbps: measurement.speedMbps ?? null,
+        delayMs: measurement.delayMs ?? null,
+        measuredAt: now,
+      }
+    }
     return { entry: next, verdict }
   }
 
   next.lastCheckedAt = Math.max(next.lastCheckedAt ?? -Infinity, now)
-  if (observedIp) next.currentExitIp = observedIp
+  next.liveObservedAt = now
+  if (observedIp) {
+    next.currentExitIp = observedIp
+    next.ipObservedAt = now
+  }
 
   const qualityIp = normalizeIp(entry.quality.exitIp)
   const ipChanged = Boolean(observedIp && qualityIp && observedIp !== qualityIp)
 
   if (verdict.verdict === 'incomplete') {
-    // A2 (P1-07): Even when quality fields are incomplete on a NEW exit IP, the
-    // old IP's score & cooldown MUST be invalidated immediately (keeping old
-    // quality fields strictly as dated historical evidence on `quality`).
+    // A2-1 / A2-2: Even when quality fields are incomplete or the screening step
+    // failed (e.g. speed-test timeout), a NEW verified exit IP immediately
+    // invalidates the old IP's score & cooldown while preserving `lastDecisiveStatus`.
     if (ipChanged) {
+      next.lastDecisiveStatus = inferLastDecisiveStatus(entry)
       next.quality = {
         ...entry.quality,
         status: 'invalidated_by_ip_change',
@@ -606,13 +703,13 @@ export function applyScreeningResult(
       next.recheckReason = 'ip_changed'
       return { entry: next, verdict }
     }
+    // Never create a new `passed` verdict or cooldown from a failed/incomplete run;
+    // clear cooldown so the incomplete/failed attempt can be re-screened.
+    next.cooldownUntil = undefined
     next.liveStatus = 'recheck_needed'
     next.recheckReason = entry.recheckReason ?? 'incomplete_measurement'
     return { entry: next, verdict }
   }
-
-  const score = parseFraudScore(measurement.fraudScore)
-  const residential = parseResidentialFlag(measurement.residential)
 
   if (verdict.verdict === 'rejected') {
     next.quality = {
@@ -624,6 +721,7 @@ export function applyScreeningResult(
       delayMs: measurement.delayMs ?? null,
       measuredAt: now,
     }
+    next.lastDecisiveStatus = 'rejected'
     next.cooldownUntil = undefined
     next.recheckReason = undefined
     next.liveStatus = 'online'
@@ -661,6 +759,7 @@ export function applyScreeningResult(
   }
   next.quality = passedAssessment
   next.lastPassed = { ...passedAssessment }
+  next.lastDecisiveStatus = 'passed'
   next.cooldownUntil = entry.favorite
     ? undefined
     : now + conditions.retestCooldownMs
@@ -710,7 +809,7 @@ export function comparePublishCandidates(
     (b.quality.speedMbps ?? -1) - (a.quality.speedMbps ?? -1) ||
     (a.quality.delayMs ?? Number.MAX_SAFE_INTEGER) -
       (b.quality.delayMs ?? Number.MAX_SAFE_INTEGER) ||
-    a.identity.localeCompare(b.identity)
+    a.identity.trim().toUpperCase().localeCompare(b.identity.trim().toUpperCase())
   )
 }
 
@@ -782,11 +881,11 @@ export function selectPublishPlan(input: PublishSelectionInput): PublishPlan {
     )
 
   const excludedRejectedFavorites = deduped
-    .filter((entry) => entry.favorite && entry.quality.status === 'rejected')
+    .filter((entry) => entry.favorite && isRejectedForPublish(entry))
     .sort(comparePublishCandidates)
 
   const eligibleFavorites = deduped
-    .filter((entry) => entry.favorite && entry.quality.status !== 'rejected')
+    .filter((entry) => entry.favorite && !isRejectedForPublish(entry))
     .sort(comparePublishCandidates)
 
   const currentRoundPassed = deduped
@@ -910,64 +1009,115 @@ export function entriesFromArchive(
     const protocol: ExitProtocol = line.protocol.toUpperCase().includes('HTTPS')
       ? 'https'
       : 'openvpn'
+    const identity = line.profileId ? line.profileId.trim().toUpperCase() : line.key
     let entry = createQualityEntry({
-      identity: line.key,
+      identity,
       protocol,
       displayName: line.label,
       source: protocol === 'https' ? 'urnetwork' : 'archive',
       favorite: line.favorite,
     })
-    entry.inLatestRound = Boolean(line.inLatestRound)
+    entry.inLatestRound =
+      line.inLatestTaskRound !== undefined
+        ? Boolean(line.inLatestTaskRound)
+        : Boolean(line.inLatestRound)
 
-    // 1. Apply last-passed screening facts first (never guessing `residential` from `measured`).
-    const measuredAt = line.measured ? Date.parse(line.measured) : Number.NaN
-    if (line.ip || line.risk !== null) {
-      const screened = applyScreeningResult(
-        entry,
-        {
-          exitIp: line.ip || null,
-          location: line.location !== '—' ? line.location : undefined,
-          fraudScore: line.risk,
-          residential: line.residential ?? null,
-          speedMbps: line.speed,
-          delayMs: line.delay,
-        },
-        conditions,
-        Number.isFinite(measuredAt) ? measuredAt : now,
-      )
-      entry = screened.entry
-    }
+    const location = line.location !== '—' ? line.location : undefined
 
-    // 2. Apply latest quality evidence (may be a newer confirmed rejection or timeout/incomplete).
-    const ev = line.latestEvidence
-    if (ev) {
-      const evAt = ev.measured ? Date.parse(ev.measured) : Number.NaN
-      const isDistinctLater =
-        !Number.isFinite(measuredAt) ||
-        !Number.isFinite(evAt) ||
-        evAt > measuredAt ||
-        (evAt === measuredAt && ev.status !== 'Passed')
-      if (isDistinctLater) {
-        const latestScreened = applyScreeningResult(
+    if (Array.isArray(line.qualityEvents) && line.qualityEvents.length > 0) {
+      // A1-1: Replay ordered checkpoints `[lastPassed, latestDecisive, latestAttempt]`
+      // so Passed -> Filtered -> Failed preserves confirmed rejection across timeouts.
+      for (const ev of line.qualityEvents) {
+        const evAt = ev.measured ? Date.parse(ev.measured) : Number.NaN
+        entry = applyScreeningResult(
           entry,
           {
             exitIp: ev.ip || null,
-            location: line.location !== '—' ? line.location : undefined,
+            location,
             fraudScore: ev.risk,
             residential: ev.residential,
             speedMbps: ev.speed,
             delayMs: ev.delay,
+            stepFailed: ev.status === 'Failed',
           },
           conditions,
           Number.isFinite(evAt) ? evAt : now,
+        ).entry
+      }
+    } else {
+      // 1. Apply last-passed screening facts first (never guessing `residential` from `measured`).
+      const measuredAt = line.measured ? Date.parse(line.measured) : Number.NaN
+      if (line.ip || line.risk !== null) {
+        const screened = applyScreeningResult(
+          entry,
+          {
+            exitIp: line.ip || null,
+            location,
+            fraudScore: line.risk,
+            residential: line.residential ?? null,
+            speedMbps: line.speed,
+            delayMs: line.delay,
+          },
+          conditions,
+          Number.isFinite(measuredAt) ? measuredAt : now,
         )
-        entry = latestScreened.entry
+        entry = screened.entry
+      }
+
+      // 2. Apply latest decisive evidence if present and distinct.
+      const decEv = line.latestDecisiveEvidence
+      if (decEv) {
+        const decAt = decEv.measured ? Date.parse(decEv.measured) : Number.NaN
+        if (!Number.isFinite(measuredAt) || !Number.isFinite(decAt) || decAt >= measuredAt) {
+          entry = applyScreeningResult(
+            entry,
+            {
+              exitIp: decEv.ip || null,
+              location,
+              fraudScore: decEv.risk,
+              residential: decEv.residential,
+              speedMbps: decEv.speed,
+              delayMs: decEv.delay,
+              stepFailed: decEv.status === 'Failed',
+            },
+            conditions,
+            Number.isFinite(decAt) ? decAt : now,
+          ).entry
+        }
+      }
+
+      // 3. Apply latest attempt evidence (may be a newer confirmed rejection or timeout/incomplete).
+      const ev = line.latestEvidence
+      if (ev) {
+        const evAt = ev.measured ? Date.parse(ev.measured) : Number.NaN
+        const isDistinctLater =
+          !Number.isFinite(measuredAt) ||
+          !Number.isFinite(evAt) ||
+          evAt > measuredAt ||
+          (evAt === measuredAt && ev.status !== 'Passed')
+        if (isDistinctLater) {
+          const latestScreened = applyScreeningResult(
+            entry,
+            {
+              exitIp: ev.ip || null,
+              location,
+              fraudScore: ev.risk,
+              residential: ev.residential,
+              speedMbps: ev.speed,
+              delayMs: ev.delay,
+              stepFailed: ev.status === 'Failed',
+            },
+            conditions,
+            Number.isFinite(evAt) ? evAt : now,
+          )
+          entry = latestScreened.entry
+        }
       }
     }
 
-    // 3. Replay patrol observations chronologically so offline -> ok -> ok
-    //    never falsely clears `recheck_needed` and late patrol checks never
-    //    overwrite newer screening evidence.
+    // 4. Replay patrol observations chronologically (keyed by label hash `line.key`)
+    //    so offline -> ok -> ok never falsely clears `recheck_needed` and late patrol
+    //    checks never overwrite newer screening evidence.
     const checks = checksByKey.get(line.key) ?? []
     for (const check of checks) {
       entry = recordPatrolOutcome(

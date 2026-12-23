@@ -106,4 +106,67 @@ describe('loadArchive Residential tri-state and latest quality evidence (A1 / P1
       measured: '2026-12-20T08:00:00Z',
     })
   })
+
+  it('retains intermediate confirmed Filtered rejection across a later Failed timeout and separates latestTaskRound from latestRound (A1-1 + A3-2 + A3-3)', async () => {
+    const round1Csv = [
+      '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+      '"OVPN TCP 198.51.100.31:1194 31313131","Passed","203.0.113.31","2","true","60.0","85","JP","Tokyo","Chuo","2026-12-19T08:00:00Z",""',
+      '"OVPN TCP 198.51.100.32:1194 32323232","Passed","203.0.113.32","3","true","50.0","90","JP","Osaka","Osaka","2026-12-19T08:00:00Z",""',
+    ].join('\r\n')
+    const round2Csv = [
+      '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+      '"OVPN TCP 198.51.100.31:1194 31313131","Filtered","203.0.113.31","2","false","","90","JP","Tokyo","Chuo","2026-12-20T08:00:00Z","non_residential_ip"',
+    ].join('\r\n')
+    const round3Csv = [
+      '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+      '"OVPN TCP 198.51.100.31:1194 31313131","Failed","","","","","","JP","Tokyo","Chuo","2026-12-21T08:00:00Z","timeout"',
+      '"OVPN TCP 198.51.100.32:1194 32323232","Failed","","","","","","JP","Osaka","Osaka","2026-12-21T08:00:00Z","timeout"',
+    ].join('\r\n')
+
+    const files = new Map<string, () => Promise<string>>([
+      [
+        'stable-labels.json',
+        async () =>
+          JSON.stringify({
+            'OVPN TCP 198.51.100.31:1194 31313131':
+              'OVPN TCP | 60.0 Mbps | JP Tokyo | 203.0.113.31 | 31313131',
+            'OVPN TCP 198.51.100.32:1194 32323232':
+              'OVPN TCP | 50.0 Mbps | JP Osaka | 203.0.113.32 | 32323232',
+          }),
+      ],
+      ['reports/2026-12-19_08-00-00_aaaaaa/results.csv', async () => round1Csv],
+      ['reports/2026-12-20_08-00-00_bbbbbb/results.csv', async () => round2Csv],
+      ['reports/2026-12-21_08-00-00_cccccc/results.csv', async () => round3Csv],
+    ])
+
+    const archive = await loadArchive(async () => files)
+    // A3-2: latestTaskRound is round 3 (0 passes); latestRound remains round 1 for history
+    expect(archive.latestTaskRound).toBe('2026-12-21_08-00-00_cccccc')
+    expect(archive.latestRound).toBe('2026-12-19_08-00-00_aaaaaa')
+
+    const line31 = archive.lines.find(
+      (l) => l.profileId === 'OVPN TCP 198.51.100.31:1194 31313131',
+    )!
+    expect(line31.inLatestRound).toBe(true)
+    expect(line31.inLatestTaskRound).toBe(false)
+    expect(line31.latestDecisiveEvidence).toMatchObject({
+      status: 'Filtered',
+      residential: false,
+      measured: '2026-12-20T08:00:00Z',
+    })
+    expect(line31.qualityEvents?.map((e) => e.status)).toEqual([
+      'Passed',
+      'Filtered',
+      'Failed',
+    ])
+
+    const line32 = archive.lines.find(
+      (l) => l.profileId === 'OVPN TCP 198.51.100.32:1194 32323232',
+    )!
+    expect(line32.inLatestTaskRound).toBe(false)
+    expect(line32.qualityEvents?.map((e) => e.status)).toEqual([
+      'Passed',
+      'Failed',
+    ])
+  })
 })

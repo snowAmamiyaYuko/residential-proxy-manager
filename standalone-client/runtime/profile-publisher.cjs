@@ -433,6 +433,31 @@ function createProfilePublisher({
    *   `publishMode !== 'tested'` (or explicit `mergeLatestFavorites: true`).
    * - Always protects active single-hop, fixed, and multi-hop chain exits.
    */
+  async function collectExcludedFavoriteKeys(explicitKeys) {
+    const excluded = new Set()
+    if (explicitKeys) {
+      for (const k of explicitKeys) {
+        if (typeof k === 'string' && k) excluded.add(path.basename(k))
+      }
+    }
+    if (typeof getExcludedFavoriteKeys === 'function') {
+      const dynamicKeys = await getExcludedFavoriteKeys()
+      for (const k of dynamicKeys || []) {
+        if (typeof k === 'string' && k) excluded.add(path.basename(k))
+      }
+    }
+    return excluded
+  }
+
+  function isExcludedFavoriteRef(ref, excludedFavKeySet) {
+    return Boolean(
+      ref?.sourceKind === 'favorite' &&
+        typeof ref.refKey === 'string' &&
+        ref.refKey &&
+        excludedFavKeySet.has(path.basename(ref.refKey)),
+    )
+  }
+
   async function publishOverlay({
     baseline,
     refs,
@@ -459,17 +484,8 @@ function createProfilePublisher({
       const currentBaseYaml = readBaseProfileYaml(targetUid)
       const currentFingerprint = sha256Text(currentBaseYaml)
       const protectedNodes = await collectProtectedNodeNames(targetUid)
-      const excludedFavKeySet = new Set()
-      if (excludedFavoriteKeys) {
-        for (const k of excludedFavoriteKeys) {
-          if (typeof k === 'string' && k) excludedFavKeySet.add(path.basename(k))
-        }
-      } else if (typeof getExcludedFavoriteKeys === 'function') {
-        const dynamicKeys = await getExcludedFavoriteKeys()
-        for (const k of dynamicKeys || []) {
-          if (typeof k === 'string' && k) excludedFavKeySet.add(path.basename(k))
-        }
-      }
+      const excludedFavKeySet =
+        await collectExcludedFavoriteKeys(excludedFavoriteKeys)
 
       const prevEntry = manifest.byProfile[targetUid]
       const nextRefs = []
@@ -480,11 +496,14 @@ function createProfilePublisher({
         nextRefs.push(ref)
       }
 
-      for (const ref of refs || []) pushRef(ref)
+      for (const ref of refs || []) {
+        if (isExcludedFavoriteRef(ref, excludedFavKeySet)) continue
+        pushRef(ref)
+      }
 
       if (mergeLatestFavorites) {
         for (const favRef of listCurrentDiskFavoriteRefs()) {
-          if (favRef?.refKey && excludedFavKeySet.has(favRef.refKey)) continue
+          if (isExcludedFavoriteRef(favRef, excludedFavKeySet)) continue
           pushRef(favRef)
         }
       }
@@ -545,6 +564,16 @@ function createProfilePublisher({
       if (existingRefs.some((r) => r.name === ref.name)) {
         return { ok: true, synced: true, alreadyPresent: true }
       }
+      // A3-1 Option 1: Favorite file is saved on disk, but confirmed-bad exits
+      // must NOT be re-injected into the published runtime overlay until re-screened.
+      const excludedFavKeySet = await collectExcludedFavoriteKeys()
+      if (excludedFavKeySet.has(safeKey)) {
+        writeLog?.(
+          'INFO',
+          `Saved favorite "${ref.name}" on disk without publishing to overlay (quality_rejected).`,
+        )
+        return { ok: true, synced: false, skipped: 'quality_rejected' }
+      }
       const currentBaseYaml = readBaseProfileYaml(uid)
       const currentFingerprint = sha256Text(currentBaseYaml)
       try {
@@ -579,6 +608,10 @@ function createProfilePublisher({
       const existingRefs = getRefsForProfile(uid)
       if (existingRefs.some((r) => r.name === ref.name)) {
         return { ok: true, alreadyPresent: true }
+      }
+      const excludedFavKeySet = await collectExcludedFavoriteKeys()
+      if (isExcludedFavoriteRef(ref, excludedFavKeySet)) {
+        return { ok: false, skipped: 'quality_rejected' }
       }
       const currentBaseYaml = readBaseProfileYaml(uid)
       const currentFingerprint = sha256Text(currentBaseYaml)
@@ -687,8 +720,14 @@ function createProfilePublisher({
       return { cleaned: 0 }
     }
     const protectedNodes = await collectProtectedNodeNames(targetUid)
+    const excludedFavKeySet = await collectExcludedFavoriteKeys()
     const nextRefs = existingRefs.filter((ref) => {
-      if (!isRetiredFavoriteRef(ref)) return true
+      if (
+        !isRetiredFavoriteRef(ref) &&
+        !isExcludedFavoriteRef(ref, excludedFavKeySet)
+      ) {
+        return true
+      }
       return protectedNodes.has(ref.name)
     })
     const removedCount = existingRefs.length - nextRefs.length

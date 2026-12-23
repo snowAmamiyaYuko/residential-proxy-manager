@@ -131,8 +131,8 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
       entries,
       conditions,
       currentRoundPassedIds: archiveState.archive.lines
-        .filter((line) => line.inLatestRound)
-        .map((line) => line.key),
+        .filter((line) => line.inLatestTaskRound === true)
+        .map((line) => (line.profileId || line.key).trim().toUpperCase()),
     })
     const pruneCandidates = planConfirmedQualityPrune(entries, conditions)
     const offlineFavorites = plan.favorites.filter(
