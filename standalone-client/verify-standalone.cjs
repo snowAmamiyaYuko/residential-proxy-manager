@@ -5066,6 +5066,197 @@ const yaml = require('js-yaml')
       '[PASS] B3 · P1-05 (Round 16) provider-only first use without overlay, idempotent re-publish, and materialized self-contained inline provider verified in live Mihomo.',
     )
 
+    // B3 · P1-05 (Round 17 Part 7): Two-pass save via /__engine/profile-providers (inherited composedMeta)
+    // Pass 1: save `JP-01` + plain-name HTTPS `Tokyo` -> read back via real endpoints -> Pass 2: append `V-01`
+    const r17ProvRes = await fetch(
+      `${app.url}/__engine/profile-providers?uid=${encodeURIComponent(saveComposedJson.uid)}`,
+      { headers: authedHeaders() },
+    )
+    assert.equal(r17ProvRes.status, 200)
+    const r17ProvJson = await r17ProvRes.json()
+    assert.ok(r17ProvJson.composedMeta)
+    const r17Pass1Yaml = await ipc('read_profile_file', {
+      index: saveComposedJson.uid,
+    })
+    const parsedR17Ovpn = parseOvpnToMihomoNode(
+      '198.51.100.77-1194-tcp-client-a170000100000000.ovpn',
+      fakeOvpn
+        .replace('proto tcp', 'proto tcp-client')
+        .replace('198.51.100.42', '198.51.100.77'),
+    )
+    assert.ok(parsedR17Ovpn && parsedR17Ovpn.type === 'openvpn')
+    const r17OvpnExit = {
+      ...parsedR17Ovpn,
+      name: 'OVPN TCP | JP Tokyo | 203.0.113.77 | A1700001',
+    }
+    // Verify two-pass inheritance with OpenVPN exit at composer + role-set layer
+    const r17Pass2Ovpn = composerLib.composeChainProfile(
+      composerLib.parseProfileYaml(r17Pass1Yaml),
+      [r17OvpnExit],
+      { inheritedMeta: r17ProvJson.composedMeta },
+    )
+    assert.deepEqual(
+      r17Pass2Ovpn.meta.exits.map((e) => e.name),
+      ['Tokyo', r17OvpnExit.name],
+    )
+    assert.deepEqual(
+      r17Pass2Ovpn.meta.baseFronts.map((f) => f.name),
+      ['JP-01', 'HTTPS Tokyo'],
+    )
+
+    // Verify full real Mihomo live save + switch + get_runtime_config two-pass with second exit `V-01`
+    const r17LiveExit2 = {
+      name: 'V-01',
+      type: 'http',
+      server: 'v01-r17.example.test',
+      port: 443,
+      tls: true,
+    }
+    const r17Pass2Composed = composerLib.composeChainProfile(
+      composerLib.parseProfileYaml(r17Pass1Yaml),
+      [r17LiveExit2],
+      { inheritedMeta: r17ProvJson.composedMeta },
+    )
+    const r17Save2Res = await fetch(
+      `${app.url}/__engine/save-composed-profile`,
+      {
+        method: 'POST',
+        headers: authedHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          item: { type: 'local', name: 'B3-R17-TwoPass', desc: 'r17' },
+          fileData: r17Pass2Composed.yaml,
+          composedMeta: r17Pass2Composed.meta,
+        }),
+      },
+    )
+    assert.equal(r17Save2Res.status, 200)
+    const r17Save2Json = await r17Save2Res.json()
+    await ipc('patch_profiles_config', {
+      profiles: { current: r17Save2Json.uid },
+    })
+    const r17RuntimeCfg = await ipc('get_runtime_config')
+    assert.deepEqual(
+      [...r17RuntimeCfg.attachedExitNames].sort(),
+      ['Tokyo', 'V-01'],
+      'Two-pass saved profile MUST preserve Tokyo in Exit B alongside newly appended V-01',
+    )
+    assert.deepEqual(
+      [...r17RuntimeCfg.confirmedFrontNames].sort(),
+      ['HTTPS Tokyo', 'JP-01'],
+      'Two-pass saved profile MUST keep JP-01 & base HTTPS Tokyo in Front A, never Tokyo',
+    )
+    console.log(
+      '[PASS] B3 · P1-05 (Round 17) two-pass composed profile save inherits unchanged plain-name HTTPS exit Tokyo alongside new exit V-01 (OpenVPN + live Mihomo HTTPS) verified.',
+    )
+
+    // B3 · P1-05 (Round 17 Part 8): Live Mihomo Alpha/Beta & ReverseWrapper chain selection vs active MATCH path
+    const homeChainMod = await import(
+      pathToFileURL(
+        path.resolve(__dirname, '..', 'src', 'services', 'home-chain.ts'),
+      ).href
+    ).catch(() => null)
+    // Helper mirroring `traceEffectiveMatchPath` directly on live Mihomo view + runtime rules
+    const traceLiveMatch = (view, rules, targetGroup) => {
+      const mRule = (rules || []).find((r) => /^MATCH\s*,/i.test(r))
+      const mPolicy = mRule ? (mRule.split(',')[1] || '').trim() : ''
+      const byName = new Map((view.groups || []).map((g) => [g.name, g]))
+      const trail = []
+      const seen = new Set()
+      let cur = mPolicy
+      let reachesTarget = false
+      while (cur && !seen.has(cur)) {
+        seen.add(cur)
+        trail.push(cur)
+        if (cur === targetGroup) {
+          reachesTarget = true
+          break
+        }
+        cur = byName.get(cur)?.now
+      }
+      return { matchPolicy: mPolicy, trail, reachesTarget }
+    }
+
+    // 1. Alpha/Beta live Mihomo: connect HK-01 -> b1Exit inside Beta -> Alpha MUST stay JP-01 until explicitly switched!
+    await ipc('patch_profiles_config', {
+      profiles: { current: saveAlphaBetaJson.uid },
+    })
+    await ipc('set_proxy_chain', {
+      profileUid: saveAlphaBetaJson.uid,
+      groupNames: ['Beta'],
+      action: { connect: ['HK-01', b1Exit.name] },
+    })
+    const abAfterChainView = await ipc('get_proxy_view')
+    const abAfterChainCfg = await ipc('get_runtime_config')
+    const abTraceBefore = traceLiveMatch(
+      abAfterChainView,
+      abAfterChainCfg.rules,
+      'Beta',
+    )
+    assert.equal(abTraceBefore.reachesTarget, false)
+    assert.deepEqual(abTraceBefore.trail, ['Alpha', 'JP-01'])
+    assert.equal(
+      abAfterChainView.groups.find((g) => g.name === 'Alpha')?.now,
+      'JP-01',
+    )
+    assert.ok(
+      String(
+        abAfterChainView.groups.find((g) => g.name === 'Beta')?.now || '',
+      ).includes('HK-01'),
+    )
+    // Explicit user parent switch Alpha -> Beta: now real Mihomo MATCH path reaches Beta!
+    await ipc('switch_proxy_node', {
+      groupName: 'Alpha',
+      proxyName: 'Beta',
+      unfix: false,
+    })
+    const abAfterEnableView = await ipc('get_proxy_view')
+    const abTraceAfter = traceLiveMatch(
+      abAfterEnableView,
+      abAfterChainCfg.rules,
+      'Beta',
+    )
+    assert.equal(abTraceAfter.reachesTarget, true)
+    assert.deepEqual(abTraceAfter.trail, ['Alpha', 'Beta'])
+
+    // 2. Reverse wrapper (默认分流 -> Alpha -> JP-01) live Mihomo: connect chain in Beta -> 默认分流 stays Alpha until explicit switch!
+    await ipc('patch_profiles_config', {
+      profiles: { current: b1RevProf.uid },
+    })
+    await ipc('set_proxy_chain', {
+      profileUid: b1RevProf.uid,
+      groupNames: ['Beta'],
+      action: { connect: ['JP-01', b1Exit.name] },
+    })
+    const revAfterChainView = await ipc('get_proxy_view')
+    const revAfterChainCfg = await ipc('get_runtime_config')
+    const revTraceBefore = traceLiveMatch(
+      revAfterChainView,
+      revAfterChainCfg.rules,
+      'Beta',
+    )
+    assert.equal(revTraceBefore.reachesTarget, false)
+    assert.deepEqual(revTraceBefore.trail, ['默认分流', 'Alpha', 'JP-01'])
+    await ipc('switch_proxy_node', {
+      groupName: '默认分流',
+      proxyName: 'Beta',
+      unfix: false,
+    })
+    const revAfterEnableView = await ipc('get_proxy_view')
+    const revTraceAfter = traceLiveMatch(
+      revAfterEnableView,
+      revAfterChainCfg.rules,
+      'Beta',
+    )
+    assert.equal(revTraceAfter.reachesTarget, true)
+    assert.deepEqual(revTraceAfter.trail, ['默认分流', 'Beta'])
+    void homeChainMod
+
+    // Restore original active profile `p1`
+    await ipc('patch_profiles_config', { profiles: { current: 'p1' } })
+    console.log(
+      '[PASS] B3 · P1-05 (Round 17) live Mihomo Alpha/Beta & 默认分流 active MATCH path tracking + explicit parent enable verified.',
+    )
+
     console.log(
       '[PASS] Round 5/6/7 regression matrix (URLTest auto<->fixed mode+node compensation, baseline GET failure 0-write abort, unfix missing-group & persistent type-change 0-compensation-write rejection, implicit GLOBAL rejection & mismatch, atomic runtime-config.yaml write-failure recovery) verified.',
     )

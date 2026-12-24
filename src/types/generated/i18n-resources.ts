@@ -226,10 +226,12 @@ export interface TranslationResources {
         choose: string
         close: string
         completed: string
+        configuredInactive: string
         connected: string
         coreRunning: string
         coreStopped: string
         currentCheck: string
+        defaultRouteElsewhere: string
         delay: string
         delaySort: string
         detail: string
@@ -237,6 +239,8 @@ export interface TranslationResources {
         disconnect: string
         elapsed: string
         enabled: string
+        enabledDefaultRoute: string
+        enableDefaultRoute: string
         failed: string
         failedRead: string
         favorites: string
@@ -273,6 +277,7 @@ export interface TranslationResources {
         noMatches: string
         noMembers: string
         noPatrol: string
+        notDefaultRoute: string
         off: string
         offline: string
         offlineCount: string

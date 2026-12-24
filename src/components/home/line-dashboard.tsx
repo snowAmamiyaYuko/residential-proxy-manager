@@ -105,7 +105,10 @@ export function LineDashboard({ text: t, runtime }: Props) {
   const chain = runtime?.chain
   const front = chain?.front
   const exit = chain?.exit
-  const active = exit ? byName.get(exit) : undefined
+  const routeInactive = Boolean(
+    chain?.routeStatus && !chain.routeStatus.targetCarriesDefaultTraffic,
+  )
+  const active = exit && !routeInactive ? byName.get(exit) : undefined
   const activeCheck = active ? latest.get(active.key) : undefined
   const current =
     activeCheck?.at === archive?.checkedAt ? activeCheck : undefined
@@ -206,25 +209,35 @@ export function LineDashboard({ text: t, runtime }: Props) {
       ? t.coreStopped
       : broken
         ? t.lost
-        : checking
-          ? t.checking
-          : current?.state === 'recovered'
-            ? t.restoredStatus
-            : discovered
-              ? t.foundFace
-              : connected
-                ? t.active
-                : archive
-                  ? t.history
-                  : t.idle
+        : routeInactive
+          ? t.notDefaultRoute
+          : checking
+            ? t.checking
+            : current?.state === 'recovered'
+              ? t.restoredStatus
+              : discovered
+                ? t.foundFace
+                : connected
+                  ? t.active
+                  : archive
+                    ? t.history
+                    : t.idle
   const tip = (message: string, place: string) =>
     message.replace('{location}', () => place)
+  const inactiveRouteNote = () =>
+    t.defaultRouteElsewhere
+      .replace('{group}', () => chain?.groupName || '')
+      .replace('{activePath}', () =>
+        (chain?.routeStatus?.trail ?? []).join(' → '),
+      )
   function message() {
     if (failed) return t.failedRead
     if (reading) return t.loading
     if (chain?.pending) return t.switching
+    if (chain?.result === 'configuredInactive') return inactiveRouteNote()
     if (chain?.result && chain.result !== 'unchanged') return t[chain.result]
     if (chain?.blocked === 'direct') return t.direct
+    if (routeInactive && preview === null) return inactiveRouteNote()
     if (preview !== null) {
       const sampleName = exit ? exitName : (recentPass?.location ?? t.line)
       switch (preview) {
@@ -387,13 +400,15 @@ export function LineDashboard({ text: t, runtime }: Props) {
               data-tone={
                 broken
                   ? 'down'
-                  : checking
-                    ? 'checking'
-                    : activity === 2
-                      ? 'uncertain'
-                      : connected
-                        ? 'up'
-                        : ''
+                  : routeInactive
+                    ? 'uncertain'
+                    : checking
+                      ? 'checking'
+                      : activity === 2
+                        ? 'uncertain'
+                        : connected
+                          ? 'up'
+                          : ''
               }
             >
               {preview !== null
@@ -466,7 +481,27 @@ export function LineDashboard({ text: t, runtime }: Props) {
               />
             )}
 
-            <div className="line-speech">{message()}</div>
+            <div className="line-speech">
+              {message()}
+              {routeInactive &&
+                chain?.routeStatus?.parentSwitch &&
+                preview === null && (
+                  <>
+                    {' '}
+                    <button
+                      type="button"
+                      className="bar-action"
+                      disabled={chain.pending}
+                      onClick={() => void chain.enableDefaultRoute()}
+                    >
+                      {t.enableDefaultRoute.replace(
+                        '{group}',
+                        () => chain.groupName || '',
+                      )}
+                    </button>
+                  </>
+                )}
+            </div>
             {preview !== null && (
               <button
                 className="line-reset"

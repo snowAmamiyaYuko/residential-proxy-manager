@@ -145,6 +145,7 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
     loadingExit,
     loadingProviders,
     providerNodes,
+    inheritedMeta,
     manualProviderNames,
     providerError,
     result,
@@ -272,10 +273,20 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
     try {
       const base = parseProfileYaml(baseYaml)
       const exits = parseExitNodesYaml(exitYaml)
+      const selectedProfileMeta =
+        inheritedMeta ??
+        (selectedUid
+          ? (
+              profileOptions.find((item) => item.uid === selectedUid) as
+                | (IProfileItem & { composedMeta?: ComposedProfileMeta })
+                | undefined
+            )?.composedMeta ?? null
+          : null)
       const composed = composeChainProfile(base, exits, {
         preferredGroup: preferredGroup.trim() || undefined,
         preferredGroupMode,
         providerNodes: providerNodes as Record<string, ClashProxyNode[]>,
+        inheritedMeta: selectedProfileMeta ?? undefined,
         materializeProviders:
           manualProviderNames.length > 0
             ? new Set(manualProviderNames)

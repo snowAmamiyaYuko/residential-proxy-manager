@@ -388,4 +388,41 @@ proxies:
     expect(composed.yaml).not.toContain('Old-Node')
     expect(composed.externalFileDependencies).toEqual([])
   })
+
+  it('binds inheritedMeta strictly to selected profile UID and clears it on UID switch, file import, or manual edit', async () => {
+    const savedMeta = {
+      targetGroup: 'Proxies',
+      catchAllGroup: 'Proxies',
+      exits: [{ name: 'Tokyo', endpoint: 'http||tls|tokyo.example.test:443' }],
+      baseFronts: [{ name: 'JP-01', endpoint: 'ss|||198.51.100.1:8388' }],
+    }
+    const ctrl = createChainComposeSourceController({
+      readProfileFile: async (uid) =>
+        uid === 'saved-1' ? VALID_YAML_A : VALID_YAML_B,
+      readProfileProviders: async (uid) => ({
+        providerNodes: {},
+        composedMeta: uid === 'saved-1' ? savedMeta : null,
+      }),
+      readFailedMessage: 'read_failed',
+    })
+    ctrl.openDialog()
+    await ctrl.selectProfile('saved-1')
+    expect(ctrl.getState().inheritedMeta).toEqual(savedMeta)
+
+    // Switching UID clears previous inheritedMeta
+    await ctrl.selectProfile('other-2')
+    expect(ctrl.getState().inheritedMeta).toBeNull()
+
+    // Reload saved-1 then manually edit -> clears inheritedMeta immediately
+    await ctrl.selectProfile('saved-1')
+    expect(ctrl.getState().inheritedMeta).toEqual(savedMeta)
+    ctrl.editBaseYaml(VALID_YAML_B)
+    expect(ctrl.getState().inheritedMeta).toBeNull()
+
+    // Reload saved-1 then import standalone file -> clears inheritedMeta immediately
+    await ctrl.selectProfile('saved-1')
+    expect(ctrl.getState().inheritedMeta).toEqual(savedMeta)
+    await ctrl.importBaseFile(async () => VALID_YAML_B)
+    expect(ctrl.getState().inheritedMeta).toBeNull()
+  })
 })

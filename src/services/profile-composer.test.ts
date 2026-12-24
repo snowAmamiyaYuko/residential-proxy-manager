@@ -710,5 +710,57 @@ rules:
     expect(
       Array.isArray(materialized.profile['proxy-providers']?.corp?.payload),
     ).toBe(true)
+
+    // 5. Round 17 B3-2: Re-composing a saved profile inherits unchanged plain-name HTTPS exit
+    //    when appending a new OpenVPN exit, while rejecting inheritance if the endpoint changed!
+    const baseForTwoPass = parseProfileYaml(`
+proxies:
+  - { name: JP-01, type: http, server: 198.51.100.1, port: 443, tls: true }
+proxy-groups:
+  - name: Proxies
+    type: select
+    proxies: [JP-01]
+rules:
+  - MATCH,Proxies
+`)
+    const plainTokyoExit: ClashProxyNode = {
+      name: 'Tokyo',
+      type: 'http',
+      server: 'tokyo-saved.example.test',
+      port: 443,
+      tls: true,
+    }
+    const pass1 = composeChainProfile(baseForTwoPass, [plainTokyoExit])
+    expect(pass1.meta.exits.map((e) => e.name)).toEqual(['Tokyo'])
+    expect(pass1.meta.baseFronts.map((f) => f.name)).toEqual(['JP-01'])
+
+    const pass2 = composeChainProfile(
+      parseProfileYaml(pass1.yaml),
+      [secondOvpnExit],
+      { inheritedMeta: pass1.meta },
+    )
+    expect(pass2.meta.exits.map((e) => e.name)).toEqual([
+      'Tokyo',
+      secondOvpnExit.name,
+    ])
+    expect(pass2.meta.baseFronts.map((f) => f.name)).toEqual(['JP-01'])
+
+    // Endpoint-changed control: Tokyo's server was modified -> MUST NOT inherit exit role!
+    const mutatedYaml = pass1.yaml.replace(
+      'tokyo-saved.example.test',
+      'tokyo-different.example.test',
+    )
+    const pass2Changed = composeChainProfile(
+      parseProfileYaml(mutatedYaml),
+      [secondOvpnExit],
+      { inheritedMeta: pass1.meta },
+    )
+    expect(pass2Changed.meta.exits.map((e) => e.name)).toEqual([
+      secondOvpnExit.name,
+    ])
+    expect(pass2Changed.meta.baseFronts.map((f) => f.name)).toEqual([
+      'JP-01',
+      'Tokyo',
+    ])
   })
 })

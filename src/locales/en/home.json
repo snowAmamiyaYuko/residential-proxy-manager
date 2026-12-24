@@ -119,7 +119,12 @@
     "delaySort": "Sort by latency",
     "favoriteSort": "Favorites first",
     "rechecked": "Recheck passed",
-    "subpageShade": "Subpage opacity"
+    "subpageShade": "Subpage opacity",
+    "notDefaultRoute": "Not on default route",
+    "defaultRouteElsewhere": "Configured {group}, while default MATCH traffic still goes via {activePath}.",
+    "enableDefaultRoute": "Route default traffic to {group}",
+    "enabledDefaultRoute": "Default traffic now routes through the target group.",
+    "configuredInactive": "Configured target group route, while default MATCH traffic still points elsewhere."
   },
   "page": {
     "tooltips": {

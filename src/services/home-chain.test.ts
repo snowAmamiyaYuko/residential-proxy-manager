@@ -1,6 +1,11 @@
 import { beforeEach, expect, it, vi } from 'vitest'
 
-import { changeRoute, readRoute } from './home-chain'
+import {
+  changeRoute,
+  enableDefaultRouteForGroup,
+  readRoute,
+  traceEffectiveMatchPath,
+} from './home-chain'
 import {
   findDiscoveredLine,
   type Archive,
@@ -148,4 +153,106 @@ it('deletes a newly created broken chain during rollback when none was saved bef
   expect(outcome).toBe('restored')
   expect(mocks.setProxyChain).toHaveBeenCalledWith('p1', ['Proxies'], 'delete')
   expect(mocks.switchProxyNode).not.toHaveBeenCalled()
+})
+
+it('B3 · P1-05 (Round 17): traces effective MATCH path vs editable target group and enables parent route only on explicit user action', async () => {
+  const makeView = (groups: Array<{ name: string; now: string; members: string[] }>) =>
+    ({
+      groups: groups.map((g) => ({
+        name: g.name,
+        type: 'Selector',
+        now: g.now,
+        members: g.members.map((m) => ({ name: m, kind: 'node' })),
+      })),
+      records: {},
+    }) as unknown as Parameters<typeof traceEffectiveMatchPath>[0]['view']
+
+  // Case 1: MATCH,Alpha; Alpha.now=JP-01; target Beta configured -> inactive!
+  const case1 = traceEffectiveMatchPath({
+    view: makeView([
+      { name: 'Alpha', now: 'JP-01', members: ['JP-01', 'DIRECT', 'Beta'] },
+      { name: 'Beta', now: 'chain:HK-01->Tokyo', members: ['DIRECT', 'HK-01', 'Tokyo'] },
+    ]),
+    rules: ['MATCH,Alpha'],
+    targetGroup: 'Beta',
+    mode: 'rule',
+  })
+  expect(case1.targetCarriesDefaultTraffic).toBe(false)
+  expect(case1.trail).toEqual(['Alpha', 'JP-01'])
+  expect(case1.parentSwitch).toEqual({
+    group: 'Alpha',
+    nextHop: 'Beta',
+    previousNow: 'JP-01',
+  })
+
+  // Case 2: MATCH,默认分流; 默认分流.now=Alpha; Alpha.now=JP-01; target Beta -> inactive!
+  const case2 = traceEffectiveMatchPath({
+    view: makeView([
+      { name: '默认分流', now: 'Alpha', members: ['Alpha', 'Beta'] },
+      { name: 'Alpha', now: 'JP-01', members: ['JP-01', 'DIRECT'] },
+      { name: 'Beta', now: 'chain:HK-01->Tokyo', members: ['DIRECT', 'Alpha', 'HK-01', 'Tokyo'] },
+    ]),
+    rules: ['MATCH,默认分流'],
+    targetGroup: 'Beta',
+    mode: 'rule',
+  })
+  expect(case2.targetCarriesDefaultTraffic).toBe(false)
+  expect(case2.trail).toEqual(['默认分流', 'Alpha', 'JP-01'])
+  expect(case2.parentSwitch).toEqual({
+    group: '默认分流',
+    nextHop: 'Beta',
+    previousNow: 'Alpha',
+  })
+
+  // Case 3: Control - Alpha already points to Beta -> active!
+  const case3 = traceEffectiveMatchPath({
+    view: makeView([
+      { name: 'Alpha', now: 'Beta', members: ['JP-01', 'DIRECT', 'Beta'] },
+      { name: 'Beta', now: 'chain:HK-01->Tokyo', members: ['DIRECT', 'HK-01', 'Tokyo'] },
+    ]),
+    rules: ['MATCH,Alpha'],
+    targetGroup: 'Beta',
+    mode: 'rule',
+  })
+  expect(case3.targetCarriesDefaultTraffic).toBe(true)
+  expect(case3.trail).toEqual(['Alpha', 'Beta'])
+  expect(case3.parentSwitch).toBeUndefined()
+
+  // Case 4: Control - MATCH directly targets Proxies -> active!
+  const case4 = traceEffectiveMatchPath({
+    view: makeView([
+      { name: 'Proxies', now: 'chain:HK-01->Tokyo', members: ['HK-01', 'Tokyo'] },
+    ]),
+    rules: ['MATCH,Proxies'],
+    targetGroup: 'Proxies',
+    mode: 'rule',
+  })
+  expect(case4.targetCarriesDefaultTraffic).toBe(true)
+  expect(case4.trail).toEqual(['Proxies'])
+
+  // Explicit user enableDefaultRouteForGroup switches Alpha -> Beta and verifies readback
+  let alphaNow = 'JP-01'
+  mocks.getProxyView.mockImplementation(async () =>
+    makeView([
+      { name: 'Alpha', now: alphaNow, members: ['JP-01', 'DIRECT', 'Beta'] },
+      { name: 'Beta', now: 'chain:HK-01->Tokyo', members: ['DIRECT', 'HK-01', 'Tokyo'] },
+    ]),
+  )
+  mocks.switchProxyNode.mockImplementation(
+    async (_group: string, next: string) => {
+      alphaNow = next
+    },
+  )
+  const enabled = await enableDefaultRouteForGroup(case1.parentSwitch!)
+  expect(enabled).toBe('enabledDefaultRoute')
+  expect(mocks.switchProxyNode).toHaveBeenCalledWith('Alpha', 'Beta', false)
+
+  // Rollback verification when switch fails to stick
+  alphaNow = 'JP-01'
+  mocks.switchProxyNode.mockImplementation(async () => {
+    // Reject or no-op
+    throw new Error('mihomo rejected')
+  })
+  const kept = await enableDefaultRouteForGroup(case1.parentSwitch!)
+  expect(kept).toBe('kept')
 })

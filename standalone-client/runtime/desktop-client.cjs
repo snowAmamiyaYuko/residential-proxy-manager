@@ -537,6 +537,7 @@ function buildDesktopClientScript(csrfToken, sessionHeaderName) {
       }
       return {
         providerNodes: data.providerNodes || {},
+        composedMeta: data.composedMeta || null,
         ...(data.error ? { error: data.error } : {}),
       };
     },
@@ -2616,6 +2617,7 @@ async function startDesktopClient(options = {}) {
           return
         }
         try {
+          const profileItem = state.profiles.items.find((i) => i.uid === uid)
           const rawYaml = readProfileYamlByUid(uid)
           const parsed = composerLib.parseProfileYaml(rawYaml)
           const { providerNodes } = loadTrustedFileProviders({
@@ -2624,7 +2626,12 @@ async function startDesktopClient(options = {}) {
             composerLib,
           })
           res.writeHead(200, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ providerNodes }))
+          res.end(
+            JSON.stringify({
+              providerNodes,
+              composedMeta: profileItem?.composedMeta || null,
+            }),
+          )
         } catch (err) {
           res.writeHead(422, { 'Content-Type': 'application/json' })
           res.end(

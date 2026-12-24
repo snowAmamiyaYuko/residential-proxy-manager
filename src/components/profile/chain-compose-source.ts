@@ -1,5 +1,6 @@
 import type {
   ClashProxyNode,
+  ComposedProfileMeta,
   ComposedProfileResult,
 } from '@/services/profile-composer'
 
@@ -7,6 +8,7 @@ export type BaseSourceKind = 'none' | 'profile' | 'file' | 'manual'
 
 export interface ProfileProvidersLoadResult {
   providerNodes: Record<string, ClashProxyNode[]>
+  composedMeta?: ComposedProfileMeta | null
   error?: string
 }
 
@@ -20,6 +22,7 @@ export interface ChainComposeSourceState {
   loadingExit: boolean
   loadingProviders: string[]
   providerNodes: Record<string, ClashProxyNode[]>
+  inheritedMeta: ComposedProfileMeta | null
   manualProviderNames: string[]
   providerErrors: Record<string, string>
   providerError: string
@@ -61,6 +64,7 @@ export function createInitialChainComposeSourceState(): ChainComposeSourceState 
     loadingExit: false,
     loadingProviders: [],
     providerNodes: {},
+    inheritedMeta: null,
     manualProviderNames: [],
     providerErrors: {},
     providerError: '',
@@ -168,6 +172,7 @@ export function createChainComposeSourceController(
       loadingBase: Boolean(uid),
       loadingProviders: [],
       providerNodes: {},
+      inheritedMeta: null,
       manualProviderNames: [],
       providerErrors: {},
       providerError: '',
@@ -183,6 +188,7 @@ export function createChainComposeSourceController(
       const content = await deps.readProfileFile(uid)
       if (mySession !== sessionSeq || mySeq !== baseSeq) return
       let providerNodes: Record<string, ClashProxyNode[]> = {}
+      let inheritedMeta: ComposedProfileMeta | null = null
       let providerError = ''
       if (deps.readProfileProviders) {
         try {
@@ -190,6 +196,7 @@ export function createChainComposeSourceController(
           if (mySession !== sessionSeq || mySeq !== baseSeq) return
           if (loaded) {
             providerNodes = loaded.providerNodes ?? {}
+            inheritedMeta = loaded.composedMeta ?? null
             providerError = loaded.error ?? ''
           }
         } catch (err) {
@@ -201,6 +208,7 @@ export function createChainComposeSourceController(
         baseYaml: content,
         loadingBase: false,
         providerNodes,
+        inheritedMeta,
         manualProviderNames: [],
         providerErrors: {},
         providerError,
@@ -214,6 +222,7 @@ export function createChainComposeSourceController(
         baseYaml: '',
         loadingBase: false,
         providerNodes: {},
+        inheritedMeta: null,
         manualProviderNames: [],
         providerErrors: {},
         providerError: '',
@@ -238,6 +247,7 @@ export function createChainComposeSourceController(
       loadingBase: true,
       loadingProviders: [],
       providerNodes: {},
+      inheritedMeta: null,
       manualProviderNames: [],
       providerErrors: {},
       providerError: '',
@@ -280,6 +290,7 @@ export function createChainComposeSourceController(
       loadingBase: false,
       loadingProviders: [],
       providerNodes: {},
+      inheritedMeta: null,
       manualProviderNames: [],
       providerErrors: {},
       providerError: '',

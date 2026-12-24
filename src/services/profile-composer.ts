@@ -105,6 +105,13 @@ export interface ComposeChainProfileOptions {
   preferredGroupMode?: PreferredGroupMode
   providerNodes?: Record<string, ClashProxyNode[]>
   /**
+   * Verified composed metadata from a previously saved profile being re-used as
+   * the base subscription. Only nodes whose `(name, nodeEndpointSignature)` still
+   * match an entry in `inheritedMeta.exits` (and pass `canUseAsExit`) retain their
+   * exit role instead of being reclassified as base front A nodes (B3 · P1-05).
+   */
+  inheritedMeta?: ComposedProfileMeta
+  /**
    * Provider names whose nodes were loaded from user-selected standalone files
    * (outside the host trusted directory) and should be materialized as
    * self-contained Mihomo `type: inline` providers so the saved YAML works
@@ -703,10 +710,36 @@ export function composeChainProfile(
     )
   }
 
-  // Base subscription nodes (including base TLS proxies and expanded provider fronts)
-  // are classified strictly as front A candidates (source: 'base').
+  // Verify any inherited composed exits from a previously saved base profile by
+  // exact `(name, nodeEndpointSignature)` + `canUseAsExit` so unchanged exits
+  // stay in `exits` on re-compose while renamed/changed-endpoint nodes do not.
+  const inheritedExitByName = new Map<string, string>()
+  for (const prevExit of options.inheritedMeta?.exits ?? []) {
+    if (prevExit?.name && prevExit?.endpoint) {
+      inheritedExitByName.set(
+        prevExit.name,
+        prevExit.endpoint.trim().toLowerCase(),
+      )
+    }
+  }
+  const verifiedInheritedExits: ClashProxyNode[] = []
+  const verifiedInheritedExitNames = new Set<string>()
+  for (const node of nodes) {
+    if (!node?.name) continue
+    const expectedEp = inheritedExitByName.get(node.name)
+    if (!expectedEp || !canUseAsExit(node)) continue
+    if (nodeEndpointSignature(node) === expectedEp) {
+      verifiedInheritedExits.push(node)
+      verifiedInheritedExitNames.add(node.name)
+    }
+  }
+
+  // Base subscription nodes (including base TLS proxies and expanded provider fronts),
+  // excluding verified inherited exits, are classified strictly as front A candidates.
   const frontNodes = nodes.filter(
-    (node) => classifyProxyRole(node, { source: 'base' }) === 'front',
+    (node) =>
+      !verifiedInheritedExitNames.has(node.name) &&
+      classifyProxyRole(node, { source: 'base' }) === 'front',
   )
   if (!frontNodes.length) {
     if (unresolvedFileProviders.length > 0) {
@@ -968,15 +1001,18 @@ export function composeChainProfile(
       .map((name) => frontNodes.find((node) => node.name === name))
       .find(Boolean)
 
+  const exitMetaByName = new Map<string, ComposedNodeProvenance>()
+  for (const node of [...verifiedInheritedExits, ...published]) {
+    const ep = nodeEndpointSignature(node)
+    if (ep && !exitMetaByName.has(node.name)) {
+      exitMetaByName.set(node.name, { name: node.name, endpoint: ep })
+    }
+  }
+
   const meta: ComposedProfileMeta = {
     targetGroup: group.name,
     catchAllGroup,
-    exits: published
-      .map((node) => ({
-        name: node.name,
-        endpoint: nodeEndpointSignature(node),
-      }))
-      .filter((item) => Boolean(item.endpoint)),
+    exits: [...exitMetaByName.values()],
     baseFronts: frontNodes
       .map((node) => ({
         name: node.name,

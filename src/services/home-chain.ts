@@ -59,6 +59,156 @@ async function routeDelay(target: string) {
   return null
 }
 
+export interface EffectiveMatchRouteStatus {
+  matchPolicy: string
+  trail: string[]
+  targetCarriesDefaultTraffic: boolean
+  targetGroup: string
+  parentSwitch?: {
+    group: string
+    nextHop: string
+    previousNow?: string
+  }
+}
+
+/**
+ * Traces the real active default-traffic path from `MATCH,<policy>` along live
+ * group `now` selections so Home strictly separates "editable target group"
+ * (e.g. `Beta`) from "actual active MATCH path" (e.g. `Alpha -> JP-01`).
+ */
+export function traceEffectiveMatchPath({
+  view,
+  rules,
+  targetGroup,
+  mode,
+}: {
+  view: ProxyViewV1 | undefined
+  rules: readonly string[] | undefined
+  targetGroup: string | undefined
+  mode: string | undefined
+}): EffectiveMatchRouteStatus {
+  if (!targetGroup || !view) {
+    return {
+      matchPolicy: '',
+      trail: targetGroup ? [targetGroup] : [],
+      targetCarriesDefaultTraffic: true,
+      targetGroup: targetGroup || '',
+    }
+  }
+  if (mode === 'global') {
+    return {
+      matchPolicy: 'GLOBAL',
+      trail: ['GLOBAL', targetGroup],
+      targetCarriesDefaultTraffic: true,
+      targetGroup,
+    }
+  }
+  const matchRule = Array.isArray(rules)
+    ? rules.find((r) => typeof r === 'string' && /^MATCH\s*,/i.test(r))
+    : undefined
+  const matchPolicy = matchRule ? (matchRule.split(',')[1] ?? '').trim() : ''
+  if (!matchPolicy) {
+    return {
+      matchPolicy: '',
+      trail: [targetGroup],
+      targetCarriesDefaultTraffic: true,
+      targetGroup,
+    }
+  }
+
+  const groupByName = new Map(view.groups.map((item) => [item.name, item]))
+  const trail: string[] = []
+  const seen = new Set<string>()
+  let cur: string | undefined = matchPolicy
+  let reachesTarget = false
+  while (cur && !seen.has(cur)) {
+    seen.add(cur)
+    trail.push(cur)
+    if (cur === targetGroup) {
+      reachesTarget = true
+      break
+    }
+    const grp = groupByName.get(cur)
+    if (!grp?.now) break
+    cur = grp.now
+  }
+
+  let parentSwitch: EffectiveMatchRouteStatus['parentSwitch']
+  if (!reachesTarget) {
+    for (let i = trail.length - 1; i >= 0; i--) {
+      const grp = groupByName.get(trail[i])
+      if (!grp || !['Selector', 'URLTest'].includes(grp.type)) continue
+      const hasDirectMember = grp.members.some(
+        (m) => m.name === targetGroup,
+      )
+      if (hasDirectMember) {
+        parentSwitch = {
+          group: grp.name,
+          nextHop: targetGroup,
+          previousNow: grp.now,
+        }
+        break
+      }
+    }
+  }
+
+  return {
+    matchPolicy,
+    trail,
+    targetCarriesDefaultTraffic: reachesTarget,
+    targetGroup,
+    ...(parentSwitch ? { parentSwitch } : {}),
+  }
+}
+
+export async function enableDefaultRouteForGroup(
+  parentSwitch: NonNullable<EffectiveMatchRouteStatus['parentSwitch']>,
+) {
+  const run = async () => {
+    const before = await getProxyView()
+    const liveBefore = findGroup(before, parentSwitch.group)
+    if (!liveBefore) return 'unavailable' as const
+    const prevNow = liveBefore.now
+    if (prevNow === parentSwitch.nextHop) return 'unchanged' as const
+    try {
+      await switchProxyNode(parentSwitch.group, parentSwitch.nextHop, false)
+      const after = await getProxyView()
+      const liveAfter = findGroup(after, parentSwitch.group)
+      if (liveAfter?.now === parentSwitch.nextHop) {
+        return 'enabledDefaultRoute' as const
+      }
+    } catch {
+      // Fall through to readback/restore below
+    }
+    const fresh = await getProxyView().catch(() => undefined)
+    const liveFresh = fresh ? findGroup(fresh, parentSwitch.group) : undefined
+    if (liveFresh?.now === prevNow) return 'kept' as const
+    if (prevNow) {
+      await switchProxyNode(parentSwitch.group, prevNow, false).catch(() => {})
+      const restored = await getProxyView().catch(() => undefined)
+      if (restored && findGroup(restored, parentSwitch.group)?.now === prevNow) {
+        return 'restored' as const
+      }
+    }
+    return 'switchFailed' as const
+  }
+  try {
+    const res = await mutate(run, {
+      id: 'enable-default-route:' + parentSwitch.group,
+      errorNotice: false,
+    })
+    return res.value
+  } catch {
+    return 'switchFailed' as const
+  } finally {
+    await revalidateQueries([
+      ['getProfiles'],
+      ['getProxyView'],
+      ['getRuntimeConfig'],
+    ]).catch(() => {})
+  }
+}
+
 export async function changeRoute(original: RouteSelection, nodes: string[]) {
   const { uid, group } = original
   const same = (a: string[], b: string[]) =>

@@ -3,7 +3,12 @@ import { use, useEffect, useMemo, useState } from 'react'
 import { useRuntimeConfig } from '@/hooks/use-clash'
 import { LineArchiveContext } from '@/hooks/use-line-archive'
 import { measureLineExits } from '@/services/cmds'
-import { changeRoute, readRoute } from '@/services/home-chain'
+import {
+  changeRoute,
+  enableDefaultRouteForGroup,
+  readRoute,
+  traceEffectiveMatchPath,
+} from '@/services/home-chain'
 import { classifyProxyRole } from '@/services/profile-composer'
 import {
   isChainActive,
@@ -27,6 +32,8 @@ type ChangeResult =
   | 'unavailable'
   | 'advanced'
   | 'direct'
+  | 'configuredInactive'
+  | 'enabledDefaultRoute'
 type Measurement = { key: string; ips: string[] }
 
 export function useHomeChain(
@@ -65,6 +72,7 @@ export function useHomeChain(
   const runtimeCfg = config as
     | (IConfigData & {
         proxies?: unknown
+        rules?: string[]
         attachedExitNames?: string[]
         confirmedFrontNames?: string[]
         composedTargetGroup?: string
@@ -85,6 +93,16 @@ export function useHomeChain(
     groups[0]
   const current = profile && group ? readRoute(profile, group) : undefined
   const groupName = group?.name
+  const routeStatus = useMemo(
+    () =>
+      traceEffectiveMatchPath({
+        view,
+        rules: runtimeCfg?.rules,
+        targetGroup: groupName,
+        mode,
+      }),
+    [groupName, mode, runtimeCfg?.rules, view],
+  )
   const choices = useMemo(() => {
     if (!view || !groupName || !profile) return []
     const proxies = runtimeCfg?.proxies
@@ -258,13 +276,29 @@ export function useHomeChain(
       const nodes = nextExit ? [nextFront, nextExit] : [nextFront]
       const update = await changeRoute(current, nodes)
       if (typeof update === 'string') setResult(update)
-      else
+      else {
         setLastDelay({
           uid: current.uid,
           group: current.group,
           nodes,
           ms: update.delay,
         })
+        if (!routeStatus.targetCarriesDefaultTraffic) {
+          setResult('configuredInactive')
+        }
+      }
+      setRevision((value) => value + 1)
+    } finally {
+      setPending(false)
+    }
+  }
+  const enableDefaultRoute = async () => {
+    if (pending || !routeStatus.parentSwitch) return
+    setResult(undefined)
+    setPending(true)
+    try {
+      const outcome = await enableDefaultRouteForGroup(routeStatus.parentSwitch)
+      setResult(outcome)
       setRevision((value) => value + 1)
     } finally {
       setPending(false)
@@ -278,6 +312,9 @@ export function useHomeChain(
   return {
     front,
     exit,
+    groupName,
+    routeStatus,
+    enableDefaultRoute,
     choices,
     blocked,
     pending,
