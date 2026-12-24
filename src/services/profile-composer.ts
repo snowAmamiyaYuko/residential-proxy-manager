@@ -53,8 +53,43 @@ export interface ClashProfileDocument {
   [key: string]: unknown
 }
 
+export type ProxyNodeRole = 'front' | 'exit' | 'none'
+
+export interface ProxyRoleContext {
+  source?: 'base' | 'exit'
+  attachedExitNames?: ReadonlySet<string>
+  favoriteNames?: ReadonlySet<string>
+  archiveLabels?: ReadonlySet<string>
+  chainExitNames?: ReadonlySet<string>
+}
+
+export interface ExternalProviderDescriptor {
+  name: string
+  type: 'file' | 'http'
+  path?: string
+}
+
+export class ProfileComposeError extends Error {
+  code: string
+  details?: Record<string, unknown>
+
+  constructor(
+    code: string,
+    message: string,
+    details?: Record<string, unknown>,
+  ) {
+    super(message)
+    this.name = 'ProfileComposeError'
+    this.code = code
+    this.details = details
+  }
+}
+
+export type PreferredGroupMode = 'auto' | 'existing' | 'create'
+
 export interface ComposeChainProfileOptions {
   preferredGroup?: string
+  preferredGroupMode?: PreferredGroupMode
   providerNodes?: Record<string, ClashProxyNode[]>
 }
 
@@ -62,6 +97,7 @@ export interface ComposedProfileResult {
   yaml: string
   profile: ClashProfileDocument
   group: string
+  catchAllGroup: string
   frontNodes: ClashProxyNode[]
   ordinary: ClashProxyNode | undefined
   published: ClashProxyNode[]
@@ -147,16 +183,85 @@ export function parseExitNodesYaml(text: string): ClashProxyNode[] {
   return rawList.filter(canUseAsExit)
 }
 
-export function canUseAsFront(node: unknown): node is ClashProxyNode {
+export function parseProviderNodesYaml(text: string): ClashProxyNode[] {
+  if (!text.trim()) return []
+  let parsed: unknown
+  try {
+    parsed = load(text)
+  } catch {
+    throw new ProfileComposeError(
+      'INVALID_PROVIDER_YAML',
+      'Invalid proxy-provider YAML syntax.',
+    )
+  }
+  const resolved = resolveYamlMerges(parsed)
+  const rawList = Array.isArray(resolved)
+    ? resolved
+    : isPlainRecord(resolved) && Array.isArray(resolved.proxies)
+      ? resolved.proxies
+      : null
+  if (!rawList) {
+    throw new ProfileComposeError(
+      'INVALID_PROVIDER_YAML',
+      'Proxy-provider YAML must be a proxy list or contain a proxies list.',
+    )
+  }
+  const nodes: ClashProxyNode[] = []
+  for (const item of rawList) {
+    if (
+      isPlainRecord(item) &&
+      typeof item.name === 'string' &&
+      item.name.length > 0 &&
+      typeof item.type === 'string' &&
+      item.type.length > 0
+    ) {
+      nodes.push(item as ClashProxyNode)
+    }
+  }
+  return nodes
+}
+
+export function listExternalProviders(
+  base: ClashProfileDocument,
+): ExternalProviderDescriptor[] {
+  if (!isPlainRecord(base['proxy-providers'])) return []
+  const list: ExternalProviderDescriptor[] = []
+  for (const [name, provider] of Object.entries(base['proxy-providers'])) {
+    if (!isPlainRecord(provider)) continue
+    const kind =
+      typeof provider.type === 'string' ? provider.type.toLowerCase() : ''
+    if (kind === 'file' || kind === 'http') {
+      list.push({
+        name,
+        type: kind,
+        ...(typeof provider.path === 'string' && provider.path.trim()
+          ? { path: provider.path.trim() }
+          : {}),
+      })
+    }
+  }
+  return list
+}
+
+export function canUseAsFront(
+  node: unknown,
+  options?: { exitNames?: ReadonlySet<string> },
+): node is ClashProxyNode {
   if (!isPlainRecord(node)) return false
-  return (
-    typeof node.name === 'string' &&
-    node.name.length > 0 &&
-    typeof node.type === 'string' &&
-    node.type.length > 0 &&
-    !NON_CHAIN_TYPES.has(node.type.toLowerCase()) &&
-    !node['dialer-proxy']
-  )
+  if (
+    typeof node.name !== 'string' ||
+    node.name.length === 0 ||
+    typeof node.type !== 'string' ||
+    node.type.length === 0 ||
+    NON_CHAIN_TYPES.has(node.type.toLowerCase()) ||
+    node['dialer-proxy']
+  ) {
+    return false
+  }
+  if (options?.exitNames?.has(node.name)) {
+    return false
+  }
+  return true
 }
 
 export function canUseAsExit(node: unknown): node is ClashProxyNode {
@@ -191,10 +296,69 @@ export function canUseAsExit(node: unknown): node is ClashProxyNode {
   return false
 }
 
-export function expandProviderFrontNodes(
+/**
+ * Classifies a proxy node into a mutually exclusive chain role (`front` | `exit` | `none`)
+ * using provenance/source and explicit exit sets so a plain-name subscription TLS proxy
+ * and an attached/favorited HTTPS exit never collide across preflight, picker, engine,
+ * and restart (B3 · P1-05).
+ */
+export function classifyProxyRole(
+  node: unknown,
+  context: ProxyRoleContext = {},
+): ProxyNodeRole {
+  if (!isPlainRecord(node)) return 'none'
+  if (
+    typeof node.name !== 'string' ||
+    node.name.length === 0 ||
+    typeof node.type !== 'string' ||
+    node.type.length === 0 ||
+    node['dialer-proxy']
+  ) {
+    return 'none'
+  }
+  const kind = node.type.toLowerCase()
+  if (kind === 'openvpn') {
+    return canUseAsExit(node) ? 'exit' : 'none'
+  }
+  if (NON_CHAIN_TYPES.has(kind)) {
+    return 'none'
+  }
+  if (context.source === 'exit') {
+    return canUseAsExit(node) ? 'exit' : 'none'
+  }
+  if (context.source === 'base') {
+    return canUseAsFront(node) ? 'front' : 'none'
+  }
+  const isTrackedExit = Boolean(
+    context.attachedExitNames?.has(node.name) ||
+      context.favoriteNames?.has(node.name) ||
+      context.archiveLabels?.has(node.name) ||
+      context.chainExitNames?.has(node.name),
+  )
+  if (isTrackedExit) {
+    return canUseAsExit(node) ? 'exit' : 'none'
+  }
+  if (
+    kind === 'http' &&
+    node.tls === true &&
+    /^(?:HTTPS|URnetwork)\b/i.test(node.name)
+  ) {
+    return canUseAsExit(node) ? 'exit' : 'none'
+  }
+  return canUseAsFront(node) ? 'front' : 'none'
+}
+
+interface ProviderExpansionInternal {
+  profile: ClashProfileDocument
+  providerRawNames: Map<string, string>
+  providerAliasNames: Set<string>
+  unresolvedFileProviders: string[]
+}
+
+function expandProviderFrontNodesInternal(
   base: ClashProfileDocument,
   providerNodes: Record<string, ClashProxyNode[]> = {},
-): ClashProfileDocument {
+): ProviderExpansionInternal {
   const profile = structuredClone(base)
   if (profile['x-openvpn-native-chain']) {
     throw new Error('Select a standard upstream subscription as the base.')
@@ -206,11 +370,20 @@ export function expandProviderFrontNodes(
   const groups = Array.isArray(profile['proxy-groups'])
     ? profile['proxy-groups']
     : []
-  const occupied = new Set<string>(
-    [...profile.proxies, ...groups]
+  const inlineProxyNames = new Set<string>(
+    profile.proxies
       .map((item) => item?.name)
       .filter((name): name is string => typeof name === 'string'),
   )
+  const groupNames = new Set<string>(
+    groups
+      .map((item) => item?.name)
+      .filter((name): name is string => typeof name === 'string'),
+  )
+  const occupied = new Set<string>([...inlineProxyNames, ...groupNames])
+  const providerRawNames = new Map<string, string>()
+  const providerAliasNames = new Set<string>()
+  const unresolvedFileProviders: string[] = []
 
   // Keep original provider-backed rules while exposing concrete front A nodes for native chaining.
   const providers = isPlainRecord(profile['proxy-providers'])
@@ -219,12 +392,19 @@ export function expandProviderFrontNodes(
 
   for (const [providerName, provider] of providers) {
     if (!isPlainRecord(provider)) continue
+    const providerType =
+      typeof provider.type === 'string' ? provider.type.toLowerCase() : ''
     const rawNodes =
       providerNodes[providerName] ??
-      (provider.type === 'inline' && Array.isArray(provider.payload)
+      (providerType === 'inline' && Array.isArray(provider.payload)
         ? (provider.payload as ClashProxyNode[])
         : undefined)
-    if (!Array.isArray(rawNodes)) continue
+    if (!Array.isArray(rawNodes)) {
+      if (providerType === 'file' || providerType === 'http') {
+        unresolvedFileProviders.push(providerName)
+      }
+      continue
+    }
 
     const rawOverride = isPlainRecord(provider.override)
       ? { ...provider.override }
@@ -257,7 +437,16 @@ export function expandProviderFrontNodes(
       .split('|')
       .filter(Boolean)
 
-    for (const node of rawNodes.filter(canUseAsFront)) {
+    for (const node of rawNodes) {
+      if (
+        !isPlainRecord(node) ||
+        typeof node.name !== 'string' ||
+        !node.name ||
+        typeof node.type !== 'string' ||
+        !node.type
+      ) {
+        continue
+      }
       if (
         (filter && !filter.test(node.name)) ||
         (exclude && exclude.test(node.name)) ||
@@ -265,20 +454,119 @@ export function expandProviderFrontNodes(
       ) {
         continue
       }
-      const alias = `A | ${providerName} | ${prefix}${node.name}${suffix}`
+      const effectiveRawName = `${prefix}${node.name}${suffix}`
+      const alias = `A | ${providerName} | ${effectiveRawName}`
+
+      if (inlineProxyNames.has(effectiveRawName)) {
+        throw new ProfileComposeError(
+          'PROXY_NAME_CONFLICT',
+          `Proxy name conflict: provider "${providerName}" node "${effectiveRawName}" collides with an inline base proxy.`,
+          {
+            name: effectiveRawName,
+            provider: providerName,
+            conflictWith: 'inline-proxy',
+          },
+        )
+      }
+      if (groupNames.has(effectiveRawName)) {
+        throw new ProfileComposeError(
+          'PROXY_NAME_CONFLICT',
+          `Proxy name conflict: provider "${providerName}" node "${effectiveRawName}" collides with proxy-group "${effectiveRawName}".`,
+          {
+            name: effectiveRawName,
+            provider: providerName,
+            conflictWith: 'proxy-group',
+          },
+        )
+      }
+      const existingProvider = providerRawNames.get(effectiveRawName)
+      if (existingProvider) {
+        throw new ProfileComposeError(
+          'PROXY_NAME_CONFLICT',
+          `Proxy name conflict: provider "${providerName}" node "${effectiveRawName}" collides with provider "${existingProvider}".`,
+          {
+            name: effectiveRawName,
+            provider: providerName,
+            conflictWith: `provider:${existingProvider}`,
+          },
+        )
+      }
+      providerRawNames.set(effectiveRawName, providerName)
+
+      if (!canUseAsFront(node)) {
+        continue
+      }
+      if (occupied.has(alias)) {
+        throw new ProfileComposeError(
+          'PROXY_NAME_CONFLICT',
+          `Proxy name conflict: expanded provider alias "${alias}" already exists in base profile.`,
+          {
+            name: alias,
+            provider: providerName,
+            conflictWith: 'existing-alias',
+          },
+        )
+      }
+
       const entry: ClashProxyNode = {
         ...node,
         ...rawOverride,
         name: alias,
       }
-      if (!occupied.has(alias) && canUseAsFront(entry)) {
+      if (canUseAsFront(entry)) {
         profile.proxies.push(entry)
         occupied.add(alias)
+        providerAliasNames.add(alias)
       }
     }
   }
 
-  return profile
+  return {
+    profile,
+    providerRawNames,
+    providerAliasNames,
+    unresolvedFileProviders,
+  }
+}
+
+export function expandProviderFrontNodes(
+  base: ClashProfileDocument,
+  providerNodes: Record<string, ClashProxyNode[]> = {},
+): ClashProfileDocument {
+  return expandProviderFrontNodesInternal(base, providerNodes).profile
+}
+
+export function hasProxyGroupCycle(groups: ClashProxyGroup[]): boolean {
+  const byName = new Map(groups.map((item) => [item.name, item]))
+  const state = new Map<string, 0 | 1 | 2>()
+  const dfs = (name: string): boolean => {
+    const cur = state.get(name) ?? 0
+    if (cur === 1) return true
+    if (cur === 2) return false
+    state.set(name, 1)
+    const members = byName.get(name)?.proxies
+    if (Array.isArray(members)) {
+      for (const member of members) {
+        if (byName.has(member) && dfs(member)) return true
+      }
+    }
+    state.set(name, 2)
+    return false
+  }
+  for (const g of groups) {
+    if (g?.name && dfs(g.name)) return true
+  }
+  return false
+}
+
+function allocateUniqueGroupName(
+  preferredBase: string,
+  occupied: Set<string>,
+): string {
+  if (!occupied.has(preferredBase)) return preferredBase
+  let i = 2
+  while (occupied.has(`${preferredBase} ${i}`)) i += 1
+  return `${preferredBase} ${i}`
 }
 
 export function composeChainProfile(
@@ -286,7 +574,12 @@ export function composeChainProfile(
   exits: ClashProxyNode[],
   options: ComposeChainProfileOptions = {},
 ): ComposedProfileResult {
-  const profile = expandProviderFrontNodes(base, options.providerNodes)
+  const {
+    profile,
+    providerRawNames,
+    providerAliasNames,
+    unresolvedFileProviders,
+  } = expandProviderFrontNodesInternal(base, options.providerNodes)
   const nodes = (profile.proxies ||= [])
   const groups = (profile['proxy-groups'] ||= [])
   const rules = (profile.rules ||= [])
@@ -299,16 +592,41 @@ export function composeChainProfile(
     throw new Error('proxies, proxy-groups, and rules must all be lists.')
   }
 
-  const frontNodes = nodes.filter(canUseAsFront)
+  // Mihomo v1.19.x rejects Surge-style `FINAL,<policy>` rules (`format invalid`).
+  const unsupportedFinalRule = rules.find(
+    (rule) => typeof rule === 'string' && /^FINAL\s*,/i.test(rule),
+  )
+  if (unsupportedFinalRule) {
+    throw new ProfileComposeError(
+      'UNSUPPORTED_FINAL_RULE',
+      'Mihomo does not support legacy FINAL rules; please replace FINAL with MATCH before composing.',
+      { rule: unsupportedFinalRule },
+    )
+  }
+
+  // Base subscription nodes (including base TLS proxies and expanded provider fronts)
+  // are classified strictly as front A candidates (source: 'base').
+  const frontNodes = nodes.filter(
+    (node) => classifyProxyRole(node, { source: 'base' }) === 'front',
+  )
   if (!frontNodes.length) {
+    if (unresolvedFileProviders.length > 0) {
+      throw new ProfileComposeError(
+        'PROVIDER_FILES_REQUIRED',
+        `Base profile has no inline front A nodes and requires provider files for: ${unresolvedFileProviders.join(', ')}.`,
+        { unresolvedProviders: unresolvedFileProviders },
+      )
+    }
     throw new Error('Base profile has no standalone front A nodes.')
   }
 
   const matchIndex = rules.findIndex(
     (rule) => typeof rule === 'string' && /^MATCH\s*,/i.test(rule),
   )
-  const matchPolicy =
-    matchIndex === -1 ? '' : (rules[matchIndex].split(',')[1] ?? '').trim()
+  const matchParts = matchIndex === -1 ? [] : rules[matchIndex].split(',')
+  const matchPolicy = (matchParts[1] ?? '').trim()
+  const matchRuleTail =
+    matchParts.length > 2 ? `,${matchParts.slice(2).join(',')}` : ''
 
   const selectors = groups.filter((group) => group?.type === 'select')
   const byName = new Map(groups.map((item) => [item.name, item]))
@@ -328,34 +646,109 @@ export function composeChainProfile(
     )
   }
 
-  const proxiesSelector = selectors.find((item) => item.name === 'Proxies')
-  const preferredGroup = options.preferredGroup
-  let group = preferredGroup
-    ? selectors.find((item) => item.name === preferredGroup)
-    : ((!matchPolicy || routesTo(matchPolicy, 'Proxies')) && proxiesSelector) ||
-      selectors.find((item) => item.name === matchPolicy)
-
   const occupied = new Set<string>(
     [...nodes, ...groups]
       .map((item) => item?.name)
       .filter((name): name is string => typeof name === 'string'),
   )
 
-  if (!group) {
-    const name =
-      preferredGroup || (occupied.has('Proxies') ? 'OpenVPN 链式' : 'Proxies')
-    if (occupied.has(name) || name.includes(',')) {
-      throw new Error(
-        'Target selector group name conflicts or contains a comma.',
+  const proxiesSelector = selectors.find((item) => item.name === 'Proxies')
+  const preferredGroup = options.preferredGroup?.trim() || undefined
+  const preferredGroupMode: PreferredGroupMode =
+    options.preferredGroupMode ?? 'auto'
+
+  if (preferredGroup?.includes(',')) {
+    throw new ProfileComposeError(
+      'INVALID_TARGET_GROUP',
+      'Target selector group name must not contain a comma.',
+    )
+  }
+
+  let group: ClashProxyGroup | undefined
+  let groupCreated = false
+
+  if (preferredGroupMode === 'existing') {
+    if (!preferredGroup) {
+      throw new ProfileComposeError(
+        'TARGET_GROUP_NOT_FOUND',
+        'Select an existing selector group before composing.',
+      )
+    }
+    group = selectors.find((item) => item.name === preferredGroup)
+    if (!group) {
+      throw new ProfileComposeError(
+        'TARGET_GROUP_NOT_FOUND',
+        `Target selector group "${preferredGroup}" does not exist or is not a select group.`,
+        { preferredGroup },
+      )
+    }
+  } else if (preferredGroupMode === 'create') {
+    if (!preferredGroup) {
+      throw new ProfileComposeError(
+        'INVALID_TARGET_GROUP',
+        'Enter a new selector group name to create.',
+      )
+    }
+    if (occupied.has(preferredGroup) || providerRawNames.has(preferredGroup)) {
+      throw new ProfileComposeError(
+        'TARGET_GROUP_CONFLICT',
+        `Target selector group "${preferredGroup}" already exists.`,
+        { preferredGroup },
       )
     }
     group = {
-      name,
+      name: preferredGroup,
       type: 'select',
       proxies: matchPolicy ? [matchPolicy] : [],
     }
     groups.push(group)
-    occupied.add(name)
+    byName.set(group.name, group)
+    occupied.add(group.name)
+    groupCreated = true
+  } else if (preferredGroup) {
+    group = selectors.find((item) => item.name === preferredGroup)
+    if (!group) {
+      if (
+        occupied.has(preferredGroup) ||
+        providerRawNames.has(preferredGroup)
+      ) {
+        throw new ProfileComposeError(
+          'TARGET_GROUP_CONFLICT',
+          `Target group "${preferredGroup}" conflicts with an existing proxy or non-select group.`,
+          { preferredGroup },
+        )
+      }
+      group = {
+        name: preferredGroup,
+        type: 'select',
+        proxies: matchPolicy ? [matchPolicy] : [],
+      }
+      groups.push(group)
+      byName.set(group.name, group)
+      occupied.add(group.name)
+      groupCreated = true
+    }
+  } else {
+    group =
+      ((!matchPolicy || routesTo(matchPolicy, 'Proxies')) && proxiesSelector) ||
+      selectors.find((item) => item.name === matchPolicy)
+    if (!group) {
+      const name = allocateUniqueGroupName(
+        occupied.has('Proxies') || providerRawNames.has('Proxies')
+          ? 'OpenVPN 链式'
+          : 'Proxies',
+        new Set([...occupied, ...providerRawNames.keys()]),
+      )
+      group = {
+        name,
+        type: 'select',
+        proxies: matchPolicy ? [matchPolicy] : [],
+      }
+      groups.push(group)
+      byName.set(group.name, group)
+      occupied.add(group.name)
+      groupCreated = true
+    }
   }
 
   const original = group.proxies ?? []
@@ -363,31 +756,111 @@ export function composeChainProfile(
     throw new Error('Target group proxies field must be a list.')
   }
 
-  // Retain the original default catch-all when moving MATCH to this selector.
-  const fallback =
-    matchPolicy &&
-    !routesTo(matchPolicy, group.name) &&
-    !byName.has(matchPolicy)
-      ? [matchPolicy]
-      : []
-
+  // Validate and attach exits, explicitly rejecting name collisions with inline
+  // proxies, proxy-groups, provider raw/alias names, or duplicate exits (B3 · P1-05).
   const published: ClashProxyNode[] = []
+  const seenExits = new Set<string>()
   for (const node of exits) {
-    if (!canUseAsExit(node) || occupied.has(node.name)) continue
+    if (classifyProxyRole(node, { source: 'exit' }) !== 'exit') continue
+    if (seenExits.has(node.name)) {
+      throw new ProfileComposeError(
+        'PROXY_NAME_CONFLICT',
+        `Proxy name conflict: duplicate attached exit "${node.name}".`,
+        { name: node.name, conflictWith: 'duplicate-exit' },
+      )
+    }
+    const collidingProvider = providerRawNames.get(node.name)
+    if (collidingProvider) {
+      throw new ProfileComposeError(
+        'PROXY_NAME_CONFLICT',
+        `Proxy name conflict: attached exit "${node.name}" collides with provider "${collidingProvider}" node "${node.name}".`,
+        {
+          name: node.name,
+          conflictWith: `provider:${collidingProvider}`,
+        },
+      )
+    }
+    if (providerAliasNames.has(node.name)) {
+      throw new ProfileComposeError(
+        'PROXY_NAME_CONFLICT',
+        `Proxy name conflict: attached exit "${node.name}" collides with expanded provider alias "${node.name}".`,
+        { name: node.name, conflictWith: 'provider-alias' },
+      )
+    }
+    if (occupied.has(node.name)) {
+      const conflictWith = byName.has(node.name)
+        ? 'proxy-group'
+        : 'inline-proxy'
+      throw new ProfileComposeError(
+        'PROXY_NAME_CONFLICT',
+        `Proxy name conflict: attached exit "${node.name}" collides with existing ${conflictWith} "${node.name}".`,
+        { name: node.name, conflictWith },
+      )
+    }
     const cleanExit = structuredClone(node)
     nodes.push(cleanExit)
     published.push(cleanExit)
     occupied.add(cleanExit.name)
+    seenExits.add(cleanExit.name)
   }
 
   group.proxies = [
     ...new Set([
       ...original,
-      ...fallback,
       ...frontNodes.map((node) => node.name),
       ...published.map((node) => node.name),
     ]),
   ]
+
+  // B1 · P1-04: Preserve catch-all reachability, default selection, original
+  // group member order, and DAG acyclicity whenever MATCH does not yet route to `group`.
+  let catchAllGroup = matchPolicy || group.name
+  if (!matchPolicy) {
+    rules.push(`MATCH,${group.name}`)
+    catchAllGroup = group.name
+  } else if (!routesTo(matchPolicy, group.name)) {
+    if (groupCreated || group.proxies[0] === matchPolicy) {
+      // Newly created group (with matchPolicy first) or existing group whose
+      // first/default member is already matchPolicy preserves default traffic directly.
+      rules[matchIndex] = `MATCH,${group.name}${matchRuleTail}`
+      catchAllGroup = group.name
+    } else {
+      const matchGroup = byName.get(matchPolicy)
+      const canSafelyAppendToMatchSelect = Boolean(
+        matchGroup &&
+          matchGroup.type === 'select' &&
+          Array.isArray(matchGroup.proxies) &&
+          matchGroup.proxies.length > 0 &&
+          !routesTo(group.name, matchPolicy),
+      )
+      if (canSafelyAppendToMatchSelect && matchGroup) {
+        // Append target group to the existing catch-all select group without
+        // altering either group's first/default member or rewriting MATCH.
+        matchGroup.proxies = [...new Set([...matchGroup.proxies!, group.name])]
+        catchAllGroup = matchPolicy
+      } else {
+        // Non-select MATCH (e.g. url-test / DIRECT with non-DIRECT Beta[0]),
+        // provider-only select MATCH, or Beta -> Alpha where appending Beta to Alpha
+        // would form a cycle: wrap MATCH in a fresh DAG catch-all selector
+        // `[matchPolicy, group.name]` so default traffic stays on `matchPolicy`
+        // while `group` and all original member orders remain 100% intact.
+        const wrapperName = allocateUniqueGroupName(
+          '默认分流',
+          new Set([...occupied, ...providerRawNames.keys()]),
+        )
+        const wrapperGroup: ClashProxyGroup = {
+          name: wrapperName,
+          type: 'select',
+          proxies: [matchPolicy, group.name],
+        }
+        groups.push(wrapperGroup)
+        byName.set(wrapperName, wrapperGroup)
+        occupied.add(wrapperName)
+        rules[matchIndex] = `MATCH,${wrapperName}${matchRuleTail}`
+        catchAllGroup = wrapperName
+      }
+    }
+  }
 
   const defaultSelected = group['default-selected']
   const ordinary =
@@ -396,16 +869,11 @@ export function composeChainProfile(
       .map((name) => frontNodes.find((node) => node.name === name))
       .find(Boolean)
 
-  if (!matchPolicy) {
-    rules.push(`MATCH,${group.name}`)
-  } else if (!routesTo(matchPolicy, group.name)) {
-    rules[matchIndex] = `MATCH,${group.name}`
-  }
-
   return {
     yaml: dump(profile, { lineWidth: -1, noRefs: true }),
     profile,
     group: group.name,
+    catchAllGroup,
     frontNodes,
     ordinary,
     published,

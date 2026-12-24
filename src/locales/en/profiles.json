@@ -227,6 +227,18 @@
       "baseYamlLabel": "Base Profile YAML (supports << merge keys and proxy-providers)",
       "exitYamlLabel": "Additional Exit B Nodes YAML (optional, supports OpenVPN and HTTPS tls:true)",
       "preferredGroup": "Target selector group (blank = auto-detect Proxies / MATCH)",
+      "groupModeLabel": "Target group mode",
+      "groupModes": {
+        "auto": "Auto-detect",
+        "existing": "Select existing group",
+        "create": "Create new group"
+      },
+      "providerSectionTitle": "External proxy-providers files",
+      "providerSelectFile": "Select provider file",
+      "providerLoaded": "{{count}} node(s) loaded",
+      "providerUnloaded": "File required",
+      "providerNoTrustedDir": "Standalone imported or pasted YAML has no trusted host directory; please choose each provider file manually.",
+      "loadingSource": "Loading selected profile or file…",
       "outputName": "Local profile name",
       "defaultOutputName": "Composed Chain Profile",
       "qualityTitle": "Quality Library Read-Only Preflight (outages & missing data never prune)",

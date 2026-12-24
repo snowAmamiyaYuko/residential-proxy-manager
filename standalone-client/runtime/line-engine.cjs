@@ -1345,6 +1345,7 @@ function createLineEngine({
   qualityLib,
   getActiveConfig,
   getCurrentUid,
+  getAttachedExitNames,
   capturePublishBaseline,
   verifyPublishBaseline,
   getReferencedCandidateFiles,
@@ -1422,11 +1423,28 @@ function createLineEngine({
   // Initialize status file cleanly on startup so UI does not show stale running state
   writePatrolStatus('idle', 0, 0, [])
 
+  function buildRoleContext() {
+    const favoriteNames = new Set(
+      readFavoriteNodes(engineDir)
+        .map((n) => n?.name)
+        .filter((name) => typeof name === 'string' && name),
+    )
+    const attachedExitNames = new Set(
+      typeof getAttachedExitNames === 'function'
+        ? (getAttachedExitNames() || []).filter(
+            (name) => typeof name === 'string' && name,
+          )
+        : [],
+    )
+    return { favoriteNames, attachedExitNames }
+  }
+
   function getFrontCandidates() {
     const cfg = getActiveConfig() || {}
     const proxies = Array.isArray(cfg.proxies) ? cfg.proxies : []
+    const roleCtx = buildRoleContext()
     const fronts = proxies.filter(
-      (n) => composerLib.canUseAsFront(n) && hostOf(n),
+      (n) => composerLib.classifyProxyRole(n, roleCtx) === 'front' && hostOf(n),
     )
     const regional = fronts.filter((n) => composerLib.isRegionalFront(n))
     return regional.length ? regional : fronts
@@ -1439,8 +1457,12 @@ function createLineEngine({
     }
     const cfg = getActiveConfig() || {}
     const proxies = Array.isArray(cfg.proxies) ? cfg.proxies : []
+    const roleCtx = buildRoleContext()
     for (const node of proxies) {
-      if (composerLib.canUseAsExit(node) && !map.has(node.name)) {
+      if (
+        composerLib.classifyProxyRole(node, roleCtx) === 'exit' &&
+        !map.has(node.name)
+      ) {
         map.set(node.name, node)
       }
     }
@@ -2456,6 +2478,8 @@ function createLineEngine({
 
   return {
     getStatus,
+    getFrontCandidates,
+    getExitNodesForPatrol,
     updateConditions,
     toggleFavorite,
     startPatrol,

@@ -608,21 +608,42 @@ function createProfilePublisher({
     return !fs.existsSync(favPath) && fs.existsSync(retiredPath)
   }
 
-  function applyOverlayToParsedBase(parsedBase, uid) {
+  function applyOverlayToParsedBase(parsedBase, uid, options = {}) {
     const overlayExits = getOverlayExitsForProfile(uid)
     if (overlayExits.length === 0) return parsedBase
 
-    const existingNames = new Set(
+    const baseProxyByName = new Map(
       (Array.isArray(parsedBase.proxies) ? parsedBase.proxies : [])
-        .map((p) => p?.name)
-        .filter(Boolean),
+        .filter((p) => p?.name)
+        .map((p) => [p.name, p]),
     )
-    const freshExits = overlayExits.filter(
-      (e) => e?.name && !existingNames.has(e.name),
-    )
+    const freshExits = []
+    for (const exitNode of overlayExits) {
+      if (!exitNode?.name) continue
+      const existingBase = baseProxyByName.get(exitNode.name)
+      if (existingBase) {
+        const baseEp = concreteNodeEndpointSignature(existingBase)
+        const exitEp = concreteNodeEndpointSignature(exitNode)
+        if (baseEp && exitEp && baseEp !== exitEp) {
+          writeLog?.(
+            'WARN',
+            `Skipped overlay exit "${exitNode.name}" due to name collision with base subscription proxy (${baseEp} vs ${exitEp}).`,
+          )
+        }
+        continue
+      }
+      freshExits.push(exitNode)
+    }
     if (freshExits.length === 0) return parsedBase
 
-    const composed = composerLib.composeChainProfile(parsedBase, freshExits)
+    const composeOpts = options?.providerNodes
+      ? { providerNodes: options.providerNodes }
+      : {}
+    const composed = composerLib.composeChainProfile(
+      parsedBase,
+      freshExits,
+      composeOpts,
+    )
     return composerLib.parseProfileYaml(composed.yaml)
   }
 

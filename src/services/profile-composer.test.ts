@@ -3,11 +3,14 @@ import { describe, expect, it } from 'vitest'
 import {
   canUseAsExit,
   canUseAsFront,
+  classifyProxyRole,
   composeChainProfile,
   extractEntryDns,
+  hasProxyGroupCycle,
   isRegionalFront,
   parseExitNodesYaml,
   parseProfileYaml,
+  ProfileComposeError,
   type ClashProxyNode,
 } from './profile-composer'
 
@@ -270,5 +273,289 @@ proxies:
     tls: true
 `)
     expect(fromMapping).toHaveLength(1)
+  })
+
+  it('B1 · P1-04: preserves original MATCH policy reachability, default traffic, member order, and DAG acyclicity when selecting existing Beta', () => {
+    // Case 1: Exact reproduced scenario (MATCH,Alpha; Alpha=[JP-01, DIRECT]; Beta=[DIRECT, HK-01]; preferredGroup=Beta)
+    const baseAlphaBeta = parseProfileYaml(`
+proxies:
+  - name: JP-01
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+  - name: HK-01
+    type: ss
+    server: 198.51.100.2
+    port: 8388
+proxy-groups:
+  - name: Alpha
+    type: select
+    proxies: [JP-01, DIRECT]
+  - name: Beta
+    type: select
+    proxies: [DIRECT, HK-01]
+rules:
+  - MATCH,Alpha
+`)
+    const res1 = composeChainProfile(baseAlphaBeta, [syntheticOpenVpnExit], {
+      preferredGroup: 'Beta',
+      preferredGroupMode: 'existing',
+    })
+    expect(res1.group).toBe('Beta')
+    expect(res1.catchAllGroup).toBe('Alpha')
+    // MATCH stays on Alpha so default traffic remains JP-01 (never flips to DIRECT!)
+    expect(res1.profile.rules).toEqual(['MATCH,Alpha'])
+    const alpha1 = res1.profile['proxy-groups']?.find((g) => g.name === 'Alpha')
+    const beta1 = res1.profile['proxy-groups']?.find((g) => g.name === 'Beta')
+    expect(alpha1?.proxies).toEqual(['JP-01', 'DIRECT', 'Beta'])
+    expect(beta1?.proxies).toEqual([
+      'DIRECT',
+      'HK-01',
+      'JP-01',
+      syntheticOpenVpnExit.name,
+    ])
+    expect(hasProxyGroupCycle(res1.profile['proxy-groups'] ?? [])).toBe(false)
+
+    // Case 2: Beta already routes to Alpha (Beta=[DIRECT, Alpha]) -> must NOT create Alpha->Beta->Alpha cycle!
+    // Wraps MATCH in a DAG catch-all `[Alpha, Beta]` so default stays Alpha and Beta order is intact.
+    const baseReverse = parseProfileYaml(`
+proxies:
+  - name: JP-01
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+proxy-groups:
+  - name: Alpha
+    type: select
+    proxies: [JP-01, DIRECT]
+  - name: Beta
+    type: select
+    proxies: [DIRECT, Alpha]
+rules:
+  - MATCH,Alpha
+`)
+    const res2 = composeChainProfile(baseReverse, [syntheticOpenVpnExit], {
+      preferredGroup: 'Beta',
+      preferredGroupMode: 'existing',
+    })
+    expect(res2.group).toBe('Beta')
+    expect(res2.catchAllGroup).toBe('默认分流')
+    expect(res2.profile.rules).toEqual(['MATCH,默认分流'])
+    const wrapper2 = res2.profile['proxy-groups']?.find(
+      (g) => g.name === '默认分流',
+    )
+    expect(wrapper2?.proxies).toEqual(['Alpha', 'Beta'])
+    const beta2 = res2.profile['proxy-groups']?.find((g) => g.name === 'Beta')
+    expect(beta2?.proxies).toEqual([
+      'DIRECT',
+      'Alpha',
+      'JP-01',
+      syntheticOpenVpnExit.name,
+    ])
+    expect(hasProxyGroupCycle(res2.profile['proxy-groups'] ?? [])).toBe(false)
+
+    // Case 3: Non-select MATCH (`url-test` AutoFast) + existing Beta -> wrapper preserves AutoFast default
+    const baseUrlTest = parseProfileYaml(`
+proxies:
+  - name: JP-01
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+proxy-groups:
+  - name: AutoFast
+    type: url-test
+    proxies: [JP-01]
+    url: https://www.google.co.jp
+    interval: 300
+  - name: Beta
+    type: select
+    proxies: [DIRECT, JP-01]
+rules:
+  - MATCH,AutoFast
+`)
+    const res3 = composeChainProfile(baseUrlTest, [syntheticOpenVpnExit], {
+      preferredGroup: 'Beta',
+      preferredGroupMode: 'existing',
+    })
+    expect(res3.catchAllGroup).toBe('默认分流')
+    expect(res3.profile.rules).toEqual(['MATCH,默认分流'])
+    expect(
+      res3.profile['proxy-groups']?.find((g) => g.name === '默认分流')?.proxies,
+    ).toEqual(['AutoFast', 'Beta'])
+    expect(hasProxyGroupCycle(res3.profile['proxy-groups'] ?? [])).toBe(false)
+
+    // Case 4: Distinguishes explicit existing vs explicit create & rejects unsupported FINAL rules
+    expect(() =>
+      composeChainProfile(baseAlphaBeta, [syntheticOpenVpnExit], {
+        preferredGroup: 'MissingGroup',
+        preferredGroupMode: 'existing',
+      }),
+    ).toThrowError(ProfileComposeError)
+    expect(() =>
+      composeChainProfile(baseUrlTest, [syntheticOpenVpnExit], {
+        preferredGroup: 'AutoFast',
+        preferredGroupMode: 'existing',
+      }),
+    ).toThrowError(ProfileComposeError)
+    expect(() =>
+      composeChainProfile(baseAlphaBeta, [syntheticOpenVpnExit], {
+        preferredGroup: 'Beta',
+        preferredGroupMode: 'create',
+      }),
+    ).toThrowError(ProfileComposeError)
+
+    const resCreate = composeChainProfile(
+      baseAlphaBeta,
+      [syntheticOpenVpnExit],
+      {
+        preferredGroup: 'NewChain',
+        preferredGroupMode: 'create',
+      },
+    )
+    expect(resCreate.group).toBe('NewChain')
+    expect(resCreate.profile.rules).toEqual(['MATCH,NewChain'])
+    expect(
+      resCreate.profile['proxy-groups']?.find((g) => g.name === 'NewChain')
+        ?.proxies?.[0],
+    ).toBe('Alpha')
+
+    const baseFinal = parseProfileYaml(`
+proxies:
+  - name: JP-01
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+proxy-groups:
+  - name: Alpha
+    type: select
+    proxies: [JP-01]
+rules:
+  - FINAL,Alpha
+`)
+    expect(() =>
+      composeChainProfile(baseFinal, [syntheticOpenVpnExit]),
+    ).toThrowError(/FINAL/)
+  })
+
+  it('B3 · P1-05: separates plain-name TLS front vs exit roles, requires provider files explicitly, and blocks name collisions', () => {
+    const plainBaseTls: ClashProxyNode = {
+      name: 'HK-TLS-Front',
+      type: 'http',
+      server: 'hk-sub.example.test',
+      port: 443,
+      tls: true,
+    }
+    const plainAttachedHttpsExit: ClashProxyNode = {
+      name: 'Tokyo',
+      type: 'http',
+      server: 'jp-exit.example.test',
+      port: 443,
+      tls: true,
+    }
+
+    // Mutually exclusive role classification across base, exit, and merged runtime contexts
+    expect(classifyProxyRole(plainBaseTls, { source: 'base' })).toBe('front')
+    expect(classifyProxyRole(plainBaseTls, {})).toBe('front')
+    expect(classifyProxyRole(plainAttachedHttpsExit, { source: 'exit' })).toBe(
+      'exit',
+    )
+    expect(
+      classifyProxyRole(plainAttachedHttpsExit, {
+        attachedExitNames: new Set(['Tokyo']),
+      }),
+    ).toBe('exit')
+    expect(
+      classifyProxyRole(plainBaseTls, {
+        attachedExitNames: new Set(['Tokyo']),
+      }),
+    ).toBe('front')
+    expect(classifyProxyRole(syntheticOpenVpnExit, { source: 'base' })).toBe(
+      'exit',
+    )
+
+    // File-provider-only base without injected providerNodes surfaces PROVIDER_FILES_REQUIRED
+    const fileProviderOnlyBase = parseProfileYaml(`
+proxy-providers:
+  corp:
+    type: file
+    path: ./providers/corp.yaml
+proxy-groups:
+  - name: Proxies
+    type: select
+    use: [corp]
+rules:
+  - MATCH,Proxies
+`)
+    let providerErr: unknown
+    try {
+      composeChainProfile(fileProviderOnlyBase, [plainAttachedHttpsExit])
+    } catch (err) {
+      providerErr = err
+    }
+    expect(providerErr).toBeInstanceOf(ProfileComposeError)
+    expect((providerErr as ProfileComposeError).code).toBe(
+      'PROVIDER_FILES_REQUIRED',
+    )
+
+    // With providerNodes injected (including a plain-name TLS front!), composes cleanly
+    const composedProvider = composeChainProfile(
+      fileProviderOnlyBase,
+      [syntheticOpenVpnExit, plainAttachedHttpsExit],
+      { providerNodes: { corp: [plainBaseTls] } },
+    )
+    expect(composedProvider.frontNodes.map((n) => n.name)).toEqual([
+      'A | corp | HK-TLS-Front',
+    ])
+    expect(composedProvider.published.map((n) => n.name)).toEqual([
+      syntheticOpenVpnExit.name,
+      'Tokyo',
+    ])
+
+    // Collision 1: Provider node collides with inline base proxy
+    const inlineCollisionBase = parseProfileYaml(`
+proxies:
+  - name: HK-01
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+proxy-providers:
+  airport:
+    type: file
+    path: providers/airport.yaml
+rules:
+  - MATCH,DIRECT
+`)
+    expect(() =>
+      composeChainProfile(inlineCollisionBase, [], {
+        providerNodes: {
+          airport: [
+            { name: 'HK-01', type: 'trojan', server: '198.51.100.9', port: 443 },
+          ],
+        },
+      }),
+    ).toThrowError(/Proxy name conflict/)
+
+    // Collision 2: Attached exit collides with inline base proxy
+    expect(() =>
+      composeChainProfile(inlineCollisionBase, [
+        { ...plainAttachedHttpsExit, name: 'HK-01' },
+      ]),
+    ).toThrowError(/Proxy name conflict/)
+
+    // Collision 3: Attached exit collides with provider raw node name or expanded alias
+    expect(() =>
+      composeChainProfile(
+        fileProviderOnlyBase,
+        [{ ...plainAttachedHttpsExit, name: 'HK-TLS-Front' }],
+        { providerNodes: { corp: [plainBaseTls] } },
+      ),
+    ).toThrowError(/Proxy name conflict/)
+    expect(() =>
+      composeChainProfile(
+        fileProviderOnlyBase,
+        [{ ...plainAttachedHttpsExit, name: 'A | corp | HK-TLS-Front' }],
+        { providerNodes: { corp: [plainBaseTls] } },
+      ),
+    ).toThrowError(/Proxy name conflict/)
   })
 })

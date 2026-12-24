@@ -43,6 +43,7 @@ const {
   transformProxiesToView,
 } = require('./proxy-chain.cjs')
 const { createProfilePublisher } = require('./profile-publisher.cjs')
+const { loadTrustedFileProviders } = require('./provider-loader.cjs')
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..')
 const DEFAULT_MIHOMO =
@@ -518,6 +519,23 @@ function buildDesktopClientScript(csrfToken, sessionHeaderName) {
       if (!res.ok) throw new Error(data.error || 'Toggle favorite failed');
       return data;
     },
+    async readProfileProviders(uid) {
+      const res = await fetch(
+        '/__engine/profile-providers?uid=' + encodeURIComponent(String(uid || '')),
+        { headers: authHeaders() },
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        return {
+          providerNodes: {},
+          error: data.error || 'Failed to load profile providers',
+        };
+      }
+      return {
+        providerNodes: data.providerNodes || {},
+        ...(data.error ? { error: data.error } : {}),
+      };
+    },
   };
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
   window.__TAURI_INTERNALS__ = {
@@ -823,6 +841,34 @@ async function startDesktopClient(options = {}) {
     return run
   }
 
+  function getAttachedExitNamesForProfile(uid) {
+    const targetUid =
+      uid || state.profiles.current || state.profiles.items[0]?.uid
+    const names = new Set()
+    if (profilePublisher && targetUid) {
+      for (const ref of profilePublisher.getRefsForProfile(targetUid)) {
+        if (typeof ref?.name === 'string' && ref.name) names.add(ref.name)
+      }
+    }
+    try {
+      const favDir = path.join(engineDir, 'favorites')
+      if (fs.existsSync(favDir)) {
+        for (const file of fs.readdirSync(favDir)) {
+          if (!file.endsWith('.json')) continue
+          try {
+            const parsed = JSON.parse(
+              fs.readFileSync(path.join(favDir, file), 'utf8'),
+            )
+            if (typeof parsed?.name === 'string' && parsed.name) {
+              names.add(parsed.name)
+            }
+          } catch {}
+        }
+      }
+    } catch {}
+    return [...names]
+  }
+
   function buildRenderedRuntimeConfig({
     uidOverride,
     profileItemOverride,
@@ -838,7 +884,19 @@ async function startDesktopClient(options = {}) {
         : readProfileYamlByUid(uid)
     let parsed = composerLib.parseProfileYaml(rawYaml)
     if (profilePublisher) {
-      parsed = profilePublisher.applyOverlayToParsedBase(parsed, uid)
+      const hasOverlay = profilePublisher.getRefsForProfile(uid).length > 0
+      let providerNodes
+      if (hasOverlay && parsed['proxy-providers']) {
+        const loaded = loadTrustedFileProviders({
+          parsedProfile: parsed,
+          trustedRootDir: coreHome,
+          composerLib,
+        })
+        providerNodes = loaded.providerNodes
+      }
+      parsed = profilePublisher.applyOverlayToParsedBase(parsed, uid, {
+        providerNodes,
+      })
     }
     const rendered = applyRuntimeOverrides(parsed, {
       apiPort,
@@ -2091,7 +2149,9 @@ async function startDesktopClient(options = {}) {
       case 'plugin:mihomo|get_base_config':
         return mihomoRequest(apiPort, secret, 'GET', '/configs')
       case 'get_runtime_config':
-        return sanitizeRuntimeConfigForClient(state.activeConfigObj)
+        return sanitizeRuntimeConfigForClient(state.activeConfigObj, {
+          attachedExitNames: getAttachedExitNamesForProfile(),
+        })
       case 'get_clash_mode': {
         const cfg = await mihomoRequest(apiPort, secret, 'GET', '/configs')
         return cfg?.mode || state.mode
@@ -2261,6 +2321,7 @@ async function startDesktopClient(options = {}) {
     qualityLib,
     getActiveConfig: () => state.activeConfigObj,
     getCurrentUid: () => state.profiles.current || state.profiles.items[0]?.uid,
+    getAttachedExitNames: () => getAttachedExitNamesForProfile(),
     capturePublishBaseline: () => profilePublisher.captureBaseline(),
     verifyPublishBaseline: (baseline) =>
       profilePublisher.verifyBaseline(baseline),
@@ -2474,6 +2535,39 @@ async function startDesktopClient(options = {}) {
         const result = await lineEngine.toggleFavorite(body)
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(result))
+        return
+      }
+      if (
+        urlObj.pathname === '/__engine/profile-providers' &&
+        req.method === 'GET'
+      ) {
+        sessionAuth.assertAuthorized(req, { requireCsrf: true })
+        const uid = String(urlObj.searchParams.get('uid') || '').trim()
+        if (!uid) {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'Missing profile uid' }))
+          return
+        }
+        try {
+          const rawYaml = readProfileYamlByUid(uid)
+          const parsed = composerLib.parseProfileYaml(rawYaml)
+          const { providerNodes } = loadTrustedFileProviders({
+            parsedProfile: parsed,
+            trustedRootDir: coreHome,
+            composerLib,
+          })
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ providerNodes }))
+        } catch (err) {
+          res.writeHead(422, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              providerNodes: {},
+              error: err?.message || 'Failed to load profile providers',
+              code: err?.code || 'PROVIDER_LOAD_FAILED',
+            }),
+          )
+        }
         return
       }
       if (urlObj.pathname === '/__archive_stamp' && req.method === 'GET') {

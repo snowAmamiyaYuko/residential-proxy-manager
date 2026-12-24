@@ -208,7 +208,7 @@ async function readJsonBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
   }
 }
 
-function sanitizeRuntimeConfigForClient(cfg) {
+function sanitizeRuntimeConfigForClient(cfg, options = {}) {
   if (!cfg || typeof cfg !== 'object') return null
   const proxies = Array.isArray(cfg.proxies)
     ? cfg.proxies
@@ -256,6 +256,15 @@ function sanitizeRuntimeConfigForClient(cfg) {
     proxies,
     'proxy-groups': proxyGroups,
     rules: Array.isArray(cfg.rules) ? [...cfg.rules] : [],
+  }
+  if (Array.isArray(options?.attachedExitNames)) {
+    safeCfg.attachedExitNames = [
+      ...new Set(
+        options.attachedExitNames.filter(
+          (name) => typeof name === 'string' && name.length > 0,
+        ),
+      ),
+    ]
   }
   if (cfg.tun && typeof cfg.tun === 'object') {
     safeCfg.tun = {

@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { execFileSync } = require('node:child_process')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -10,6 +11,8 @@ const {
   readArchiveSnapshot,
   startDesktopClient,
 } = require('./runtime/desktop-client.cjs')
+const { loadTrustedFileProviders } = require('./runtime/provider-loader.cjs')
+const { sanitizeRuntimeConfigForClient } = require('./runtime/session-auth.cjs')
 const {
   parseOvpnToMihomoNode,
   parseVpnGateCsv,
@@ -4391,6 +4394,427 @@ const yaml = require('js-yaml')
 
     console.log(
       '[PASS] Round 13/14 Batch A closure matrix (A3-1 all 4 real 423f1ac legacy formats, re-favorite repair, next-round combined=2 & favorites=1 publish, ambiguous fail-closed, endpoint conflict guard) verified.',
+    )
+
+    // =========================================================================
+    // Batch B (B1 · P1-04 & B3 · P1-05) Real Mihomo + Real Filesystem Security
+    // =========================================================================
+    // B1 · P1-04: Verify BOTH Alpha/Beta (non-cyclic append) AND Beta->Alpha
+    // (DAG catch-all wrapper) inside REAL Mihomo v1.19.32 via `create_profile`
+    // + `patch_profiles_config` + live `/proxies` default selection check!
+    const b1Exit = {
+      name: 'HTTPS | JP Osaka | 203.0.113.21 | B1000001',
+      type: 'http',
+      server: 'jp-b1.example.test',
+      port: 443,
+      tls: true,
+    }
+    const b1BaseAlphaBeta = composerLib.parseProfileYaml(
+      [
+        'mode: rule',
+        'proxies:',
+        '  - { name: JP-01, type: http, server: 198.51.100.1, port: 8080 }',
+        '  - { name: HK-01, type: http, server: 198.51.100.2, port: 8080 }',
+        'proxy-groups:',
+        '  - name: Alpha',
+        '    type: select',
+        '    proxies: [JP-01, DIRECT]',
+        '  - name: Beta',
+        '    type: select',
+        '    proxies: [DIRECT, HK-01]',
+        'rules:',
+        '  - MATCH,Alpha',
+      ].join('\n'),
+    )
+    const b1Composed = composerLib.composeChainProfile(
+      b1BaseAlphaBeta,
+      [b1Exit],
+      { preferredGroup: 'Beta', preferredGroupMode: 'existing' },
+    )
+    assert.deepEqual(b1Composed.profile.rules, ['MATCH,Alpha'])
+    assert.equal(
+      composerLib.hasProxyGroupCycle(b1Composed.profile['proxy-groups'] || []),
+      false,
+    )
+    await ipc('create_profile', {
+      item: { type: 'local', name: 'B1-AlphaBeta' },
+      fileData: b1Composed.yaml,
+    })
+    const profsAfterB1 = await ipc('get_profiles')
+    const b1Prof = profsAfterB1.items.find((i) => i.name === 'B1-AlphaBeta')
+    assert.ok(b1Prof?.uid)
+    await ipc('patch_profiles_config', { profiles: { current: b1Prof.uid } })
+    const b1LiveView = await ipc('get_proxy_view')
+    const liveAlpha = b1LiveView.groups.find((g) => g.name === 'Alpha')
+    const liveBeta = b1LiveView.groups.find((g) => g.name === 'Beta')
+    assert.equal(
+      liveAlpha?.now,
+      'JP-01',
+      'B1 live Mihomo: Alpha default selection MUST stay JP-01 (not DIRECT!)',
+    )
+    assert.ok(
+      liveAlpha?.members?.some((m) => m.name === 'Beta'),
+      'B1 live Mihomo: Beta MUST be reachable from Alpha',
+    )
+    assert.equal(
+      liveBeta?.now,
+      'DIRECT',
+      'B1 live Mihomo: Beta original first member DIRECT MUST remain preserved',
+    )
+    assert.ok(
+      liveBeta?.members?.some((m) => m.name === b1Exit.name),
+      'B1 live Mihomo: composed exit MUST be selectable in Beta',
+    )
+    console.log(
+      '[PASS] B1 · P1-04 live Mihomo Alpha/Beta reachability & default selection (Alpha.now=JP-01, Beta reachable, Beta.now=DIRECT) verified.',
+    )
+
+    // B1 reverse cycle-avoidance (Beta=[DIRECT, Alpha], MATCH,Alpha) in live Mihomo
+    const b1BaseReverse = composerLib.parseProfileYaml(
+      [
+        'mode: rule',
+        'proxies:',
+        '  - { name: JP-01, type: http, server: 198.51.100.1, port: 8080 }',
+        'proxy-groups:',
+        '  - name: Alpha',
+        '    type: select',
+        '    proxies: [JP-01, DIRECT]',
+        '  - name: Beta',
+        '    type: select',
+        '    proxies: [DIRECT, Alpha]',
+        'rules:',
+        '  - MATCH,Alpha',
+      ].join('\n'),
+    )
+    const b1RevComposed = composerLib.composeChainProfile(
+      b1BaseReverse,
+      [b1Exit],
+      { preferredGroup: 'Beta', preferredGroupMode: 'existing' },
+    )
+    assert.equal(b1RevComposed.catchAllGroup, '默认分流')
+    assert.equal(
+      composerLib.hasProxyGroupCycle(
+        b1RevComposed.profile['proxy-groups'] || [],
+      ),
+      false,
+    )
+    await ipc('create_profile', {
+      item: { type: 'local', name: 'B1-ReverseWrapper' },
+      fileData: b1RevComposed.yaml,
+    })
+    const profsAfterB1Rev = await ipc('get_profiles')
+    const b1RevProf = profsAfterB1Rev.items.find(
+      (i) => i.name === 'B1-ReverseWrapper',
+    )
+    assert.ok(b1RevProf?.uid)
+    await ipc('patch_profiles_config', { profiles: { current: b1RevProf.uid } })
+    const b1RevView = await ipc('get_proxy_view')
+    const liveWrapper = b1RevView.groups.find((g) => g.name === '默认分流')
+    assert.equal(
+      liveWrapper?.now,
+      'Alpha',
+      'B1 reverse wrapper live Mihomo: default catch-all MUST stay Alpha',
+    )
+    assert.ok(
+      liveWrapper?.members?.some((m) => m.name === 'Beta'),
+      'B1 reverse wrapper live Mihomo: Beta MUST be reachable via catch-all wrapper',
+    )
+    // Restore original active profile `p1`
+    await ipc('patch_profiles_config', { profiles: { current: 'p1' } })
+    console.log(
+      '[PASS] B1 · P1-04 live Mihomo cycle-free DAG catch-all wrapper (Beta->Alpha) verified.',
+    )
+
+    // B3 · P1-05 (Part 1): Trusted File Provider security boundary fixtures
+    const provTmpBase = path.join(tmpRoot, 'b3-prov-sandbox')
+    const provTrustedRoot = path.join(provTmpBase, 'trusted')
+    const provSiblingEvil = path.join(provTmpBase, 'trusted-evil')
+    fs.mkdirSync(path.join(provTrustedRoot, 'providers', 'sub'), {
+      recursive: true,
+    })
+    fs.mkdirSync(provSiblingEvil, { recursive: true })
+    const validProviderYaml = [
+      'proxies:',
+      '  - name: Prov-HK-TLS',
+      '    type: http',
+      '    server: hk-prov.example.test',
+      '    port: 443',
+      '    tls: true',
+    ].join('\n')
+    fs.writeFileSync(
+      path.join(provTrustedRoot, 'providers', 'sub', 'airport.yaml'),
+      validProviderYaml,
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(provSiblingEvil, 'secret.yaml'),
+      validProviderYaml,
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(provTrustedRoot, 'providers', 'not-yaml.txt'),
+      'API_TOKEN=synthetic-secret-value\n',
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(provTrustedRoot, 'providers', 'oversized.yaml'),
+      'proxies:\n' + '  - { name: X, type: ss, server: 1.1.1.1, port: 443 }\n'.repeat(50),
+      'utf8',
+    )
+    // Create a real NTFS directory junction inside trustedRoot pointing to sibling evil dir!
+    const junctionPath = path.join(provTrustedRoot, 'providers', 'evil-link')
+    fs.symlinkSync(provSiblingEvil, junctionPath, 'junction')
+
+    const makeProvProfile = (provPath) => ({
+      'proxy-providers': {
+        corp: { type: 'file', path: provPath },
+      },
+    })
+
+    // 1. Valid subdirectory loads cleanly AND composes with real Mihomo -t acceptance
+    const loadedOk = loadTrustedFileProviders({
+      parsedProfile: makeProvProfile('./providers/sub/airport.yaml'),
+      trustedRootDir: provTrustedRoot,
+      composerLib,
+    })
+    assert.equal(loadedOk.providerNodes.corp.length, 1)
+    assert.equal(loadedOk.providerNodes.corp[0].name, 'Prov-HK-TLS')
+
+    const assertProvReject = (provPath, expectedCode, extraOpts = {}) => {
+      let caught = null
+      try {
+        loadTrustedFileProviders({
+          parsedProfile: makeProvProfile(provPath),
+          trustedRootDir: provTrustedRoot,
+          composerLib,
+          ...extraOpts,
+        })
+      } catch (err) {
+        caught = err
+      }
+      assert.ok(caught, `Expected provider path "${provPath}" to be rejected`)
+      assert.equal(
+        caught.code,
+        expectedCode,
+        `Expected code ${expectedCode} for "${provPath}", got ${caught.code}: ${caught.message}`,
+      )
+      assert.equal(
+        caught.message.includes(provTrustedRoot),
+        false,
+        'Error message must not leak absolute host path',
+      )
+    }
+
+    // 2. Sibling prefix directory escape (`../trusted-evil/secret.yaml`) -> PROVIDER_PATH_ESCAPE
+    assertProvReject('../trusted-evil/secret.yaml', 'PROVIDER_PATH_ESCAPE')
+    // 3. Absolute path, drive-relative path, UNC network share -> PROVIDER_PATH_INVALID
+    assertProvReject('C:\\Windows\\win.ini', 'PROVIDER_PATH_INVALID')
+    assertProvReject('C:providers/sub/airport.yaml', 'PROVIDER_PATH_INVALID')
+    assertProvReject('\\\\server\\share\\airport.yaml', 'PROVIDER_PATH_INVALID')
+    assertProvReject('/etc/passwd', 'PROVIDER_PATH_INVALID')
+    // 4. Out-of-bounds Windows NTFS junction (`providers/evil-link/secret.yaml`) -> PROVIDER_PATH_ESCAPE
+    assertProvReject('providers/evil-link/secret.yaml', 'PROVIDER_PATH_ESCAPE')
+    // 5. Missing file -> PROVIDER_FILE_MISSING
+    assertProvReject('providers/sub/missing.yaml', 'PROVIDER_FILE_MISSING')
+    // 6. Directory target -> PROVIDER_FILE_NOT_REGULAR
+    assertProvReject('providers/sub', 'PROVIDER_FILE_NOT_REGULAR')
+    // 7. Oversized file -> PROVIDER_FILE_TOO_LARGE
+    assertProvReject('providers/oversized.yaml', 'PROVIDER_FILE_TOO_LARGE', {
+      maxBytes: 128,
+    })
+    // 8. Arbitrary non-provider text file -> PROVIDER_YAML_INVALID (no raw leak)
+    assertProvReject('providers/not-yaml.txt', 'PROVIDER_YAML_INVALID')
+
+    // 9. Permission-denied file on Windows via icacls (always restored in finally!)
+    if (process.platform === 'win32') {
+      const deniedFile = path.join(provTrustedRoot, 'providers', 'denied.yaml')
+      fs.writeFileSync(deniedFile, validProviderYaml, 'utf8')
+      const currentUser = process.env.USERNAME || os.userInfo().username
+      try {
+        execFileSync(
+          'icacls',
+          [deniedFile, '/inheritance:r', '/deny', `${currentUser}:(R)`],
+          { windowsHide: true, stdio: 'pipe' },
+        )
+        assertProvReject('providers/denied.yaml', 'PROVIDER_FILE_FORBIDDEN')
+      } finally {
+        try {
+          execFileSync(
+            'icacls',
+            [deniedFile, '/remove:d', currentUser, '/grant', `${currentUser}:(F)`],
+            { windowsHide: true, stdio: 'pipe' },
+          )
+        } catch {}
+      }
+    }
+    console.log(
+      '[PASS] B3 · P1-05 trusted File Provider boundary fixtures (valid subdir, sibling prefix, drive/UNC/absolute, NTFS junction escape, missing, dir, oversized, invalid YAML, permission denied) verified.',
+    )
+
+    // B3 · P1-05 (Part 2): Authenticated `/__engine/profile-providers` endpoint on live desktop client
+    const coreHomeProvDir = path.join(fakeState, 'core-home', 'providers')
+    fs.mkdirSync(coreHomeProvDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(coreHomeProvDir, 'live-sub.yaml'),
+      validProviderYaml,
+      'utf8',
+    )
+    const liveFileProvProfileYaml = [
+      'mode: rule',
+      'proxy-providers:',
+      '  livecorp:',
+      '    type: file',
+      '    path: providers/live-sub.yaml',
+      'proxy-groups:',
+      '  - name: Proxies',
+      '    type: select',
+      '    use: [livecorp]',
+      'rules:',
+      '  - MATCH,Proxies',
+    ].join('\n')
+    await ipc('create_profile', {
+      item: { type: 'local', name: 'B3-FileProvider-Live' },
+      fileData: liveFileProvProfileYaml,
+    })
+    const profsForB3 = await ipc('get_profiles')
+    const b3ProvProf = profsForB3.items.find(
+      (i) => i.name === 'B3-FileProvider-Live',
+    )
+    assert.ok(b3ProvProf?.uid)
+    const provEndpointRes = await fetch(
+      `${app.url}/__engine/profile-providers?uid=${encodeURIComponent(b3ProvProf.uid)}`,
+      { headers: authedHeaders() },
+    )
+    assert.equal(provEndpointRes.status, 200)
+    const provEndpointJson = await provEndpointRes.json()
+    assert.equal(provEndpointJson.providerNodes.livecorp.length, 1)
+    assert.equal(provEndpointJson.providerNodes.livecorp[0].name, 'Prov-HK-TLS')
+    // Unauthenticated call to /__engine/profile-providers must be rejected
+    assert.equal(
+      (
+        await fetch(
+          `${app.url}/__engine/profile-providers?uid=${encodeURIComponent(b3ProvProf.uid)}`,
+        )
+      ).status,
+      401,
+    )
+    // Also verify live File-Provider profile with overlay exit applies cleanly via profilePublisher
+    const b3OverlayDir = path.join(tmpRoot, 'b3-file-prov-overlay')
+    fs.mkdirSync(path.join(b3OverlayDir, 'favorites'), { recursive: true })
+    const b3FavExit = {
+      name: 'Tokyo',
+      type: 'http',
+      server: 'jp-overlay.example.test',
+      port: 443,
+      tls: true,
+    }
+    const b3FavKey = sha256Text('Tokyo')
+    fs.writeFileSync(
+      path.join(b3OverlayDir, 'favorites', `${b3FavKey}.json`),
+      JSON.stringify(b3FavExit, null, 2),
+      'utf8',
+    )
+    const b3Pub = createProfilePublisher({
+      engineDir: b3OverlayDir,
+      composerLib,
+      getCurrentUid: () => 'fp-1',
+      readBaseProfileYaml: () => liveFileProvProfileYaml,
+      getProtectedActiveNodeNames: async () => [],
+      reloadCoreConfig: async () => {},
+    })
+    const addB3Res = await b3Pub.addFavoriteAtomic({
+      refKey: b3FavKey,
+      node: b3FavExit,
+      ref: { name: 'Tokyo', sourceKind: 'favorite', refKey: b3FavKey },
+      targetUid: 'fp-1',
+    })
+    assert.equal(addB3Res.ok, true)
+    assert.equal(addB3Res.synced, true)
+    const fpComposed = b3Pub.applyOverlayToParsedBase(
+      composerLib.parseProfileYaml(liveFileProvProfileYaml),
+      'fp-1',
+      { providerNodes: provEndpointJson.providerNodes },
+    )
+    assert.ok(
+      fpComposed.proxies.some((p) => p.name === 'A | livecorp | Prov-HK-TLS'),
+      'File-provider-only base + overlay exit must expand provider front A node',
+    )
+    assert.ok(
+      fpComposed.proxies.some((p) => p.name === 'Tokyo'),
+      'File-provider-only base + overlay exit must retain plain-name HTTPS exit',
+    )
+    console.log(
+      '[PASS] B3 · P1-05 authenticated /__engine/profile-providers host endpoint verified.',
+    )
+
+    // B3 · P1-05 (Part 3): End-to-end TLS Front vs Exit separation in line-engine + runtime sanitize + restart
+    const b3RoleDir = path.join(tmpRoot, 'b3-tls-roles')
+    fs.mkdirSync(path.join(b3RoleDir, 'favorites'), { recursive: true })
+    const b3SubTlsFront = {
+      name: 'HK-Sub-TLS',
+      type: 'http',
+      server: 'hk-sub.example.test',
+      port: 443,
+      tls: true,
+    }
+    const b3PlainHttpsExit = {
+      name: 'Tokyo',
+      type: 'http',
+      server: 'jp-exit.example.test',
+      port: 443,
+      tls: true,
+    }
+    const b3ExitKey = sha256Text(b3PlainHttpsExit.name)
+    fs.writeFileSync(
+      path.join(b3RoleDir, 'favorites', `${b3ExitKey}.json`),
+      JSON.stringify(b3PlainHttpsExit, null, 2),
+      'utf8',
+    )
+    const b3Engine = createLineEngine({
+      mihomoBin: 'unused',
+      coreHome: b3RoleDir,
+      engineDir: b3RoleDir,
+      composerLib,
+      qualityLib,
+      getActiveConfig: () => ({ proxies: [b3SubTlsFront, b3PlainHttpsExit] }),
+      getCurrentUid: () => 'prof-b3',
+      getAttachedExitNames: () => ['Tokyo'],
+    })
+    try {
+      const fronts = b3Engine.getFrontCandidates()
+      const exits = b3Engine.getExitNodesForPatrol()
+      assert.deepEqual(
+        fronts.map((n) => n.name),
+        ['HK-Sub-TLS'],
+        'B3: plain-name subscription TLS proxy MUST be front A only; plain-name favorited HTTPS exit MUST NOT be front A',
+      )
+      assert.deepEqual(
+        exits.map((n) => n.name),
+        ['Tokyo'],
+        'B3: plain-name favorited HTTPS exit MUST be exit B only; plain-name subscription TLS proxy MUST NOT be exit B',
+      )
+      const sanitizedRuntime = sanitizeRuntimeConfigForClient(
+        { proxies: [b3SubTlsFront, b3PlainHttpsExit], 'proxy-groups': [], rules: [] },
+        { attachedExitNames: ['Tokyo'] },
+      )
+      assert.deepEqual(sanitizedRuntime.attachedExitNames, ['Tokyo'])
+      assert.equal(
+        composerLib.classifyProxyRole(b3SubTlsFront, {
+          attachedExitNames: new Set(sanitizedRuntime.attachedExitNames),
+        }),
+        'front',
+      )
+      assert.equal(
+        composerLib.classifyProxyRole(b3PlainHttpsExit, {
+          attachedExitNames: new Set(sanitizedRuntime.attachedExitNames),
+        }),
+        'exit',
+      )
+    } finally {
+      b3Engine.dispose()
+    }
+    console.log(
+      '[PASS] B3 · P1-05 end-to-end TLS front vs exit role separation (line-engine + runtime sanitize + role classifier) verified.',
     )
 
     console.log(

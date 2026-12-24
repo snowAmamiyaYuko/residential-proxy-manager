@@ -40,9 +40,12 @@ import {
   composeChainProfile,
   extractEntryDns,
   isRegionalFront,
+  listExternalProviders,
   parseExitNodesYaml,
   parseProfileYaml,
-  type ComposedProfileResult,
+  parseProviderNodesYaml,
+  type ClashProxyNode,
+  type PreferredGroupMode,
 } from '@/services/profile-composer'
 import {
   createDefaultScreeningConditions,
@@ -52,6 +55,26 @@ import {
   type PublishMode,
   type ScreeningConditions,
 } from '@/services/quality-library'
+
+import {
+  createChainComposeSourceController,
+  createInitialChainComposeSourceState,
+  type ChainComposeSourceState,
+  type ProfileProvidersLoadResult,
+} from './chain-compose-source'
+
+interface StandaloneEngineBridge {
+  readProfileProviders?: (
+    uid: string,
+  ) => Promise<ProfileProvidersLoadResult | null>
+}
+
+function getStandaloneEngineBridge(): StandaloneEngineBridge | undefined {
+  if (typeof window === 'undefined') return undefined
+  return (
+    window as Window & { __VFC_LINE_ENGINE__?: StandaloneEngineBridge }
+  ).__VFC_LINE_ENGINE__
+}
 
 export interface ChainComposeDialogRef {
   open: () => void
@@ -67,21 +90,59 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
   const { profiles } = useProfiles()
   const archiveState = use(LineArchiveContext)
 
-  const [open, setOpen] = useState(false)
-  const [selectedUid, setSelectedUid] = useState('')
-  const [baseYaml, setBaseYaml] = useState('')
-  const [exitYaml, setExitYaml] = useState('')
+  const [sourceState, setSourceState] = useState<ChainComposeSourceState>(() =>
+    createInitialChainComposeSourceState(),
+  )
+  const [preferredGroupMode, setPreferredGroupMode] =
+    useState<PreferredGroupMode>('auto')
   const [preferredGroup, setPreferredGroup] = useState('')
   const [outputName, setOutputName] = useState('')
   const [conditions, setConditions] = useState<ScreeningConditions>(() =>
     createDefaultScreeningConditions(),
   )
-  const [result, setResult] = useState<ComposedProfileResult | null>(null)
-  const [errorMsg, setErrorMsg] = useState('')
   const [saving, setSaving] = useState(false)
 
   const baseFileInputRef = useRef<HTMLInputElement>(null)
   const exitFileInputRef = useRef<HTMLInputElement>(null)
+  const providerFileInputRef = useRef<HTMLInputElement>(null)
+  const activeProviderTargetRef = useRef<string>('')
+  const readFailedRef = useRef('')
+  readFailedRef.current = t('profiles.modals.chainCompose.readFailed')
+
+  const controllerRef = useRef<ReturnType<
+    typeof createChainComposeSourceController
+  > | null>(null)
+  if (!controllerRef.current) {
+    controllerRef.current = createChainComposeSourceController({
+      readProfileFile: (uid) => readProfileFile(uid),
+      readProfileProviders: (uid) => {
+        const bridge = getStandaloneEngineBridge()
+        if (typeof bridge?.readProfileProviders !== 'function') {
+          return Promise.resolve(null)
+        }
+        return bridge.readProfileProviders(uid)
+      },
+      get readFailedMessage() {
+        return readFailedRef.current
+      },
+      onStateChange: (next) => setSourceState(next),
+    })
+  }
+  const controller = controllerRef.current
+
+  const {
+    open,
+    selectedUid,
+    baseSourceKind,
+    baseYaml,
+    exitYaml,
+    loadingBase,
+    loadingExit,
+    providerNodes,
+    providerError,
+    result,
+    errorMsg,
+  } = sourceState
 
   const profileOptions = useMemo(
     () =>
@@ -91,18 +152,27 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
     [profiles?.items],
   )
 
-  const loadProfileByUid = useLockFn(async (uid: string) => {
-    setSelectedUid(uid)
-    setErrorMsg('')
-    setResult(null)
-    if (!uid) return
-    try {
-      const content = await readProfileFile(uid)
-      setBaseYaml(content)
-    } catch {
-      setErrorMsg(t('profiles.modals.chainCompose.readFailed'))
+  const parsedBaseMeta = useMemo(() => {
+    if (!baseYaml.trim()) {
+      return {
+        selectGroups: [] as string[],
+        externalProviders: [] as ReturnType<typeof listExternalProviders>,
+      }
     }
-  })
+    try {
+      const doc = parseProfileYaml(baseYaml)
+      const selectGroups = (doc['proxy-groups'] ?? [])
+        .filter((g) => g?.type === 'select' && typeof g.name === 'string')
+        .map((g) => g.name)
+      const externalProviders = listExternalProviders(doc)
+      return { selectGroups, externalProviders }
+    } catch {
+      return {
+        selectGroups: [] as string[],
+        externalProviders: [] as ReturnType<typeof listExternalProviders>,
+      }
+    }
+  }, [baseYaml])
 
   const defaultProfileUid = profiles?.current || profileOptions[0]?.uid || ''
 
@@ -110,18 +180,13 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
     ref,
     () => ({
       open: () => {
-        setOpen(true)
-        setErrorMsg('')
-        setResult(null)
         if (!outputName) {
           setOutputName(t('profiles.modals.chainCompose.defaultOutputName'))
         }
-        if (defaultProfileUid && !baseYaml) {
-          void loadProfileByUid(defaultProfileUid)
-        }
+        controller.openDialog(defaultProfileUid || undefined)
       },
     }),
-    [baseYaml, defaultProfileUid, loadProfileByUid, outputName, t],
+    [controller, defaultProfileUid, outputName, t],
   )
 
   const qualitySummary = useMemo(() => {
@@ -159,26 +224,40 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
   }, [archiveState?.archive, conditions])
 
   const handleImportFile =
-    (target: 'base' | 'exit') =>
-    async (event: ChangeEvent<HTMLInputElement>) => {
+    (target: 'base' | 'exit') => (event: ChangeEvent<HTMLInputElement>) => {
       const file = event.target.files?.[0]
       event.target.value = ''
       if (!file) return
-      const text = await file.text()
-      setErrorMsg('')
-      setResult(null)
       if (target === 'base') {
-        setSelectedUid('')
-        setBaseYaml(text)
+        void controller.importBaseFile(() => file.text())
       } else {
-        setExitYaml(text)
+        void controller.importExitFile(() => file.text())
       }
     }
 
+  const handleImportProviderFile = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    const providerName = activeProviderTargetRef.current
+    if (!file || !providerName) return
+    void controller.importProviderFile(
+      providerName,
+      () => file.text(),
+      parseProviderNodesYaml,
+    )
+  }
+
   const handleCompose = () => {
-    setErrorMsg('')
+    if (loadingBase || loadingExit) return
+    if (providerError) {
+      controller.setComposeOutcome(null, providerError)
+      return
+    }
     if (!baseYaml.trim()) {
-      setErrorMsg(t('profiles.modals.chainCompose.emptyBase'))
+      controller.setComposeOutcome(
+        null,
+        t('profiles.modals.chainCompose.emptyBase'),
+      )
       return
     }
     try {
@@ -186,22 +265,26 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
       const exits = parseExitNodesYaml(exitYaml)
       const composed = composeChainProfile(base, exits, {
         preferredGroup: preferredGroup.trim() || undefined,
+        preferredGroupMode,
+        providerNodes: providerNodes as Record<string, ClashProxyNode[]>,
       })
-      setResult(composed)
+      controller.setComposeOutcome(composed, '')
     } catch (error) {
-      setResult(null)
-      setErrorMsg(error instanceof Error ? error.message : String(error))
+      controller.setComposeOutcome(
+        null,
+        error instanceof Error ? error.message : String(error),
+      )
     }
   }
 
   const handleCopy = async () => {
-    if (!result) return
+    if (!controller.canExportOrSave() || !result) return
     await navigator.clipboard.writeText(result.yaml)
     showNotice.success(t('profiles.modals.chainCompose.copied'))
   }
 
   const handleDownload = () => {
-    if (!result) return
+    if (!controller.canExportOrSave() || !result) return
     const safeName = (
       outputName.trim() || t('profiles.modals.chainCompose.defaultOutputName')
     ).replace(/[\\/:*?"<>|]+/g, '_')
@@ -215,9 +298,10 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
   }
 
   const handleSaveAsProfile = useLockFn(async () => {
-    if (!result) return
+    if (!controller.canExportOrSave() || !result) return
+    const saveSession = controller.getSession()
+    const snapshot = result
     setSaving(true)
-    setErrorMsg('')
     try {
       const name =
         outputName.trim() || t('profiles.modals.chainCompose.defaultOutputName')
@@ -227,21 +311,26 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
             {
               type: 'local',
               name,
-              desc: `${result.group} · A:${result.frontNodes.length} · B:${result.published.length}`,
+              desc: `${snapshot.group} · A:${snapshot.frontNodes.length} · B:${snapshot.published.length}`,
             },
-            result.yaml,
+            snapshot.yaml,
           ),
         { id: 'create-composed-profile', errorNotice: false },
       )
       await onSaved()
       showNotice.success(t('profiles.modals.chainCompose.saved'))
-      setOpen(false)
+      if (controller.getSession() === saveSession) {
+        controller.closeDialog()
+      }
     } catch (error) {
-      setErrorMsg(
-        error instanceof Error
-          ? error.message
-          : t('profiles.modals.chainCompose.saveFailed'),
-      )
+      if (controller.getSession() === saveSession) {
+        controller.setComposeOutcome(
+          snapshot,
+          error instanceof Error
+            ? error.message
+            : t('profiles.modals.chainCompose.saveFailed'),
+        )
+      }
     } finally {
       setSaving(false)
     }
@@ -273,8 +362,8 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
       contentSx={{ width: 680, maxWidth: '92vw', maxHeight: '76vh', pt: 1 }}
       cancelBtn={t('shared.actions.close')}
       disableOk
-      onCancel={() => setOpen(false)}
-      onClose={() => setOpen(false)}
+      onCancel={() => controller.closeDialog()}
+      onClose={() => controller.closeDialog()}
     >
       <Stack spacing={1.5}>
         <Box
@@ -472,7 +561,7 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
             <Select
               label={t('profiles.modals.chainCompose.selectProfile')}
               value={selectedUid}
-              onChange={(e) => void loadProfileByUid(e.target.value)}
+              onChange={(e) => void controller.selectProfile(e.target.value)}
             >
               {profileOptions.map((item) => (
                 <MenuItem key={item.uid ?? item.name} value={item.uid ?? ''}>
@@ -494,9 +583,15 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
             type="file"
             accept=".yaml,.yml,.txt"
             hidden
-            onChange={(e) => void handleImportFile('base')(e)}
+            onChange={(e) => handleImportFile('base')(e)}
           />
         </Stack>
+
+        {(loadingBase || loadingExit) && (
+          <Typography variant="caption" color="text.secondary">
+            {t('profiles.modals.chainCompose.loadingSource')}
+          </Typography>
+        )}
 
         <TextField
           size="small"
@@ -505,16 +600,81 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
           maxRows={7}
           label={t('profiles.modals.chainCompose.baseYamlLabel')}
           value={baseYaml}
-          onChange={(e) => {
-            setBaseYaml(e.target.value)
-            setResult(null)
-          }}
+          onChange={(e) => controller.editBaseYaml(e.target.value)}
           slotProps={{
             input: {
               sx: { fontFamily: 'monospace', fontSize: 12 },
             },
           }}
         />
+
+        {parsedBaseMeta.externalProviders.length > 0 && (
+          <Box
+            sx={{
+              p: 1,
+              borderRadius: 1.5,
+              background: 'var(--sub-card)',
+              border: '1px solid var(--divider-color)',
+            }}
+          >
+            <Typography
+              variant="caption"
+              sx={{ display: 'block', mb: 0.75, fontWeight: 500 }}
+            >
+              {t('profiles.modals.chainCompose.providerSectionTitle')}
+            </Typography>
+            {baseSourceKind !== 'profile' && (
+              <Typography
+                variant="caption"
+                color="text.secondary"
+                sx={{ display: 'block', mb: 0.75 }}
+              >
+                {t('profiles.modals.chainCompose.providerNoTrustedDir')}
+              </Typography>
+            )}
+            <Stack spacing={0.5}>
+              {parsedBaseMeta.externalProviders.map((prov) => {
+                const loadedCount = providerNodes[prov.name]?.length ?? 0
+                return (
+                  <Stack
+                    key={prov.name}
+                    direction="row"
+                    spacing={1}
+                    sx={{ alignItems: 'center', justifyContent: 'space-between' }}
+                  >
+                    <Typography variant="caption">
+                      {prov.name} ({prov.type}) —{' '}
+                      {loadedCount > 0
+                        ? t('profiles.modals.chainCompose.providerLoaded', {
+                            count: loadedCount,
+                          })
+                        : t('profiles.modals.chainCompose.providerUnloaded')}
+                    </Typography>
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      onClick={() => {
+                        activeProviderTargetRef.current = prov.name
+                        providerFileInputRef.current?.click()
+                      }}
+                    >
+                      {t('profiles.modals.chainCompose.providerSelectFile')}
+                    </Button>
+                  </Stack>
+                )
+              })}
+            </Stack>
+            <input
+              ref={providerFileInputRef}
+              type="file"
+              accept=".yaml,.yml,.txt"
+              hidden
+              onChange={handleImportProviderFile}
+            />
+          </Box>
+        )}
+
+        {providerError && <Alert severity="error">{providerError}</Alert>}
 
         <Stack spacing={0.75}>
           <Stack
@@ -535,7 +695,7 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
               type="file"
               accept=".yaml,.yml,.txt"
               hidden
-              onChange={(e) => void handleImportFile('exit')(e)}
+              onChange={(e) => handleImportFile('exit')(e)}
             />
           </Stack>
           <TextField
@@ -545,10 +705,7 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
             maxRows={6}
             placeholder="- name: 'HTTPS | JP Osaka | 203.0.113.21 | E5F60718'&#10;  type: http&#10;  server: jp-exit.example.test&#10;  port: 443&#10;  tls: true"
             value={exitYaml}
-            onChange={(e) => {
-              setExitYaml(e.target.value)
-              setResult(null)
-            }}
+            onChange={(e) => controller.editExitYaml(e.target.value)}
             slotProps={{
               input: {
                 sx: { fontFamily: 'monospace', fontSize: 12 },
@@ -558,19 +715,77 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
         </Stack>
 
         <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
+          <FormControl size="small" sx={{ minWidth: 148 }}>
+            <InputLabel>
+              {t('profiles.modals.chainCompose.groupModeLabel')}
+            </InputLabel>
+            <Select
+              label={t('profiles.modals.chainCompose.groupModeLabel')}
+              value={preferredGroupMode}
+              onChange={(e) => {
+                const nextMode = e.target.value as PreferredGroupMode
+                setPreferredGroupMode(nextMode)
+                if (nextMode === 'auto') {
+                  setPreferredGroup('')
+                } else if (
+                  nextMode === 'existing' &&
+                  parsedBaseMeta.selectGroups.length > 0 &&
+                  !parsedBaseMeta.selectGroups.includes(preferredGroup)
+                ) {
+                  setPreferredGroup(parsedBaseMeta.selectGroups[0])
+                }
+                controller.clearResult()
+              }}
+            >
+              <MenuItem value="auto">
+                {t('profiles.modals.chainCompose.groupModes.auto')}
+              </MenuItem>
+              <MenuItem value="existing">
+                {t('profiles.modals.chainCompose.groupModes.existing')}
+              </MenuItem>
+              <MenuItem value="create">
+                {t('profiles.modals.chainCompose.groupModes.create')}
+              </MenuItem>
+            </Select>
+          </FormControl>
+
+          {preferredGroupMode === 'existing' &&
+          parsedBaseMeta.selectGroups.length > 0 ? (
+            <FormControl size="small" sx={{ flex: 1, minWidth: 180 }}>
+              <InputLabel>
+                {t('profiles.modals.chainCompose.preferredGroup')}
+              </InputLabel>
+              <Select
+                label={t('profiles.modals.chainCompose.preferredGroup')}
+                value={preferredGroup}
+                onChange={(e) => {
+                  setPreferredGroup(e.target.value)
+                  controller.clearResult()
+                }}
+              >
+                {parsedBaseMeta.selectGroups.map((groupName) => (
+                  <MenuItem key={groupName} value={groupName}>
+                    {groupName}
+                  </MenuItem>
+                ))}
+              </Select>
+            </FormControl>
+          ) : preferredGroupMode !== 'auto' ? (
+            <TextField
+              size="small"
+              sx={{ flex: 1, minWidth: 180 }}
+              label={t('profiles.modals.chainCompose.preferredGroup')}
+              value={preferredGroup}
+              onChange={(e) => {
+                setPreferredGroup(e.target.value)
+                controller.clearResult()
+              }}
+            />
+          ) : null}
+
           <TextField
             size="small"
-            sx={{ flex: 1, minWidth: 200 }}
-            label={t('profiles.modals.chainCompose.preferredGroup')}
-            value={preferredGroup}
-            onChange={(e) => {
-              setPreferredGroup(e.target.value)
-              setResult(null)
-            }}
-          />
-          <TextField
-            size="small"
-            sx={{ flex: 1, minWidth: 200 }}
+            sx={{ flex: 1, minWidth: 180 }}
             label={t('profiles.modals.chainCompose.outputName')}
             value={outputName}
             onChange={(e) => setOutputName(e.target.value)}
@@ -578,10 +793,15 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
         </Stack>
 
         <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
-          <Button variant="contained" size="small" onClick={handleCompose}>
+          <Button
+            variant="contained"
+            size="small"
+            disabled={!controller.canCompose()}
+            onClick={handleCompose}
+          >
             {t('profiles.modals.chainCompose.compose')}
           </Button>
-          {result && (
+          {result && !loadingBase && !loadingExit && (
             <>
               <Button
                 variant="outlined"

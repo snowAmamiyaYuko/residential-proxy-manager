@@ -4,6 +4,7 @@ import { useRuntimeConfig } from '@/hooks/use-clash'
 import { LineArchiveContext } from '@/hooks/use-line-archive'
 import { measureLineExits } from '@/services/cmds'
 import { changeRoute, readRoute } from '@/services/home-chain'
+import { classifyProxyRole } from '@/services/profile-composer'
 import {
   isChainActive,
   selectChainMembers,
@@ -71,18 +72,40 @@ export function useHomeChain(
   const groupName = group?.name
   const choices = useMemo(() => {
     if (!view || !groupName || !profile) return []
-    const proxies = (
-      config as (IConfigData & { proxies?: unknown }) | undefined
-    )?.proxies
+    const runtimeCfg = config as
+      | (IConfigData & {
+          proxies?: unknown
+          attachedExitNames?: string[]
+        })
+      | undefined
+    const proxies = runtimeCfg?.proxies
+    const rawProxyByName = new Map<string, Record<string, unknown>>()
     const tls = new Set<string>()
     const vpn = new Set<string>()
     if (Array.isArray(proxies)) {
       for (const p of proxies) {
+        if (p && typeof p === 'object' && typeof p.name === 'string') {
+          rawProxyByName.set(p.name, p as Record<string, unknown>)
+        }
         if (p?.tls === true && p?.type === 'http') tls.add(p.name)
         if (p?.type === 'openvpn') vpn.add(p.name)
       }
     }
     const known = new Map(archive?.lines.map((line) => [line.label, line]))
+    const archiveLabels = new Set(known.keys())
+    const attachedExitNames = new Set(
+      Array.isArray(runtimeCfg?.attachedExitNames)
+        ? runtimeCfg.attachedExitNames
+        : [],
+    )
+    const chainExitNames = new Set<string>()
+    const savedExit = profile.proxy_chains?.[groupName]?.nodes.at(-1)
+    if (
+      savedExit &&
+      (profile.proxy_chains?.[groupName]?.nodes.length ?? 0) >= 2
+    ) {
+      chainExitNames.add(savedExit)
+    }
     const last = new Map(
       archive?.checks
         .slice()
@@ -100,13 +123,22 @@ export function useHomeChain(
         seen.add(node.name)
         const line = known.get(node.name)
         const check = line ? last.get(line.key) : undefined
-        const exit =
-          kind === 'openvpn' ||
-          vpn.has(node.name) ||
-          !!line ||
-          (tls.has(node.name) &&
-            (/^(?:HTTPS|URnetwork)\b/i.test(node.name) ||
-              profile.proxy_chains?.[groupName]?.nodes.at(-1) === node.name))
+        const rawProxy = rawProxyByName.get(node.name)
+        const role = rawProxy
+          ? classifyProxyRole(rawProxy, {
+              attachedExitNames,
+              archiveLabels,
+              chainExitNames,
+            })
+          : kind === 'openvpn' ||
+              vpn.has(node.name) ||
+              attachedExitNames.has(node.name) ||
+              archiveLabels.has(node.name) ||
+              chainExitNames.has(node.name)
+            ? 'exit'
+            : 'front'
+        if (role === 'none') return []
+        const exit = role === 'exit'
         const latency = node.history.at(-1)?.delay
         const checking = Boolean(
           line && archive?.progress?.active?.includes(line.key),

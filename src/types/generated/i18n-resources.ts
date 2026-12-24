@@ -485,13 +485,25 @@ export interface TranslationResources {
           emptyBase: string
           exitYamlLabel: string
           exportYaml: string
+          groupModeLabel: string
+          groupModes: {
+            auto: string
+            create: string
+            existing: string
+          }
           loadFile: string
+          loadingSource: string
           maxDelayMs: string
           maxFraudScore: string
           minMbps: string
           noArchive: string
           outputName: string
           preferredGroup: string
+          providerLoaded: string
+          providerNoTrustedDir: string
+          providerSectionTitle: string
+          providerSelectFile: string
+          providerUnloaded: string
           publishLimit: string
           publishMode: string
           publishModes: {

@@ -227,6 +227,18 @@
       "baseYamlLabel": "基础订阅 YAML（支持 << 合并键与 proxy-providers）",
       "exitYamlLabel": "附加出口 B 节点 YAML（可选，支持 OpenVPN 与 HTTPS tls:true）",
       "preferredGroup": "目标选择组（留空自动识别 Proxies / MATCH）",
+      "groupModeLabel": "目标组方式",
+      "groupModes": {
+        "auto": "自动识别",
+        "existing": "选择已有分组",
+        "create": "明确新建分组"
+      },
+      "providerSectionTitle": "外部 proxy-providers 文件",
+      "providerSelectFile": "选择 Provider 文件",
+      "providerLoaded": "已载入 {{count}} 个节点",
+      "providerUnloaded": "待选择文件",
+      "providerNoTrustedDir": "单独导入或粘贴的 YAML 无受信任宿主目录，请手动选择对应的 Provider 文件。",
+      "loadingSource": "正在读取所选订阅或文件…",
       "outputName": "保存的本地订阅名称",
       "defaultOutputName": "链式合成订阅",
       "qualityTitle": "优质库只读预检（掉线与资料缺失不触发清理）",
