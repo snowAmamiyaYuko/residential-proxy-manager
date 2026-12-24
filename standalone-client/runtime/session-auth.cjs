@@ -266,6 +266,27 @@ function sanitizeRuntimeConfigForClient(cfg, options = {}) {
       ),
     ]
   }
+  if (Array.isArray(options?.confirmedFrontNames)) {
+    safeCfg.confirmedFrontNames = [
+      ...new Set(
+        options.confirmedFrontNames.filter(
+          (name) => typeof name === 'string' && name.length > 0,
+        ),
+      ),
+    ]
+  }
+  if (
+    typeof options?.composedTargetGroup === 'string' &&
+    options.composedTargetGroup
+  ) {
+    safeCfg.composedTargetGroup = options.composedTargetGroup
+  }
+  if (
+    typeof options?.composedCatchAllGroup === 'string' &&
+    options.composedCatchAllGroup
+  ) {
+    safeCfg.composedCatchAllGroup = options.composedCatchAllGroup
+  }
   if (cfg.tun && typeof cfg.tun === 'object') {
     safeCfg.tun = {
       enable: Boolean(cfg.tun.enable),

@@ -208,4 +208,184 @@ proxies:
     ctrl.editBaseYaml(VALID_YAML_A)
     expect(ctrl.getState().providerNodes).toEqual({})
   })
+
+  it('never restores stale profile A after mid-save switch to B and save failure, and submits only confirmed B YAML', async () => {
+    const ctrl = createChainComposeSourceController({
+      readProfileFile: async (uid) =>
+        uid === 'A' ? VALID_YAML_A : VALID_YAML_B,
+      readFailedMessage: 'read_failed',
+    })
+
+    ctrl.openDialog()
+    await ctrl.selectProfile('A')
+    const composedA = composeChainProfile(parseProfileYaml(VALID_YAML_A), [])
+    expect(ctrl.setComposeOutcome(composedA)).toBe(true)
+
+    const saveA = createDeferred<void>()
+    const submittedYamls: string[] = []
+    const savePromiseA = ctrl.saveComposedProfile({
+      saveFn: async (snapshot) => {
+        submittedYamls.push(snapshot.yaml)
+        return saveA.promise
+      },
+      onSaved: async () => {},
+      saveFailedMessage: 'save_failed',
+      refreshFailedMessage: 'refresh_failed',
+    })
+
+    // While A's save is still in flight, user switches to B and B finishes loading
+    await ctrl.selectProfile('B')
+    expect(ctrl.getState().selectedUid).toBe('B')
+    expect(ctrl.getState().result).toBeNull()
+    expect(ctrl.canExportOrSave()).toBe(false)
+
+    // Now A's save fails late: MUST NOT restore A's result or clobber B!
+    saveA.reject(new Error('network_fail'))
+    const outcomeA = await savePromiseA
+    expect(outcomeA).toEqual({ ok: false, stage: 'create', stale: true })
+    expect(ctrl.getState().selectedUid).toBe('B')
+    expect(ctrl.getState().baseYaml).toBe(VALID_YAML_B)
+    expect(ctrl.getState().result).toBeNull()
+    expect(ctrl.getState().errorMsg).toBe('')
+    expect(ctrl.canExportOrSave()).toBe(false)
+
+    // Re-compose B and save: createProfile MUST receive B's YAML (containing B-SG-01, never A-HK-01)
+    const composedB = composeChainProfile(parseProfileYaml(VALID_YAML_B), [])
+    expect(ctrl.setComposeOutcome(composedB)).toBe(true)
+    expect(ctrl.canExportOrSave()).toBe(true)
+
+    const outcomeB = await ctrl.saveComposedProfile({
+      saveFn: async (snapshot) => {
+        submittedYamls.push(snapshot.yaml)
+      },
+      onSaved: async () => {},
+      saveFailedMessage: 'save_failed',
+      refreshFailedMessage: 'refresh_failed',
+    })
+    expect(outcomeB).toEqual({ ok: true })
+    expect(submittedYamls).toHaveLength(2)
+    expect(submittedYamls[1]).toContain('B-SG-01')
+    expect(submittedYamls[1]).not.toContain('A-HK-01')
+  })
+
+  it('separates post-create refresh failure from create failure so users are not led to duplicate creation', async () => {
+    const ctrl = createChainComposeSourceController({
+      readProfileFile: async () => VALID_YAML_A,
+      readFailedMessage: 'read_failed',
+    })
+    ctrl.openDialog()
+    await ctrl.selectProfile('A')
+    const composedA = composeChainProfile(parseProfileYaml(VALID_YAML_A), [])
+    expect(ctrl.setComposeOutcome(composedA)).toBe(true)
+
+    const outcome = await ctrl.saveComposedProfile({
+      saveFn: async () => {},
+      onSaved: async () => {
+        throw new Error('list_refresh_timeout')
+      },
+      saveFailedMessage: 'save_failed',
+      refreshFailedMessage: 'refresh_failed',
+    })
+    expect(outcome).toEqual({ ok: false, stage: 'refresh', stale: false })
+    expect(ctrl.getState().result).toBeNull()
+    expect(ctrl.canExportOrSave()).toBe(false)
+    expect(ctrl.getState().errorMsg).toContain('refresh_failed')
+  })
+
+  it('blocks compose/save while replacing a provider, never leaks old nodes, and preserves concurrent distinct providers resolving out-of-order', async () => {
+    const provBaseYaml = `
+proxy-providers:
+  poolA:
+    type: file
+    path: providers/a.yaml
+  poolB:
+    type: file
+    path: providers/b.yaml
+proxy-groups:
+  - name: Proxies
+    type: select
+    use: [poolA, poolB]
+rules:
+  - MATCH,Proxies
+`
+    const oldProvYaml = `
+proxies:
+  - { name: Old-Node, type: trojan, server: 198.51.100.10, port: 443 }
+`
+    const newProvAYaml = `
+proxies:
+  - { name: New-A, type: trojan, server: 198.51.100.11, port: 443 }
+`
+    const newProvBYaml = `
+proxies:
+  - { name: New-B, type: trojan, server: 198.51.100.12, port: 443 }
+`
+    const ctrl = createChainComposeSourceController({
+      readProfileFile: async () => provBaseYaml,
+      readFailedMessage: 'read_failed',
+    })
+    ctrl.openDialog()
+    ctrl.editBaseYaml(provBaseYaml)
+
+    await ctrl.importProviderFile(
+      'poolA',
+      async () => oldProvYaml,
+      parseProviderNodesYaml,
+    )
+    expect(ctrl.getState().providerNodes.poolA.map((n) => n.name)).toEqual([
+      'Old-Node',
+    ])
+
+    // Start replacing poolA (slow) AND concurrently loading poolB (faster)
+    const deferredA = createDeferred<string>()
+    const deferredB = createDeferred<string>()
+    const pA = ctrl.importProviderFile(
+      'poolA',
+      () => deferredA.promise,
+      parseProviderNodesYaml,
+    )
+    expect(ctrl.getState().loadingProviders).toEqual(['poolA'])
+    expect(ctrl.getState().providerNodes.poolA).toBeUndefined()
+    expect(ctrl.canCompose()).toBe(false)
+    expect(ctrl.canExportOrSave()).toBe(false)
+
+    const pB = ctrl.importProviderFile(
+      'poolB',
+      () => deferredB.promise,
+      parseProviderNodesYaml,
+    )
+    expect(ctrl.getState().loadingProviders).toEqual(['poolA', 'poolB'])
+
+    // Resolve poolB first (out-of-order relative to poolA!)
+    deferredB.resolve(newProvBYaml)
+    await pB
+    expect(ctrl.getState().providerNodes.poolB.map((n) => n.name)).toEqual([
+      'New-B',
+    ])
+    // Still blocked while poolA replacement is pending
+    expect(ctrl.canCompose()).toBe(false)
+
+    // Now resolve poolA replacement: BOTH poolA (New-A) and poolB (New-B) must be present!
+    deferredA.resolve(newProvAYaml)
+    await pA
+    expect(ctrl.getState().loadingProviders).toEqual([])
+    expect(ctrl.getState().providerNodes.poolA.map((n) => n.name)).toEqual([
+      'New-A',
+    ])
+    expect(ctrl.getState().providerNodes.poolB.map((n) => n.name)).toEqual([
+      'New-B',
+    ])
+    expect(ctrl.canCompose()).toBe(true)
+
+    const composed = composeChainProfile(parseProfileYaml(provBaseYaml), [], {
+      providerNodes: ctrl.getState().providerNodes,
+      materializeProviders: new Set(ctrl.getState().manualProviderNames),
+    })
+    expect(composed.frontNodes.map((n) => n.name)).toEqual([
+      'A | poolA | New-A',
+      'A | poolB | New-B',
+    ])
+    expect(composed.yaml).not.toContain('Old-Node')
+    expect(composed.externalFileDependencies).toEqual([])
+  })
 })

@@ -16,7 +16,10 @@ const {
   httpsDownloadViaProxy,
   loadCachedOvpnCandidates,
 } = require('./ovpn-feed.cjs')
-const { buildFavoriteRef } = require('./profile-publisher.cjs')
+const {
+  buildFavoriteRef,
+  resolveVerifiedRoleSets,
+} = require('./profile-publisher.cjs')
 
 const DELAY_URL = 'https://www.google.co.jp'
 const REPORT_FIELDS = [
@@ -1346,6 +1349,7 @@ function createLineEngine({
   getActiveConfig,
   getCurrentUid,
   getAttachedExitNames,
+  getRoleContext,
   capturePublishBaseline,
   verifyPublishBaseline,
   getReferencedCandidateFiles,
@@ -1424,19 +1428,44 @@ function createLineEngine({
   writePatrolStatus('idle', 0, 0, [])
 
   function buildRoleContext() {
-    const favoriteNames = new Set(
-      readFavoriteNodes(engineDir)
-        .map((n) => n?.name)
-        .filter((name) => typeof name === 'string' && name),
-    )
-    const attachedExitNames = new Set(
-      typeof getAttachedExitNames === 'function'
-        ? (getAttachedExitNames() || []).filter(
-            (name) => typeof name === 'string' && name,
-          )
-        : [],
-    )
-    return { favoriteNames, attachedExitNames }
+    const cfg = getActiveConfig() || {}
+    if (typeof getRoleContext === 'function') {
+      const resolved = getRoleContext(cfg) || {}
+      return {
+        attachedExitNames: new Set(
+          Array.isArray(resolved.attachedExitNames)
+            ? resolved.attachedExitNames.filter(
+                (name) => typeof name === 'string' && name,
+              )
+            : [],
+        ),
+        confirmedFrontNames: new Set(
+          Array.isArray(resolved.confirmedFrontNames)
+            ? resolved.confirmedFrontNames.filter(
+                (name) => typeof name === 'string' && name,
+              )
+            : [],
+        ),
+      }
+    }
+    const favoriteNodes = readFavoriteNodes(engineDir)
+    const verified = resolveVerifiedRoleSets({
+      cfg,
+      profileItem: null,
+      overlayExits: [],
+      favoriteNodes,
+      composerLib,
+    })
+    const attachedExitNames = new Set(verified.attachedExitNames)
+    if (typeof getAttachedExitNames === 'function') {
+      for (const name of getAttachedExitNames() || []) {
+        if (typeof name === 'string' && name) attachedExitNames.add(name)
+      }
+    }
+    return {
+      attachedExitNames,
+      confirmedFrontNames: new Set(verified.confirmedFrontNames),
+    }
   }
 
   function getFrontCandidates() {

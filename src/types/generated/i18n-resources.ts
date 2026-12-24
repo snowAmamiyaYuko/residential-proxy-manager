@@ -499,7 +499,9 @@ export interface TranslationResources {
           noArchive: string
           outputName: string
           preferredGroup: string
+          providerExternalWarning: string
           providerLoaded: string
+          providerLoading: string
           providerNoTrustedDir: string
           providerSectionTitle: string
           providerSelectFile: string
@@ -513,6 +515,7 @@ export interface TranslationResources {
           }
           qualityTitle: string
           readFailed: string
+          refreshFailed: string
           requireResidential: string
           resultDns: string
           resultExits: string

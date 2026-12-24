@@ -42,7 +42,11 @@ const {
   setSelectedInProfile,
   transformProxiesToView,
 } = require('./proxy-chain.cjs')
-const { createProfilePublisher } = require('./profile-publisher.cjs')
+const {
+  createProfilePublisher,
+  resolveVerifiedRoleSets,
+  sanitizeComposedMeta,
+} = require('./profile-publisher.cjs')
 const { loadTrustedFileProviders } = require('./provider-loader.cjs')
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..')
@@ -536,6 +540,18 @@ function buildDesktopClientScript(csrfToken, sessionHeaderName) {
         ...(data.error ? { error: data.error } : {}),
       };
     },
+    async saveComposedProfile(payload) {
+      const res = await fetch('/__engine/save-composed-profile', {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload || {}),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to save composed profile');
+      }
+      return data;
+    },
   };
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
   window.__TAURI_INTERNALS__ = {
@@ -841,15 +857,8 @@ async function startDesktopClient(options = {}) {
     return run
   }
 
-  function getAttachedExitNamesForProfile(uid) {
-    const targetUid =
-      uid || state.profiles.current || state.profiles.items[0]?.uid
-    const names = new Set()
-    if (profilePublisher && targetUid) {
-      for (const ref of profilePublisher.getRefsForProfile(targetUid)) {
-        if (typeof ref?.name === 'string' && ref.name) names.add(ref.name)
-      }
-    }
+  function readDiskFavoriteNodesSafe() {
+    const nodes = []
     try {
       const favDir = path.join(engineDir, 'favorites')
       if (fs.existsSync(favDir)) {
@@ -859,14 +868,33 @@ async function startDesktopClient(options = {}) {
             const parsed = JSON.parse(
               fs.readFileSync(path.join(favDir, file), 'utf8'),
             )
-            if (typeof parsed?.name === 'string' && parsed.name) {
-              names.add(parsed.name)
+            if (parsed && typeof parsed === 'object' && typeof parsed.name === 'string') {
+              nodes.push(parsed)
             }
           } catch {}
         }
       }
     } catch {}
-    return [...names]
+    return nodes
+  }
+
+  function resolveRoleSetsForProfile(uid, cfgOverride) {
+    const targetUid =
+      uid || state.profiles.current || state.profiles.items[0]?.uid
+    const profileItem = state.profiles.items.find((i) => i.uid === targetUid)
+    const cfg = cfgOverride || state.activeConfigObj
+    const overlayExits =
+      profilePublisher && targetUid
+        ? profilePublisher.getOverlayExitsForProfile(targetUid)
+        : []
+    const favoriteNodes = readDiskFavoriteNodesSafe()
+    return resolveVerifiedRoleSets({
+      cfg,
+      profileItem,
+      overlayExits,
+      favoriteNodes,
+      composerLib,
+    })
   }
 
   function buildRenderedRuntimeConfig({
@@ -883,17 +911,49 @@ async function startDesktopClient(options = {}) {
         ? rawYamlOverride
         : readProfileYamlByUid(uid)
     let parsed = composerLib.parseProfileYaml(rawYaml)
-    if (profilePublisher) {
-      const hasOverlay = profilePublisher.getRefsForProfile(uid).length > 0
-      let providerNodes
-      if (hasOverlay && parsed['proxy-providers']) {
-        const loaded = loadTrustedFileProviders({
-          parsedProfile: parsed,
-          trustedRootDir: coreHome,
-          composerLib,
-        })
-        providerNodes = loaded.providerNodes
+
+    // B3 · P1-05: Expand trusted File/cached-HTTP/inline proxy-providers on EVERY
+    // render (even before any overlay exit exists) so provider-only subscriptions
+    // immediately provide concrete Front A candidates for home selection & screening.
+    let providerNodes
+    if (parsed['proxy-providers']) {
+      const loaded = loadTrustedFileProviders({
+        parsedProfile: parsed,
+        trustedRootDir: coreHome,
+        composerLib,
+      })
+      providerNodes = loaded.providerNodes
+      parsed = composerLib.expandProviderFrontNodes(parsed, providerNodes)
+      // Ensure `select` groups referencing `use: [<provider>]` also expose the
+      // concrete `A | <provider> | ...` aliases on first use (even before any
+      // overlay exits exist) while preserving original `proxies` order and `use`.
+      if (Array.isArray(parsed['proxy-groups']) && Array.isArray(parsed.proxies)) {
+        const aliasesByProvider = new Map()
+        for (const proxy of parsed.proxies) {
+          const m = /^A \| ([^|]+) \| /.exec(String(proxy?.name || ''))
+          if (!m) continue
+          const provName = m[1]
+          const list = aliasesByProvider.get(provName) || []
+          list.push(proxy.name)
+          aliasesByProvider.set(provName, list)
+        }
+        for (const grp of parsed['proxy-groups']) {
+          if (grp?.type !== 'select' || !Array.isArray(grp.use)) continue
+          const additions = []
+          for (const provName of grp.use) {
+            for (const alias of aliasesByProvider.get(provName) || []) {
+              additions.push(alias)
+            }
+          }
+          if (additions.length > 0) {
+            const existing = Array.isArray(grp.proxies) ? grp.proxies : []
+            grp.proxies = [...new Set([...existing, ...additions])]
+          }
+        }
       }
+    }
+
+    if (profilePublisher) {
       parsed = profilePublisher.applyOverlayToParsedBase(parsed, uid, {
         providerNodes,
       })
@@ -1495,6 +1555,44 @@ async function startDesktopClient(options = {}) {
     state.vergeConfig.enable_system_proxy = want
   }
 
+  function createLocalProfileAtomic({ item = {}, fileData, composedMeta }) {
+    return runConfigMutation(async () => {
+      const yamlText =
+        typeof fileData === 'string' && fileData.trim()
+          ? fileData
+          : readProfileYamlByUid(state.profiles.current)
+      validateYamlWithRealMihomo(yamlText)
+      const uid = `local-${crypto.randomBytes(4).toString('hex')}`
+      const fileName = `${uid}.yaml`
+      const filePath = path.join(profilesDir, fileName)
+      const cleanMeta = sanitizeComposedMeta(composedMeta)
+      fs.writeFileSync(filePath, yamlText, 'utf8')
+      state.profiles.items.push({
+        uid,
+        type: item.type || 'local',
+        source: 'standalone-local',
+        name: item.name || '本地订阅',
+        desc: item.desc || '',
+        file: fileName,
+        updated: Math.floor(Date.now() / 1000),
+        proxy_chains: {},
+        ...(cleanMeta ? { composedMeta: cleanMeta } : {}),
+      })
+      try {
+        persistRegistry()
+      } catch (err) {
+        state.profiles.items = state.profiles.items.filter((i) => i.uid !== uid)
+        try {
+          fs.rmSync(filePath, { force: true })
+        } catch (cleanErr) {
+          markRollbackFailure(err, cleanErr, 'create_profile')
+        }
+        throw err
+      }
+      return { uid, fileName }
+    })
+  }
+
   async function handleIpc(cmd, args) {
     switch (cmd) {
       case '__live_metrics': {
@@ -1565,42 +1663,11 @@ async function startDesktopClient(options = {}) {
       case 'read_profile_file':
         return readProfileYamlByUid(args.index)
       case 'create_profile': {
-        return runConfigMutation(async () => {
-          const item = args.item || {}
-          const yamlText =
-            typeof args.fileData === 'string' && args.fileData.trim()
-              ? args.fileData
-              : readProfileYamlByUid(state.profiles.current)
-          validateYamlWithRealMihomo(yamlText)
-          const uid = `local-${crypto.randomBytes(4).toString('hex')}`
-          const fileName = `${uid}.yaml`
-          const filePath = path.join(profilesDir, fileName)
-          fs.writeFileSync(filePath, yamlText, 'utf8')
-          state.profiles.items.push({
-            uid,
-            type: item.type || 'local',
-            source: 'standalone-local',
-            name: item.name || '本地订阅',
-            desc: item.desc || '',
-            file: fileName,
-            updated: Math.floor(Date.now() / 1000),
-            proxy_chains: {},
-          })
-          try {
-            persistRegistry()
-          } catch (err) {
-            state.profiles.items = state.profiles.items.filter(
-              (i) => i.uid !== uid,
-            )
-            try {
-              fs.rmSync(filePath, { force: true })
-            } catch (cleanErr) {
-              markRollbackFailure(err, cleanErr, 'create_profile')
-            }
-            throw err
-          }
-          return null
-        })
+        return createLocalProfileAtomic({
+          item: args.item || {},
+          fileData: args.fileData,
+          composedMeta: args.composedMeta || args.item?.composedMeta,
+        }).then(() => null)
       }
       case 'save_profile_file': {
         return runConfigMutation(async () => {
@@ -2148,10 +2215,10 @@ async function startDesktopClient(options = {}) {
         )
       case 'plugin:mihomo|get_base_config':
         return mihomoRequest(apiPort, secret, 'GET', '/configs')
-      case 'get_runtime_config':
-        return sanitizeRuntimeConfigForClient(state.activeConfigObj, {
-          attachedExitNames: getAttachedExitNamesForProfile(),
-        })
+      case 'get_runtime_config': {
+        const roleSets = resolveRoleSetsForProfile()
+        return sanitizeRuntimeConfigForClient(state.activeConfigObj, roleSets)
+      }
       case 'get_clash_mode': {
         const cfg = await mihomoRequest(apiPort, secret, 'GET', '/configs')
         return cfg?.mode || state.mode
@@ -2321,7 +2388,7 @@ async function startDesktopClient(options = {}) {
     qualityLib,
     getActiveConfig: () => state.activeConfigObj,
     getCurrentUid: () => state.profiles.current || state.profiles.items[0]?.uid,
-    getAttachedExitNames: () => getAttachedExitNamesForProfile(),
+    getRoleContext: (cfg) => resolveRoleSetsForProfile(undefined, cfg),
     capturePublishBaseline: () => profilePublisher.captureBaseline(),
     verifyPublishBaseline: (baseline) =>
       profilePublisher.verifyBaseline(baseline),
@@ -2568,6 +2635,21 @@ async function startDesktopClient(options = {}) {
             }),
           )
         }
+        return
+      }
+      if (
+        urlObj.pathname === '/__engine/save-composed-profile' &&
+        req.method === 'POST'
+      ) {
+        sessionAuth.assertAuthorized(req, { requireCsrf: true })
+        const body = await readJsonBody(req, LARGE_BODY_MAX_BYTES)
+        const created = await createLocalProfileAtomic({
+          item: body.item || {},
+          fileData: body.fileData,
+          composedMeta: body.composedMeta,
+        })
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, uid: created.uid }))
         return
       }
       if (urlObj.pathname === '/__archive_stamp' && req.method === 'GET') {

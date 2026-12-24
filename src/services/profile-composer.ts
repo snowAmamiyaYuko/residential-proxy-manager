@@ -58,9 +58,22 @@ export type ProxyNodeRole = 'front' | 'exit' | 'none'
 export interface ProxyRoleContext {
   source?: 'base' | 'exit'
   attachedExitNames?: ReadonlySet<string>
+  confirmedFrontNames?: ReadonlySet<string>
   favoriteNames?: ReadonlySet<string>
   archiveLabels?: ReadonlySet<string>
   chainExitNames?: ReadonlySet<string>
+}
+
+export interface ComposedNodeProvenance {
+  name: string
+  endpoint: string
+}
+
+export interface ComposedProfileMeta {
+  targetGroup: string
+  catchAllGroup: string
+  exits: ComposedNodeProvenance[]
+  baseFronts: ComposedNodeProvenance[]
 }
 
 export interface ExternalProviderDescriptor {
@@ -91,6 +104,13 @@ export interface ComposeChainProfileOptions {
   preferredGroup?: string
   preferredGroupMode?: PreferredGroupMode
   providerNodes?: Record<string, ClashProxyNode[]>
+  /**
+   * Provider names whose nodes were loaded from user-selected standalone files
+   * (outside the host trusted directory) and should be materialized as
+   * self-contained Mihomo `type: inline` providers so the saved YAML works
+   * independently without requiring external disk files in coreHome.
+   */
+  materializeProviders?: ReadonlySet<string>
 }
 
 export interface ComposedProfileResult {
@@ -101,6 +121,9 @@ export interface ComposedProfileResult {
   frontNodes: ClashProxyNode[]
   ordinary: ClashProxyNode | undefined
   published: ClashProxyNode[]
+  meta: ComposedProfileMeta
+  /** Remaining `type: file` providers that still reference external disk paths. */
+  externalFileDependencies: string[]
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -296,10 +319,25 @@ export function canUseAsExit(node: unknown): node is ClashProxyNode {
   return false
 }
 
+export function nodeEndpointSignature(node: unknown): string {
+  if (!isPlainRecord(node)) return ''
+  const kind = typeof node.type === 'string' ? node.type.trim().toLowerCase() : ''
+  const proto =
+    typeof node.proto === 'string' ? node.proto.trim().toLowerCase() : ''
+  const tls = node.tls === true ? 'tls' : ''
+  const server =
+    typeof node.server === 'string' ? node.server.trim().toLowerCase() : ''
+  const port = Number(node.port)
+  if (!kind || !server || !Number.isInteger(port) || port < 1 || port > 65535) {
+    return ''
+  }
+  return `${kind}|${proto}|${tls}|${server}:${port}`
+}
+
 /**
  * Classifies a proxy node into a mutually exclusive chain role (`front` | `exit` | `none`)
- * using provenance/source and explicit exit sets so a plain-name subscription TLS proxy
- * and an attached/favorited HTTPS exit never collide across preflight, picker, engine,
+ * using provenance/source and explicit verified role sets so a plain-name subscription TLS
+ * proxy and an attached/favorited HTTPS exit never collide across preflight, picker, engine,
  * and restart (B3 · P1-05).
  */
 export function classifyProxyRole(
@@ -329,6 +367,11 @@ export function classifyProxyRole(
   if (context.source === 'base') {
     return canUseAsFront(node) ? 'front' : 'none'
   }
+  // Explicit verified base-front provenance takes precedence over name-prefix heuristics
+  // and unrelated global lists (e.g. a subscription TLS proxy literally named `HTTPS Tokyo`).
+  if (context.confirmedFrontNames?.has(node.name)) {
+    return canUseAsFront(node) ? 'front' : 'none'
+  }
   const isTrackedExit = Boolean(
     context.attachedExitNames?.has(node.name) ||
       context.favoriteNames?.has(node.name) ||
@@ -353,11 +396,13 @@ interface ProviderExpansionInternal {
   providerRawNames: Map<string, string>
   providerAliasNames: Set<string>
   unresolvedFileProviders: string[]
+  externalFileDependencies: string[]
 }
 
 function expandProviderFrontNodesInternal(
   base: ClashProfileDocument,
   providerNodes: Record<string, ClashProxyNode[]> = {},
+  options: { materializeProviders?: ReadonlySet<string> } = {},
 ): ProviderExpansionInternal {
   const profile = structuredClone(base)
   if (profile['x-openvpn-native-chain']) {
@@ -370,11 +415,13 @@ function expandProviderFrontNodesInternal(
   const groups = Array.isArray(profile['proxy-groups'])
     ? profile['proxy-groups']
     : []
-  const inlineProxyNames = new Set<string>(
-    profile.proxies
-      .map((item) => item?.name)
-      .filter((name): name is string => typeof name === 'string'),
-  )
+  const inlineProxyByName = new Map<string, ClashProxyNode>()
+  for (const item of profile.proxies) {
+    if (item && typeof item.name === 'string' && item.name) {
+      inlineProxyByName.set(item.name, item)
+    }
+  }
+  const inlineProxyNames = new Set<string>(inlineProxyByName.keys())
   const groupNames = new Set<string>(
     groups
       .map((item) => item?.name)
@@ -384,6 +431,7 @@ function expandProviderFrontNodesInternal(
   const providerRawNames = new Map<string, string>()
   const providerAliasNames = new Set<string>()
   const unresolvedFileProviders: string[] = []
+  const externalFileDependencies: string[] = []
 
   // Keep original provider-backed rules while exposing concrete front A nodes for native chaining.
   const providers = isPlainRecord(profile['proxy-providers'])
@@ -403,7 +451,27 @@ function expandProviderFrontNodesInternal(
       if (providerType === 'file' || providerType === 'http') {
         unresolvedFileProviders.push(providerName)
       }
+      if (providerType === 'file') {
+        externalFileDependencies.push(providerName)
+      }
       continue
+    }
+
+    // Materialize user-selected standalone file providers into self-contained
+    // Mihomo `type: inline` providers so saved YAML runs without disk files in coreHome.
+    if (
+      providerType === 'file' &&
+      options.materializeProviders?.has(providerName)
+    ) {
+      const materialized: ClashProxyProvider = {
+        ...structuredClone(provider),
+        type: 'inline',
+        payload: structuredClone(rawNodes),
+      }
+      delete materialized.path
+      profile['proxy-providers']![providerName] = materialized
+    } else if (providerType === 'file') {
+      externalFileDependencies.push(providerName)
     }
 
     const rawOverride = isPlainRecord(provider.override)
@@ -496,10 +564,41 @@ function expandProviderFrontNodesInternal(
       if (!canUseAsFront(node)) {
         continue
       }
-      if (occupied.has(alias)) {
+
+      const entry: ClashProxyNode = {
+        ...node,
+        ...rawOverride,
+        name: alias,
+      }
+      if (!canUseAsFront(entry)) {
+        continue
+      }
+
+      // B3 · P1-05: Support idempotent re-composition of an already-expanded
+      // provider alias when the existing proxy has the exact same concrete endpoint
+      // signature; still strictly block different-endpoint or group collisions!
+      if (groupNames.has(alias) || providerAliasNames.has(alias)) {
         throw new ProfileComposeError(
           'PROXY_NAME_CONFLICT',
-          `Proxy name conflict: expanded provider alias "${alias}" already exists in base profile.`,
+          `Proxy name conflict: expanded provider alias "${alias}" collides with an existing group or duplicate alias.`,
+          {
+            name: alias,
+            provider: providerName,
+            conflictWith: 'existing-alias',
+          },
+        )
+      }
+      const existingInlineAlias = inlineProxyByName.get(alias)
+      if (existingInlineAlias) {
+        const existingSig = nodeEndpointSignature(existingInlineAlias)
+        const incomingSig = nodeEndpointSignature(entry)
+        if (existingSig && incomingSig && existingSig === incomingSig) {
+          providerAliasNames.add(alias)
+          continue
+        }
+        throw new ProfileComposeError(
+          'PROXY_NAME_CONFLICT',
+          `Proxy name conflict: expanded provider alias "${alias}" already exists with a different endpoint.`,
           {
             name: alias,
             provider: providerName,
@@ -508,16 +607,11 @@ function expandProviderFrontNodesInternal(
         )
       }
 
-      const entry: ClashProxyNode = {
-        ...node,
-        ...rawOverride,
-        name: alias,
-      }
-      if (canUseAsFront(entry)) {
-        profile.proxies.push(entry)
-        occupied.add(alias)
-        providerAliasNames.add(alias)
-      }
+      profile.proxies.push(entry)
+      inlineProxyByName.set(alias, entry)
+      inlineProxyNames.add(alias)
+      occupied.add(alias)
+      providerAliasNames.add(alias)
     }
   }
 
@@ -526,14 +620,16 @@ function expandProviderFrontNodesInternal(
     providerRawNames,
     providerAliasNames,
     unresolvedFileProviders,
+    externalFileDependencies,
   }
 }
 
 export function expandProviderFrontNodes(
   base: ClashProfileDocument,
   providerNodes: Record<string, ClashProxyNode[]> = {},
+  options: { materializeProviders?: ReadonlySet<string> } = {},
 ): ClashProfileDocument {
-  return expandProviderFrontNodesInternal(base, providerNodes).profile
+  return expandProviderFrontNodesInternal(base, providerNodes, options).profile
 }
 
 export function hasProxyGroupCycle(groups: ClashProxyGroup[]): boolean {
@@ -579,7 +675,10 @@ export function composeChainProfile(
     providerRawNames,
     providerAliasNames,
     unresolvedFileProviders,
-  } = expandProviderFrontNodesInternal(base, options.providerNodes)
+    externalFileDependencies,
+  } = expandProviderFrontNodesInternal(base, options.providerNodes, {
+    materializeProviders: options.materializeProviders,
+  })
   const nodes = (profile.proxies ||= [])
   const groups = (profile['proxy-groups'] ||= [])
   const rules = (profile.rules ||= [])
@@ -869,6 +968,23 @@ export function composeChainProfile(
       .map((name) => frontNodes.find((node) => node.name === name))
       .find(Boolean)
 
+  const meta: ComposedProfileMeta = {
+    targetGroup: group.name,
+    catchAllGroup,
+    exits: published
+      .map((node) => ({
+        name: node.name,
+        endpoint: nodeEndpointSignature(node),
+      }))
+      .filter((item) => Boolean(item.endpoint)),
+    baseFronts: frontNodes
+      .map((node) => ({
+        name: node.name,
+        endpoint: nodeEndpointSignature(node),
+      }))
+      .filter((item) => Boolean(item.endpoint)),
+  }
+
   return {
     yaml: dump(profile, { lineWidth: -1, noRefs: true }),
     profile,
@@ -877,6 +993,8 @@ export function composeChainProfile(
     frontNodes,
     ordinary,
     published,
+    meta,
+    externalFileDependencies,
   }
 }
 

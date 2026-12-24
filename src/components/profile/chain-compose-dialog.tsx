@@ -45,6 +45,7 @@ import {
   parseProfileYaml,
   parseProviderNodesYaml,
   type ClashProxyNode,
+  type ComposedProfileMeta,
   type PreferredGroupMode,
 } from '@/services/profile-composer'
 import {
@@ -67,6 +68,11 @@ interface StandaloneEngineBridge {
   readProfileProviders?: (
     uid: string,
   ) => Promise<ProfileProvidersLoadResult | null>
+  saveComposedProfile?: (payload: {
+    item: { type: 'local'; name: string; desc: string }
+    fileData: string
+    composedMeta: ComposedProfileMeta
+  }) => Promise<{ ok: boolean; uid: string }>
 }
 
 function getStandaloneEngineBridge(): StandaloneEngineBridge | undefined {
@@ -100,7 +106,6 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
   const [conditions, setConditions] = useState<ScreeningConditions>(() =>
     createDefaultScreeningConditions(),
   )
-  const [saving, setSaving] = useState(false)
 
   const baseFileInputRef = useRef<HTMLInputElement>(null)
   const exitFileInputRef = useRef<HTMLInputElement>(null)
@@ -138,11 +143,15 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
     exitYaml,
     loadingBase,
     loadingExit,
+    loadingProviders,
     providerNodes,
+    manualProviderNames,
     providerError,
     result,
+    saving,
     errorMsg,
   } = sourceState
+  const isAnyLoading = loadingBase || loadingExit || loadingProviders.length > 0
 
   const profileOptions = useMemo(
     () =>
@@ -248,7 +257,7 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
   }
 
   const handleCompose = () => {
-    if (loadingBase || loadingExit) return
+    if (isAnyLoading || saving) return
     if (providerError) {
       controller.setComposeOutcome(null, providerError)
       return
@@ -267,6 +276,10 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
         preferredGroup: preferredGroup.trim() || undefined,
         preferredGroupMode,
         providerNodes: providerNodes as Record<string, ClashProxyNode[]>,
+        materializeProviders:
+          manualProviderNames.length > 0
+            ? new Set(manualProviderNames)
+            : undefined,
       })
       controller.setComposeOutcome(composed, '')
     } catch (error) {
@@ -297,42 +310,45 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
     URL.revokeObjectURL(url)
   }
 
+  const hasUnsatisfiedExternalProviders = Boolean(
+    result &&
+      result.externalFileDependencies.length > 0 &&
+      baseSourceKind !== 'profile',
+  )
+
   const handleSaveAsProfile = useLockFn(async () => {
-    if (!controller.canExportOrSave() || !result) return
-    const saveSession = controller.getSession()
-    const snapshot = result
-    setSaving(true)
-    try {
-      const name =
-        outputName.trim() || t('profiles.modals.chainCompose.defaultOutputName')
-      await mutate(
-        () =>
-          createProfile(
-            {
-              type: 'local',
-              name,
-              desc: `${snapshot.group} · A:${snapshot.frontNodes.length} · B:${snapshot.published.length}`,
-            },
-            snapshot.yaml,
-          ),
-        { id: 'create-composed-profile', errorNotice: false },
-      )
-      await onSaved()
-      showNotice.success(t('profiles.modals.chainCompose.saved'))
-      if (controller.getSession() === saveSession) {
-        controller.closeDialog()
-      }
-    } catch (error) {
-      if (controller.getSession() === saveSession) {
-        controller.setComposeOutcome(
-          snapshot,
-          error instanceof Error
-            ? error.message
-            : t('profiles.modals.chainCompose.saveFailed'),
+    if (!controller.canExportOrSave() || hasUnsatisfiedExternalProviders) return
+    const name =
+      outputName.trim() || t('profiles.modals.chainCompose.defaultOutputName')
+    const outcome = await controller.saveComposedProfile({
+      saveFn: async (snapshot) => {
+        const desc = `${snapshot.group} · A:${snapshot.frontNodes.length} · B:${snapshot.published.length}`
+        const bridge = getStandaloneEngineBridge()
+        await mutate(
+          () =>
+            typeof bridge?.saveComposedProfile === 'function'
+              ? bridge.saveComposedProfile({
+                  item: { type: 'local', name, desc },
+                  fileData: snapshot.yaml,
+                  composedMeta: snapshot.meta,
+                })
+              : createProfile(
+                  {
+                    type: 'local',
+                    name,
+                    desc,
+                  },
+                  snapshot.yaml,
+                ),
+          { id: 'create-composed-profile', errorNotice: false },
         )
-      }
-    } finally {
-      setSaving(false)
+      },
+      onSaved,
+      saveFailedMessage: t('profiles.modals.chainCompose.saveFailed'),
+      refreshFailedMessage: t('profiles.modals.chainCompose.refreshFailed'),
+    })
+    if (outcome.ok) {
+      showNotice.success(t('profiles.modals.chainCompose.saved'))
     }
   })
 
@@ -587,7 +603,7 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
           />
         </Stack>
 
-        {(loadingBase || loadingExit) && (
+        {isAnyLoading && (
           <Typography variant="caption" color="text.secondary">
             {t('profiles.modals.chainCompose.loadingSource')}
           </Typography>
@@ -634,6 +650,7 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
             )}
             <Stack spacing={0.5}>
               {parsedBaseMeta.externalProviders.map((prov) => {
+                const isProvLoading = loadingProviders.includes(prov.name)
                 const loadedCount = providerNodes[prov.name]?.length ?? 0
                 return (
                   <Stack
@@ -644,15 +661,18 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
                   >
                     <Typography variant="caption">
                       {prov.name} ({prov.type}) —{' '}
-                      {loadedCount > 0
-                        ? t('profiles.modals.chainCompose.providerLoaded', {
-                            count: loadedCount,
-                          })
-                        : t('profiles.modals.chainCompose.providerUnloaded')}
+                      {isProvLoading
+                        ? t('profiles.modals.chainCompose.providerLoading')
+                        : loadedCount > 0
+                          ? t('profiles.modals.chainCompose.providerLoaded', {
+                              count: loadedCount,
+                            })
+                          : t('profiles.modals.chainCompose.providerUnloaded')}
                     </Typography>
                     <Button
                       size="small"
                       variant="outlined"
+                      disabled={saving}
                       onClick={() => {
                         activeProviderTargetRef.current = prov.name
                         providerFileInputRef.current?.click()
@@ -734,7 +754,7 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
                 ) {
                   setPreferredGroup(parsedBaseMeta.selectGroups[0])
                 }
-                controller.clearResult()
+                controller.bumpInputVersion()
               }}
             >
               <MenuItem value="auto">
@@ -760,7 +780,7 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
                 value={preferredGroup}
                 onChange={(e) => {
                   setPreferredGroup(e.target.value)
-                  controller.clearResult()
+                  controller.bumpInputVersion()
                 }}
               >
                 {parsedBaseMeta.selectGroups.map((groupName) => (
@@ -778,7 +798,7 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
               value={preferredGroup}
               onChange={(e) => {
                 setPreferredGroup(e.target.value)
-                controller.clearResult()
+                controller.bumpInputVersion()
               }}
             />
           ) : null}
@@ -801,7 +821,7 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
           >
             {t('profiles.modals.chainCompose.compose')}
           </Button>
-          {result && !loadingBase && !loadingExit && (
+          {controller.canExportOrSave() && result && (
             <>
               <Button
                 variant="outlined"
@@ -823,7 +843,7 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
                 variant="contained"
                 color="success"
                 size="small"
-                disabled={saving}
+                disabled={saving || hasUnsatisfiedExternalProviders}
                 startIcon={<SaveRounded />}
                 onClick={() => void handleSaveAsProfile()}
               >
@@ -832,6 +852,14 @@ export function ChainComposeDialog({ onSaved, ref }: Props) {
             </>
           )}
         </Stack>
+
+        {hasUnsatisfiedExternalProviders && result && (
+          <Alert severity="warning">
+            {t('profiles.modals.chainCompose.providerExternalWarning', {
+              providers: result.externalFileDependencies.join(', '),
+            })}
+          </Alert>
+        )}
 
         {errorMsg && <Alert severity="error">{errorMsg}</Alert>}
 

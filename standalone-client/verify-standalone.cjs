@@ -40,6 +40,7 @@ const {
 const {
   createProfilePublisher,
   resolveExitRefs,
+  resolveVerifiedRoleSets,
   sha256Text,
 } = require('./runtime/profile-publisher.cjs')
 const { importClashVergeProfiles } = require('./runtime/import-clash.cjs')
@@ -4815,6 +4816,254 @@ const yaml = require('js-yaml')
     }
     console.log(
       '[PASS] B3 · P1-05 end-to-end TLS front vs exit role separation (line-engine + runtime sanitize + role classifier) verified.',
+    )
+
+    // B3 · P1-05 (Round 16 Part 4): Saved un-favorited plain-name HTTPS exit + base `HTTPS Tokyo` front
+    // via real `/__engine/save-composed-profile`, live switch, get_runtime_config, line-engine, AND restart!
+    const b3SaveBase = composerLib.parseProfileYaml(
+      [
+        'mode: rule',
+        'proxies:',
+        '  - { name: JP-01, type: http, server: 198.51.100.1, port: 443, tls: true }',
+        '  - { name: HTTPS Tokyo, type: http, server: 198.51.100.2, port: 443, tls: true }',
+        'proxy-groups:',
+        '  - name: Proxies',
+        '    type: select',
+        '    proxies: [JP-01, HTTPS Tokyo]',
+        'rules:',
+        '  - MATCH,Proxies',
+      ].join('\n'),
+    )
+    const b3SavedPlainExit = {
+      name: 'Tokyo',
+      type: 'http',
+      server: 'tokyo-saved.example.test',
+      port: 443,
+      tls: true,
+    }
+    const b3SavedComposed = composerLib.composeChainProfile(b3SaveBase, [
+      b3SavedPlainExit,
+    ])
+    const saveComposedRes = await fetch(
+      `${app.url}/__engine/save-composed-profile`,
+      {
+        method: 'POST',
+        headers: authedHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          item: { type: 'local', name: 'B3-Saved-Plain-HTTPS', desc: 'r16' },
+          fileData: b3SavedComposed.yaml,
+          composedMeta: b3SavedComposed.meta,
+        }),
+      },
+    )
+    assert.equal(saveComposedRes.status, 200)
+    const saveComposedJson = await saveComposedRes.json()
+    assert.equal(saveComposedJson.ok, true)
+    assert.ok(saveComposedJson.uid)
+
+    // Switch live Mihomo to this saved profile (empty favorites, empty overlay, empty chains!)
+    await ipc('patch_profiles_config', {
+      profiles: { current: saveComposedJson.uid },
+    })
+    const b3SavedRuntimeCfg = await ipc('get_runtime_config')
+    assert.deepEqual(
+      b3SavedRuntimeCfg.attachedExitNames,
+      ['Tokyo'],
+      'Saved un-favorited plain-name HTTPS exit MUST persist in attachedExitNames',
+    )
+    assert.ok(
+      b3SavedRuntimeCfg.confirmedFrontNames.includes('HTTPS Tokyo'),
+      'Base subscription TLS front named `HTTPS Tokyo` MUST persist in confirmedFrontNames',
+    )
+    assert.ok(b3SavedRuntimeCfg.confirmedFrontNames.includes('JP-01'))
+    assert.equal(b3SavedRuntimeCfg.composedTargetGroup, 'Proxies')
+
+    // Verify exact role sets survive re-reading persisted profiles.json (simulating full restart)
+    const persistedReg = JSON.parse(
+      fs.readFileSync(path.join(fakeState, 'profiles.json'), 'utf8'),
+    )
+    const persistedSavedItem = persistedReg.items.find(
+      (i) => i.uid === saveComposedJson.uid,
+    )
+    assert.ok(persistedSavedItem?.composedMeta)
+    const rebuiltRoleSets = resolveVerifiedRoleSets({
+      cfg: b3SavedRuntimeCfg,
+      profileItem: persistedSavedItem,
+      overlayExits: [],
+      favoriteNodes: [],
+      composerLib,
+    })
+    assert.deepEqual(rebuiltRoleSets.attachedExitNames, ['Tokyo'])
+    assert.ok(rebuiltRoleSets.confirmedFrontNames.includes('HTTPS Tokyo'))
+
+    // Verify lineEngine using the SAME verified role sets puts JP-01 & HTTPS Tokyo in Front A and Tokyo in Exit B
+    const b3SavedEngineDir = path.join(tmpRoot, 'b3-saved-engine')
+    const b3SavedEngine = createLineEngine({
+      mihomoBin: 'unused',
+      coreHome: b3SavedEngineDir,
+      engineDir: b3SavedEngineDir,
+      composerLib,
+      qualityLib,
+      getActiveConfig: () => b3SavedRuntimeCfg,
+      getCurrentUid: () => saveComposedJson.uid,
+      getRoleContext: () => rebuiltRoleSets,
+    })
+    try {
+      assert.deepEqual(
+        b3SavedEngine.getFrontCandidates().map((n) => n.name).sort(),
+        ['HTTPS Tokyo', 'JP-01'],
+        'Engine front candidates MUST include JP-01 & base HTTPS Tokyo, never saved Tokyo exit',
+      )
+      assert.deepEqual(
+        b3SavedEngine.getExitNodesForPatrol().map((n) => n.name),
+        ['Tokyo'],
+        'Engine patrol exits MUST include saved Tokyo exit, never base HTTPS Tokyo front',
+      )
+    } finally {
+      b3SavedEngine.dispose()
+    }
+
+    // Cross-profile same-name different-endpoint isolation:
+    // Global favorite `Tokyo @ tokyo-saved.example.test:443` MUST NOT pollute another
+    // profile's subscription TLS front `Tokyo @ other-sub.example.test:443`!
+    const otherProfileCfg = {
+      proxies: [
+        {
+          name: 'Tokyo',
+          type: 'http',
+          server: 'other-sub.example.test',
+          port: 443,
+          tls: true,
+        },
+      ],
+    }
+    const crossProfRoles = resolveVerifiedRoleSets({
+      cfg: otherProfileCfg,
+      profileItem: { uid: 'other-sub' },
+      overlayExits: [],
+      favoriteNodes: [b3SavedPlainExit],
+      composerLib,
+    })
+    assert.deepEqual(
+      crossProfRoles.attachedExitNames,
+      [],
+      'Global favorite Tokyo must NOT pollute another profile with same-name different-server TLS proxy',
+    )
+    assert.equal(
+      composerLib.classifyProxyRole(otherProfileCfg.proxies[0], {
+        attachedExitNames: new Set(crossProfRoles.attachedExitNames),
+        confirmedFrontNames: new Set(crossProfRoles.confirmedFrontNames),
+      }),
+      'front',
+    )
+    console.log(
+      '[PASS] B3 · P1-05 (Round 16) saved un-favorited plain HTTPS exit, base HTTPS Tokyo front, restart persistence, and cross-profile endpoint isolation verified.',
+    )
+
+    // B3 · P1-05 (Round 16 Part 5): Alpha/Beta composed targetGroup metadata in live Mihomo
+    const saveAlphaBetaRes = await fetch(
+      `${app.url}/__engine/save-composed-profile`,
+      {
+        method: 'POST',
+        headers: authedHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          item: { type: 'local', name: 'B3-AlphaBeta-Meta', desc: 'r16' },
+          fileData: b1Composed.yaml,
+          composedMeta: b1Composed.meta,
+        }),
+      },
+    )
+    assert.equal(saveAlphaBetaRes.status, 200)
+    const saveAlphaBetaJson = await saveAlphaBetaRes.json()
+    await ipc('patch_profiles_config', {
+      profiles: { current: saveAlphaBetaJson.uid },
+    })
+    const abRuntimeCfg = await ipc('get_runtime_config')
+    const abLiveView = await ipc('get_proxy_view')
+    assert.equal(abRuntimeCfg.composedTargetGroup, 'Beta')
+    assert.equal(abRuntimeCfg.composedCatchAllGroup, 'Alpha')
+    assert.equal(
+      abLiveView.groups.find((g) => g.name === 'Alpha')?.now,
+      'JP-01',
+      'Alpha/Beta live default traffic MUST remain Alpha -> JP-01 while composedTargetGroup exposes Beta',
+    )
+    console.log(
+      '[PASS] B3 · P1-05 (Round 16) Alpha/Beta composedTargetGroup=Beta with live default Alpha->JP-01 preserved verified.',
+    )
+
+    // B3 · P1-05 (Round 16 Part 6): Provider-only first use WITHOUT overlay + idempotent re-publish + materialized standalone YAML
+    await ipc('patch_profiles_config', {
+      profiles: { current: b3ProvProf.uid },
+    })
+    const fpFirstUseCfg = await ipc('get_runtime_config')
+    const fpFirstUseView = await ipc('get_proxy_view')
+    assert.ok(
+      fpFirstUseCfg.proxies.some((p) => p.name === 'A | livecorp | Prov-HK-TLS'),
+      'File-provider-only profile MUST expose concrete Front A node on first use even with ZERO overlay exits',
+    )
+    assert.ok(
+      fpFirstUseView.groups
+        .find((g) => g.name === 'Proxies')
+        ?.members?.some((m) => m.name === 'A | livecorp | Prov-HK-TLS'),
+      'File-provider-only profile selector group MUST expose concrete Front A alias in live Mihomo on first use',
+    )
+
+    // Save composed File-Provider profile then re-publish with a second OpenVPN exit (idempotent alias reuse!)
+    const fpComposed1 = composerLib.composeChainProfile(
+      composerLib.parseProfileYaml(liveFileProvProfileYaml),
+      [b3SavedPlainExit],
+      { providerNodes: provEndpointJson.providerNodes },
+    )
+    const secondOvpnB3 = {
+      name: 'OVPN TCP | JP Osaka | 203.0.113.88 | B3R16001',
+      type: 'openvpn',
+      proto: 'tcp',
+      server: '198.51.100.88',
+      port: 1194,
+    }
+    const fpComposed2 = composerLib.composeChainProfile(
+      composerLib.parseProfileYaml(fpComposed1.yaml),
+      [secondOvpnB3],
+      { providerNodes: provEndpointJson.providerNodes },
+    )
+    assert.equal(
+      fpComposed2.profile.proxies.filter(
+        (p) => p.name === 'A | livecorp | Prov-HK-TLS',
+      ).length,
+      1,
+      'Idempotent re-compose MUST keep exactly 1 provider alias (no duplicate, no existing-alias error)',
+    )
+    assert.ok(
+      fpComposed2.profile.proxies.some((p) => p.name === secondOvpnB3.name),
+    )
+
+    // Materialized standalone File Provider passes real Mihomo -t even inside an empty core-home with NO disk provider file!
+    const matStandalone = composerLib.composeChainProfile(
+      composerLib.parseProfileYaml(liveFileProvProfileYaml),
+      [b3SavedPlainExit],
+      {
+        providerNodes: provEndpointJson.providerNodes,
+        materializeProviders: new Set(['livecorp']),
+      },
+    )
+    assert.deepEqual(matStandalone.externalFileDependencies, [])
+    const saveMatRes = await fetch(
+      `${app.url}/__engine/save-composed-profile`,
+      {
+        method: 'POST',
+        headers: authedHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          item: { type: 'local', name: 'B3-Materialized-Inline', desc: 'r16' },
+          fileData: matStandalone.yaml,
+          composedMeta: matStandalone.meta,
+        }),
+      },
+    )
+    assert.equal(saveMatRes.status, 200)
+    // Restore original active profile `p1`
+    await ipc('patch_profiles_config', { profiles: { current: 'p1' } })
+    console.log(
+      '[PASS] B3 · P1-05 (Round 16) provider-only first use without overlay, idempotent re-publish, and materialized self-contained inline provider verified in live Mihomo.',
     )
 
     console.log(

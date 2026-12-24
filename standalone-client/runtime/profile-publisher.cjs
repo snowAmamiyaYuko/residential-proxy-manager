@@ -1590,9 +1590,146 @@ function createProfilePublisher({
   }
 }
 
+function sanitizeComposedMeta(meta) {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return undefined
+  const cleanList = (arr) =>
+    Array.isArray(arr)
+      ? arr
+          .filter(
+            (item) =>
+              item &&
+              typeof item === 'object' &&
+              typeof item.name === 'string' &&
+              item.name.trim() &&
+              typeof item.endpoint === 'string' &&
+              item.endpoint.trim(),
+          )
+          .map((item) => ({
+            name: item.name.trim(),
+            endpoint: item.endpoint.trim().toLowerCase(),
+          }))
+      : []
+  const targetGroup =
+    typeof meta.targetGroup === 'string' ? meta.targetGroup.trim() : ''
+  const catchAllGroup =
+    typeof meta.catchAllGroup === 'string' ? meta.catchAllGroup.trim() : ''
+  const exits = cleanList(meta.exits)
+  const baseFronts = cleanList(meta.baseFronts)
+  if (!targetGroup && !catchAllGroup && exits.length === 0 && baseFronts.length === 0) {
+    return undefined
+  }
+  return {
+    ...(targetGroup ? { targetGroup } : {}),
+    ...(catchAllGroup ? { catchAllGroup } : {}),
+    exits,
+    baseFronts,
+  }
+}
+
+/**
+ * Resolves endpoint-verified exit and confirmed base-front name sets for a
+ * specific profile (B3 · P1-05). Used identically by runtime config projection
+ * (`desktop-client.cjs`) and engine candidate selection (`line-engine.cjs`) so:
+ * - Unfavorited plain-name HTTPS exits saved via ChainComposeDialog retain their
+ *   exit role across switch, reload, and restart.
+ * - Base subscription TLS fronts (even named `HTTPS Tokyo`) retain their front role.
+ * - Global favorites ONLY mark a proxy in THIS profile as exit when BOTH display
+ *   name AND concrete endpoint (type/proto/tls/server/port) match, preventing
+ *   cross-profile same-name pollution.
+ */
+function resolveVerifiedRoleSets({
+  cfg,
+  profileItem,
+  overlayExits = [],
+  favoriteNodes = [],
+  composerLib,
+}) {
+  const attachedExitNames = new Set()
+  const confirmedFrontNames = new Set()
+  const proxies = Array.isArray(cfg?.proxies) ? cfg.proxies : []
+  const proxyByName = new Map()
+  for (const p of proxies) {
+    if (p && typeof p === 'object' && typeof p.name === 'string' && p.name) {
+      proxyByName.set(p.name, p)
+    }
+  }
+  const epOf = (node) =>
+    typeof composerLib?.nodeEndpointSignature === 'function'
+      ? composerLib.nodeEndpointSignature(node)
+      : concreteNodeEndpointSignature(node)
+  const canExit = (node) =>
+    typeof composerLib?.canUseAsExit === 'function'
+      ? composerLib.canUseAsExit(node)
+      : isConcreteExitNodeValid(node)
+
+  const composedMeta = profileItem?.composedMeta
+  if (Array.isArray(composedMeta?.baseFronts)) {
+    for (const bf of composedMeta.baseFronts) {
+      if (!bf?.name || !bf?.endpoint) continue
+      const live = proxyByName.get(bf.name)
+      if (!live) continue
+      if (epOf(live) === String(bf.endpoint).trim().toLowerCase()) {
+        confirmedFrontNames.add(bf.name)
+      }
+    }
+  }
+
+  if (Array.isArray(composedMeta?.exits)) {
+    for (const ex of composedMeta.exits) {
+      if (!ex?.name || !ex?.endpoint) continue
+      const live = proxyByName.get(ex.name)
+      if (!live || !canExit(live)) continue
+      if (epOf(live) === String(ex.endpoint).trim().toLowerCase()) {
+        attachedExitNames.add(ex.name)
+        confirmedFrontNames.delete(ex.name)
+      }
+    }
+  }
+
+  for (const ov of overlayExits || []) {
+    if (!ov?.name) continue
+    const live = proxyByName.get(ov.name)
+    if (!live || !canExit(live)) continue
+    const ovEp = epOf(ov)
+    const liveEp = epOf(live)
+    if (ovEp && liveEp && ovEp === liveEp) {
+      attachedExitNames.add(ov.name)
+      confirmedFrontNames.delete(ov.name)
+    }
+  }
+
+  for (const fav of favoriteNodes || []) {
+    if (!fav?.name) continue
+    const live = proxyByName.get(fav.name)
+    if (!live || !canExit(live)) continue
+    const favEp = epOf(fav)
+    const liveEp = epOf(live)
+    if (favEp && liveEp && favEp === liveEp) {
+      attachedExitNames.add(fav.name)
+      confirmedFrontNames.delete(fav.name)
+    }
+  }
+
+  return {
+    attachedExitNames: [...attachedExitNames],
+    confirmedFrontNames: [...confirmedFrontNames],
+    composedTargetGroup:
+      typeof composedMeta?.targetGroup === 'string' && composedMeta.targetGroup
+        ? composedMeta.targetGroup
+        : undefined,
+    composedCatchAllGroup:
+      typeof composedMeta?.catchAllGroup === 'string' &&
+      composedMeta.catchAllGroup
+        ? composedMeta.catchAllGroup
+        : undefined,
+  }
+}
+
 module.exports = {
   sha256Text,
   buildFavoriteRef,
+  sanitizeComposedMeta,
+  resolveVerifiedRoleSets,
   resolveSingleExitRef,
   resolveExitRefs,
   createProfilePublisher,

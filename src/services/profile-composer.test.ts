@@ -558,4 +558,157 @@ rules:
       ),
     ).toThrowError(/Proxy name conflict/)
   })
+
+  it('B3 · P1-05 (Round 16): supports idempotent re-composition across inline/file/http providers, blocks conflicting alias endpoints, materializes standalone file providers, and preserves confirmed base front roles', () => {
+    const providerNode: ClashProxyNode = {
+      name: 'HK-01',
+      type: 'http',
+      server: 'hk-prov.example.test',
+      port: 443,
+      tls: true,
+    }
+    const baseHttpsFront: ClashProxyNode = {
+      name: 'HTTPS Tokyo',
+      type: 'http',
+      server: 'sub-https.example.test',
+      port: 443,
+      tls: true,
+    }
+    const secondOvpnExit: ClashProxyNode = {
+      ...syntheticOpenVpnExit,
+      name: 'OVPN TCP | JP Osaka | 203.0.113.55 | B3160002',
+      server: '198.51.100.55',
+    }
+
+    // 1. Confirmed base front literally named `HTTPS Tokyo` stays 'front'
+    expect(
+      classifyProxyRole(baseHttpsFront, {
+        confirmedFrontNames: new Set(['HTTPS Tokyo']),
+      }),
+    ).toBe('front')
+
+    // 2. Idempotent re-compose across inline, file, and cached http providers
+    const providerCases: Array<{
+      kind: string
+      yaml: string
+      nodes: Record<string, ClashProxyNode[]>
+    }> = [
+      {
+        kind: 'inline',
+        yaml: `
+proxy-providers:
+  pool:
+    type: inline
+    payload:
+      - { name: HK-01, type: http, server: hk-prov.example.test, port: 443, tls: true }
+proxy-groups:
+  - name: Proxies
+    type: select
+    use: [pool]
+rules:
+  - MATCH,Proxies
+`,
+        nodes: {},
+      },
+      {
+        kind: 'file',
+        yaml: `
+proxy-providers:
+  pool:
+    type: file
+    path: providers/pool.yaml
+proxy-groups:
+  - name: Proxies
+    type: select
+    use: [pool]
+rules:
+  - MATCH,Proxies
+`,
+        nodes: { pool: [providerNode] },
+      },
+      {
+        kind: 'http',
+        yaml: `
+proxy-providers:
+  pool:
+    type: http
+    url: https://provider.example.test/sub.yaml
+    path: providers/pool-cache.yaml
+proxy-groups:
+  - name: Proxies
+    type: select
+    use: [pool]
+rules:
+  - MATCH,Proxies
+`,
+        nodes: { pool: [providerNode] },
+      },
+    ]
+
+    for (const tc of providerCases) {
+      const first = composeChainProfile(
+        parseProfileYaml(tc.yaml),
+        [syntheticHttpsExit],
+        { providerNodes: tc.nodes },
+      )
+      // Re-compose the saved YAML from `first` while appending a second OpenVPN exit:
+      const second = composeChainProfile(
+        parseProfileYaml(first.yaml),
+        [secondOvpnExit],
+        { providerNodes: tc.nodes },
+      )
+      const aliasCount = (second.profile.proxies ?? []).filter(
+        (p) => p.name === 'A | pool | HK-01',
+      ).length
+      expect(aliasCount).toBe(1)
+      expect(
+        second.profile.proxies?.some((p) => p.name === secondOvpnExit.name),
+      ).toBe(true)
+    }
+
+    // 3. Conflicting endpoint under existing `A | pool | HK-01` alias STILL throws PROXY_NAME_CONFLICT
+    const conflictingAliasBase = parseProfileYaml(`
+proxies:
+  - { name: 'A | pool | HK-01', type: http, server: hijack.example.test, port: 443, tls: true }
+proxy-providers:
+  pool:
+    type: file
+    path: providers/pool.yaml
+rules:
+  - MATCH,DIRECT
+`)
+    expect(() =>
+      composeChainProfile(conflictingAliasBase, [], {
+        providerNodes: { pool: [providerNode] },
+      }),
+    ).toThrowError(/Proxy name conflict/)
+
+    // 4. Materializing a user-selected standalone file provider produces self-contained inline YAML
+    const standaloneFileBase = parseProfileYaml(`
+proxy-providers:
+  corp:
+    type: file
+    path: ./local-corp.yaml
+proxy-groups:
+  - name: Proxies
+    type: select
+    use: [corp]
+rules:
+  - MATCH,Proxies
+`)
+    const materialized = composeChainProfile(
+      standaloneFileBase,
+      [syntheticOpenVpnExit],
+      {
+        providerNodes: { corp: [providerNode] },
+        materializeProviders: new Set(['corp']),
+      },
+    )
+    expect(materialized.externalFileDependencies).toEqual([])
+    expect(materialized.profile['proxy-providers']?.corp?.type).toBe('inline')
+    expect(materialized.profile['proxy-providers']?.corp?.path).toBeUndefined()
+    expect(
+      Array.isArray(materialized.profile['proxy-providers']?.corp?.payload),
+    ).toBe(true)
+  })
 })

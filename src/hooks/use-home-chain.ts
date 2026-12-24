@@ -62,9 +62,24 @@ export function useHomeChain(
             (g) => g.type === 'Selector' || g.type === 'URLTest',
           ) ?? [])
         : []
+  const runtimeCfg = config as
+    | (IConfigData & {
+        proxies?: unknown
+        attachedExitNames?: string[]
+        confirmedFrontNames?: string[]
+        composedTargetGroup?: string
+        composedCatchAllGroup?: string
+      })
+    | undefined
+  const composedTargetGroup =
+    (profile as (IProfileItem & { composedMeta?: { targetGroup?: string } }) | undefined)
+      ?.composedMeta?.targetGroup || runtimeCfg?.composedTargetGroup
   const saved = profile?.proxy_chains
   const group =
     groups.find((g) => saved?.[g.name] && isChainActive(g, saved[g.name])) ??
+    (composedTargetGroup
+      ? groups.find((g) => g.name === composedTargetGroup)
+      : undefined) ??
     groups.find((g) => g.name === 'Proxies') ??
     groups.find((g) => saved?.[g.name]) ??
     groups[0]
@@ -72,12 +87,6 @@ export function useHomeChain(
   const groupName = group?.name
   const choices = useMemo(() => {
     if (!view || !groupName || !profile) return []
-    const runtimeCfg = config as
-      | (IConfigData & {
-          proxies?: unknown
-          attachedExitNames?: string[]
-        })
-      | undefined
     const proxies = runtimeCfg?.proxies
     const rawProxyByName = new Map<string, Record<string, unknown>>()
     const tls = new Set<string>()
@@ -98,11 +107,17 @@ export function useHomeChain(
         ? runtimeCfg.attachedExitNames
         : [],
     )
+    const confirmedFrontNames = new Set(
+      Array.isArray(runtimeCfg?.confirmedFrontNames)
+        ? runtimeCfg.confirmedFrontNames
+        : [],
+    )
     const chainExitNames = new Set<string>()
     const savedExit = profile.proxy_chains?.[groupName]?.nodes.at(-1)
     if (
       savedExit &&
-      (profile.proxy_chains?.[groupName]?.nodes.length ?? 0) >= 2
+      (profile.proxy_chains?.[groupName]?.nodes.length ?? 0) >= 2 &&
+      !confirmedFrontNames.has(savedExit)
     ) {
       chainExitNames.add(savedExit)
     }
@@ -127,16 +142,19 @@ export function useHomeChain(
         const role = rawProxy
           ? classifyProxyRole(rawProxy, {
               attachedExitNames,
+              confirmedFrontNames,
               archiveLabels,
               chainExitNames,
             })
-          : kind === 'openvpn' ||
-              vpn.has(node.name) ||
-              attachedExitNames.has(node.name) ||
-              archiveLabels.has(node.name) ||
-              chainExitNames.has(node.name)
-            ? 'exit'
-            : 'front'
+          : confirmedFrontNames.has(node.name)
+            ? 'front'
+            : kind === 'openvpn' ||
+                vpn.has(node.name) ||
+                attachedExitNames.has(node.name) ||
+                archiveLabels.has(node.name) ||
+                chainExitNames.has(node.name)
+              ? 'exit'
+              : 'front'
         if (role === 'none') return []
         const exit = role === 'exit'
         const latency = node.history.at(-1)?.delay
@@ -161,7 +179,7 @@ export function useHomeChain(
         ]
       },
     )
-  }, [archive, config, groupName, profile, view])
+  }, [archive, groupName, profile, runtimeCfg, view])
   const path = current?.nodes ?? []
   const advanced = path.length > 2
   const singleChoice =
