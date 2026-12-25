@@ -33,6 +33,7 @@ import { EnhancedCard } from '@/components/home/enhanced-card'
 import { EnhancedTrafficStats } from '@/components/home/enhanced-traffic-stats'
 import { HomeProfileCard } from '@/components/home/home-profile-card'
 import { LineDashboard } from '@/components/home/line-dashboard'
+import { resolveLineLabels } from '@/components/home/line-labels'
 import { ProxyTunCard } from '@/components/home/proxy-tun-card'
 import { TrafficDetails } from '@/components/layout/layout-traffic'
 import { UpdateButton } from '@/components/layout/update-button'
@@ -42,7 +43,7 @@ import { useProfiles } from '@/hooks/use-profiles'
 import { useSystemProxyState } from '@/hooks/use-system-proxy-state'
 import { useSystemState } from '@/hooks/use-system-state'
 import { useVerge } from '@/hooks/use-verge'
-import { lines as english } from '@/locales/en/home.json'
+import type { lines as english } from '@/locales/en/home.json'
 import {
   useClashConfigData,
   useProxiesData,
@@ -246,8 +247,11 @@ const HomeSettingsDialog = ({
 
 function HomePage() {
   const { i18n } = useTranslation()
-  const text: typeof english =
-    i18n.getResource(i18n.language, 'translation', 'home.lines') ?? english
+  const text = resolveLineLabels(
+    i18n.getResource(i18n.language, 'translation', 'home.lines') as
+      | Partial<typeof english>
+      | undefined,
+  )
   const location = useLocation()
   const { current } = useProfiles()
   const { proxyView } = useProxiesData()

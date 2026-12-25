@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next'
 import { Outlet, useLocation, useNavigate } from 'react-router'
 
 import { BaseErrorBoundary } from '@/components/base'
+import { resolveLineLabels } from '@/components/home/line-labels'
 import { ClientFrame } from '@/components/layout/client-frame'
 import { ClientNavigation } from '@/components/layout/client-navigation'
 import { ClientFoot } from '@/components/layout/layout-traffic'
@@ -19,7 +20,7 @@ import {
 import { useI18n } from '@/hooks/use-i18n'
 import { useVerge } from '@/hooks/use-verge'
 import { useWindowDecorations } from '@/hooks/use-window'
-import { lines as english } from '@/locales/en/home.json'
+import type { lines as english } from '@/locales/en/home.json'
 import { useEventBus } from '@/services/bus'
 import { handleNoticeMessage } from '@/services/notice-handlers'
 import { ThemeModeContext, useThemeMode } from '@/services/states'
@@ -83,8 +84,11 @@ const resolveDayjsLocale = (language: string) => {
 const Layout = () => {
   const mode = useThemeMode()
   const { i18n } = useTranslation()
-  const text: typeof english =
-    i18n.getResource(i18n.language, 'translation', 'home.lines') ?? english
+  const text = resolveLineLabels(
+    i18n.getResource(i18n.language, 'translation', 'home.lines') as
+      | Partial<typeof english>
+      | undefined,
+  )
   const { theme } = useCustomTheme()
   const { verge, patchVerge } = useVerge()
   const { language } = verge ?? {}

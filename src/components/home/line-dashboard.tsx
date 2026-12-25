@@ -2,16 +2,16 @@ import { use, useState, useEffect, useRef } from 'react'
 
 import type { useHomeChain } from '@/hooks/use-home-chain'
 import { LineArchiveContext } from '@/hooks/use-line-archive'
-import type { lines as LineStrings } from '@/locales/en/home.json'
 import type { Check } from '@/services/line-archive'
 import { hopName, timeOf } from '@/utils/line-location'
 
 import { LineDetails } from './line-details'
+import { resolveLineLabels, type HomeLineLabels } from './line-labels'
 import { LinePicker } from './line-picker'
 
 import './line-dashboard.scss'
 
-type Labels = typeof LineStrings
+type Labels = HomeLineLabels
 const poses = [
   'onlineFace',
   'scanFace',
@@ -67,7 +67,8 @@ function orbRank(orbTone: string, isCurrent: boolean) {
   return 3
 }
 
-export function LineDashboard({ text: t, runtime }: Props) {
+export function LineDashboard({ text: rawText, runtime }: Props) {
+  const t = resolveLineLabels(rawText)
   const [tab, setTab] = useState<'favorites' | 'patrol'>('favorites')
   const [picker, setPicker] = useState<'front' | 'exit'>()
   const detailTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
