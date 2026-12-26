@@ -253,6 +253,36 @@ struct RuntimeOverlayFile {
     proxies: Vec<serde_json::Value>,
 }
 
+#[derive(Clone)]
+pub(crate) enum PendingOverlayAction {
+    Candidate(std::path::PathBuf),
+    Remove,
+}
+
+#[derive(Clone)]
+struct PendingOverlayOverride {
+    uid: std::string::String,
+    action: PendingOverlayAction,
+}
+
+static PENDING_OVERLAY: Mutex<Option<PendingOverlayOverride>> = Mutex::new(None);
+
+pub(crate) struct PendingOverlayGuard;
+
+impl Drop for PendingOverlayGuard {
+    fn drop(&mut self) {
+        *PENDING_OVERLAY.lock() = None;
+    }
+}
+
+pub(crate) fn install_pending_overlay(
+    uid: std::string::String,
+    action: PendingOverlayAction,
+) -> PendingOverlayGuard {
+    *PENDING_OVERLAY.lock() = Some(PendingOverlayOverride { uid, action });
+    PendingOverlayGuard
+}
+
 fn load_line_engine_overlay(profile_uid: &str) -> Option<RuntimeOverlayFile> {
     if profile_uid.is_empty()
         || profile_uid.contains('/')
@@ -261,11 +291,21 @@ fn load_line_engine_overlay(profile_uid: &str) -> Option<RuntimeOverlayFile> {
     {
         return None;
     }
-    let overlay_path = dirs::app_home_dir()
-        .ok()?
-        .join("line-engine")
-        .join("runtime-overlay")
-        .join(format!("{profile_uid}.json"));
+    let pending = PENDING_OVERLAY.lock().clone();
+    let overlay_path = if let Some(over) = pending
+        && over.uid == profile_uid
+    {
+        match over.action {
+            PendingOverlayAction::Remove => return None,
+            PendingOverlayAction::Candidate(path) => path,
+        }
+    } else {
+        dirs::app_home_dir()
+            .ok()?
+            .join("line-engine")
+            .join("runtime-overlay")
+            .join(format!("{profile_uid}.json"))
+    };
     let raw = std::fs::read_to_string(overlay_path).ok()?;
     let overlay = serde_json::from_str::<RuntimeOverlayFile>(&raw).ok()?;
     (!overlay.proxies.is_empty()).then_some(overlay)
@@ -392,4 +432,102 @@ pub async fn render_runtime_config(
     notify_discarded_keys(discarded_keys);
 
     Ok((config, exists_keys, logs, dns_override))
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    #[test]
+    fn pending_overlay_applies_to_custom_target_group_and_clears_on_drop() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("vfc-enhance-test-{}", nanoid::nanoid!()));
+        std::fs::create_dir_all(&tmp)?;
+        let candidate = tmp.join("u1.candidate.1.json");
+        std::fs::write(
+            &candidate,
+            r#"{
+              "version": 1,
+              "targetGroup": "Alpha",
+              "proxies": [
+                { "name": "HK-01", "type": "http", "server": "198.51.100.1", "port": 443 },
+                { "name": "Tokyo", "type": "openvpn", "server": "192.0.2.10", "port": 1194, "proto": "udp" }
+              ]
+            }"#,
+        )?;
+
+        let mut cfg: Mapping = serde_yaml_ng::from_str(
+            r#"
+proxies:
+  - name: HK-01
+    type: http
+    server: 198.51.100.99
+    port: 443
+proxy-groups:
+  - name: Alpha
+    type: select
+    proxies:
+      - HK-01
+  - name: Proxies
+    type: select
+    proxies:
+      - HK-01
+"#,
+        )?;
+
+        {
+            let _guard = install_pending_overlay(
+                "u1".to_owned(),
+                PendingOverlayAction::Candidate(candidate.clone()),
+            );
+            apply_line_engine_overlay(&mut cfg, "u1");
+        }
+
+        // Guard dropped -> pending override cleared.
+        assert!(PENDING_OVERLAY.lock().is_none());
+
+        let proxies = cfg
+            .get("proxies")
+            .and_then(serde_yaml_ng::Value::as_sequence)
+            .context("missing proxies")?;
+        assert_eq!(proxies.len(), 2);
+        // Base HK-01 must NOT be overwritten by colliding overlay node.
+        assert_eq!(
+            proxies[0].get("server").and_then(serde_yaml_ng::Value::as_str),
+            Some("198.51.100.99")
+        );
+        assert_eq!(
+            proxies[1].get("name").and_then(serde_yaml_ng::Value::as_str),
+            Some("Tokyo")
+        );
+
+        let groups = cfg
+            .get("proxy-groups")
+            .and_then(serde_yaml_ng::Value::as_sequence)
+            .context("missing groups")?;
+        let alpha_members: Vec<&str> = groups[0]
+            .get("proxies")
+            .and_then(serde_yaml_ng::Value::as_sequence)
+            .context("missing alpha members")?
+            .iter()
+            .filter_map(serde_yaml_ng::Value::as_str)
+            .collect();
+        let proxies_members: Vec<&str> = groups[1]
+            .get("proxies")
+            .and_then(serde_yaml_ng::Value::as_sequence)
+            .context("missing proxies members")?
+            .iter()
+            .filter_map(serde_yaml_ng::Value::as_str)
+            .collect();
+        assert_eq!(alpha_members, vec!["HK-01", "Tokyo"]);
+        assert_eq!(proxies_members, vec!["HK-01"]);
+
+        // Remove action suppresses overlay cleanly.
+        {
+            let _guard = install_pending_overlay("u1".to_owned(), PendingOverlayAction::Remove);
+            assert!(load_line_engine_overlay("u1").is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
 }

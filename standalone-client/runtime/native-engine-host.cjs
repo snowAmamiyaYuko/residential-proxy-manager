@@ -23,20 +23,7 @@ const ARCHIVE_REPORT_RE = /^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_[a-f0-9]{6}$/
 const ARCHIVE_FAVORITE_RE = /^[a-f0-9]{64}\.json$/
 const ARCHIVE_MAX_BYTES = 12 * 1024 * 1024
 const MAX_BODY_BYTES = 256 * 1024
-
-function sendParentMessage(msg) {
-  try {
-    process.stdout.write(JSON.stringify(msg) + '\n')
-  } catch {}
-}
-
-function logToParent(level, message) {
-  sendParentMessage({
-    type: 'log',
-    level: String(level || 'INFO'),
-    message: String(message || '').slice(0, 1024),
-  })
-}
+const CANDIDATE_OVERLAY_RE = /\.candidate\.[^/\\]+\.json$/
 
 function resolveModuleCandidate(bundledName, repoRelPath) {
   const bundled = path.join(__dirname, bundledName)
@@ -56,6 +43,30 @@ function sanitizeUidForFilename(uid) {
   const s = String(uid || '').trim()
   if (!s || /[/\\]/.test(s) || s.includes('..')) return ''
   return s
+}
+
+function readDiskFavoriteNodesSafe(engineDir) {
+  const nodes = []
+  const favDir = path.join(engineDir, 'favorites')
+  try {
+    for (const entry of fs.readdirSync(favDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !ARCHIVE_FAVORITE_RE.test(entry.name)) continue
+      try {
+        const parsed = JSON.parse(
+          fs.readFileSync(path.join(favDir, entry.name), 'utf8'),
+        )
+        if (
+          parsed &&
+          typeof parsed === 'object' &&
+          typeof parsed.name === 'string' &&
+          parsed.name
+        ) {
+          nodes.push(parsed)
+        }
+      } catch {}
+    }
+  } catch {}
+  return nodes
 }
 
 function readArchiveStamp(archiveDir) {
@@ -221,26 +232,68 @@ async function readJsonBody(req) {
   }
 }
 
-async function main() {
-  const appHome = String(process.env.VFC_APP_HOME || '').trim()
-  const engineDir =
-    String(process.env.VFC_ENGINE_DIR || '').trim() ||
-    (appHome ? path.join(appHome, 'line-engine') : '')
-  const mihomoBin = String(process.env.VFC_MIHOMO_BIN || '').trim()
-  const predecessorStateDir = String(
-    process.env.VFC_PREDECESSOR_STATE_DIR || '',
-  ).trim()
+function sweepStaleOverlayCandidates(overlayDir) {
+  try {
+    for (const entry of fs.readdirSync(overlayDir, { withFileTypes: true })) {
+      if (entry.isFile() && CANDIDATE_OVERLAY_RE.test(entry.name)) {
+        try {
+          fs.rmSync(path.join(overlayDir, entry.name), { force: true })
+        } catch {}
+      }
+    }
+  } catch {}
+}
 
-  if (!appHome || !engineDir || !mihomoBin) {
+/**
+ * Reusable native engine host factory (used by CLI entrypoint and unit tests).
+ * All shared module calls match desktop-client.cjs contracts directly (N2),
+ * stage overlay candidates before Rust commits (N3), and drain async work
+ * before acknowledging shutdown (N4).
+ */
+async function createNativeEngineHost({
+  appHome,
+  engineDir,
+  mihomoBin,
+  predecessorStateDir = '',
+  sendParentMessage = (msg) => {
+    try {
+      process.stdout.write(JSON.stringify(msg) + '\n')
+    } catch {}
+  },
+  autoSchedule = true,
+  nowFn = () => Date.now(),
+  _patrolRunner,
+  _screenRunner,
+  _screenProbe,
+  reloadTimeoutMs = 25000,
+  liveProxiesTimeoutMs = 5000,
+  bindHttp = true,
+} = {}) {
+  const resolvedAppHome = String(appHome || '').trim()
+  const resolvedEngineDir =
+    String(engineDir || '').trim() ||
+    (resolvedAppHome ? path.join(resolvedAppHome, 'line-engine') : '')
+  const resolvedMihomoBin = String(mihomoBin || '').trim()
+
+  if (!resolvedAppHome || !resolvedEngineDir || !resolvedMihomoBin) {
     throw new Error(
-      'Missing required environment variables (VFC_APP_HOME / VFC_ENGINE_DIR / VFC_MIHOMO_BIN)',
+      'Missing required configuration (VFC_APP_HOME / VFC_ENGINE_DIR / VFC_MIHOMO_BIN)',
     )
   }
 
-  fs.mkdirSync(engineDir, { recursive: true })
-  const profilesDir = path.join(appHome, 'profiles')
-  const overlayDir = path.join(engineDir, 'runtime-overlay')
+  fs.mkdirSync(resolvedEngineDir, { recursive: true })
+  const profilesDir = path.join(resolvedAppHome, 'profiles')
+  const overlayDir = path.join(resolvedEngineDir, 'runtime-overlay')
   fs.mkdirSync(overlayDir, { recursive: true })
+  sweepStaleOverlayCandidates(overlayDir)
+
+  const logToParent = (level, message) => {
+    sendParentMessage({
+      type: 'log',
+      level: String(level || 'INFO'),
+      message: String(message || '').slice(0, 1024),
+    })
+  }
 
   const yamlPath = resolveModuleCandidate(
     'js-yaml.mjs',
@@ -264,72 +317,49 @@ async function main() {
   const pendingParentRequests = new Map()
   let requestSeq = 0
   let shuttingDown = false
+  let shutdownPromise = null
   let lineEngine = null
   let server = null
+  let port = 0
+  const token = crypto.randomBytes(32).toString('hex')
+  const expectedAuth = `Bearer ${token}`
 
   function requestParent(type, payload = {}, timeoutMs = 25000) {
     const id = `${type}-${++requestSeq}`
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pendingParentRequests.delete(id)
-        reject(new Error(`Parent IPC timeout for ${type}`))
+        const err = new Error(`Parent IPC timeout for ${type}`)
+        err.code = 'PARENT_IPC_TIMEOUT'
+        reject(err)
       }, timeoutMs)
-      pendingParentRequests.set(id, { resolve, reject, timer })
+      pendingParentRequests.set(id, { resolve, reject, timer, type })
       sendParentMessage({ type, id, ...payload })
     })
   }
 
-  async function shutdownAndExit(code = 0) {
-    if (shuttingDown) return
-    shuttingDown = true
-    for (const [id, pending] of pendingParentRequests.entries()) {
-      clearTimeout(pending.timer)
-      pending.reject(new Error('Engine shutting down'))
-      pendingParentRequests.delete(id)
-    }
-    try {
-      lineEngine?.dispose()
-    } catch {}
-    try {
-      server?.close()
-    } catch {}
-    process.exit(code)
-  }
-
-  const rl = readline.createInterface({
-    input: process.stdin,
-    crlfDelay: Infinity,
-  })
-  rl.on('line', (line) => {
-    const trimmed = String(line || '').trim()
-    if (!trimmed) return
-    let msg
-    try {
-      msg = JSON.parse(trimmed)
-    } catch {
-      return
-    }
-    if (msg?.type === 'shutdown') {
-      void shutdownAndExit(0)
-      return
-    }
-    if (msg?.id && pendingParentRequests.has(msg.id)) {
+  function handleParentReply(msg) {
+    if (!msg || typeof msg !== 'object') return false
+    if (msg.id && pendingParentRequests.has(msg.id)) {
       const pending = pendingParentRequests.get(msg.id)
       pendingParentRequests.delete(msg.id)
       clearTimeout(pending.timer)
-      if (msg.ok) pending.resolve(msg)
-      else pending.reject(new Error(msg.error || `Parent ${msg.type} failed`))
+      if (msg.ok) {
+        pending.resolve(msg)
+      } else {
+        const err = new Error(msg.error || `Parent ${msg.type || pending.type} failed`)
+        if (msg.code) err.code = msg.code
+        if (msg.rollbackFailed) err.rollbackFailed = true
+        if (msg.rollbackError) err.rollbackError = msg.rollbackError
+        pending.reject(err)
+      }
+      return true
     }
-  })
-  rl.on('close', () => {
-    void shutdownAndExit(0)
-  })
-  process.stdin.on('end', () => {
-    void shutdownAndExit(0)
-  })
+    return false
+  }
 
   function loadNativeProfiles() {
-    const profilesYamlPath = path.join(appHome, 'profiles.yaml')
+    const profilesYamlPath = path.join(resolvedAppHome, 'profiles.yaml')
     if (!fs.existsSync(profilesYamlPath)) {
       return { current: '', items: [] }
     }
@@ -385,84 +415,244 @@ async function main() {
     return next
   }
 
-  function parseBaseConfig(uid) {
+  /**
+   * Mirrors desktop-client.cjs `buildRenderedRuntimeConfig` base loading (N2):
+   * parses base YAML via `composerLib.parseProfileYaml`, loads trusted File/cached-HTTP
+   * providers with the exact single-object contract, expands concrete `A | <provider> | ...`
+   * front aliases, and exposes them in referencing `select` groups.
+   */
+  function loadParsedBaseWithProviders(uid) {
     const raw = readBaseProfileYaml(uid)
     if (!raw) return null
-    const parsed = yamlLib.load(raw)
-    if (!parsed || typeof parsed !== 'object') return null
-    const merged = loadTrustedFileProviders(parsed, {
-      allowedRoots: [profilesDir, appHome],
-      yamlLib,
-      writeLog: logToParent,
-    })
-    return merged || parsed
+    let parsed = composerLib.parseProfileYaml(raw)
+    let providerNodes
+    if (parsed['proxy-providers']) {
+      const loaded = loadTrustedFileProviders({
+        parsedProfile: parsed,
+        trustedRootDir: resolvedAppHome,
+        composerLib,
+      })
+      providerNodes = loaded.providerNodes
+      parsed = composerLib.expandProviderFrontNodes(parsed, providerNodes)
+      if (
+        Array.isArray(parsed['proxy-groups']) &&
+        Array.isArray(parsed.proxies)
+      ) {
+        const aliasesByProvider = new Map()
+        for (const proxy of parsed.proxies) {
+          const m = /^A \| ([^|]+) \| /.exec(String(proxy?.name || ''))
+          if (!m) continue
+          const provName = m[1]
+          const list = aliasesByProvider.get(provName) || []
+          list.push(proxy.name)
+          aliasesByProvider.set(provName, list)
+        }
+        for (const grp of parsed['proxy-groups']) {
+          if (grp?.type !== 'select' || !Array.isArray(grp.use)) continue
+          const additions = []
+          for (const provName of grp.use) {
+            for (const alias of aliasesByProvider.get(provName) || []) {
+              additions.push(alias)
+            }
+          }
+          if (additions.length > 0) {
+            const existing = Array.isArray(grp.proxies) ? grp.proxies : []
+            grp.proxies = [...new Set([...existing, ...additions])]
+          }
+        }
+      }
+    }
+    return { parsedBase: parsed, providerNodes }
   }
 
   let profilePublisher = null
 
-  function resolveRoleSetsForProfile(uid, baseCfg) {
+  function resolveRoleSetsForProfile(uid, cfgOverride) {
     const targetUid = uid || getCurrentUid()
-    const item = findProfileItem(targetUid)
+    const profileItem = findProfileItem(targetUid)
     const overlayExits =
       profilePublisher && targetUid
         ? profilePublisher.getOverlayExitsForProfile(targetUid)
         : []
-    const parsed = baseCfg || parseBaseConfig(targetUid) || {}
+    const cfg = cfgOverride || getActiveConfig(targetUid) || {}
+    const favoriteNodes = readDiskFavoriteNodesSafe(resolvedEngineDir)
     return resolveVerifiedRoleSets({
-      profileItem: item,
-      baseConfig: parsed,
+      cfg,
+      profileItem,
       overlayExits,
+      favoriteNodes,
       composerLib,
     })
   }
 
-  function syncRuntimeOverlayFile(uid) {
-    const safeUid = sanitizeUidForFilename(uid || getCurrentUid())
-    if (!safeUid) return null
-    const targetFile = path.join(overlayDir, `${safeUid}.json`)
-    const refs = profilePublisher ? profilePublisher.getRefsForProfile(safeUid) : []
-    if (!refs.length) {
-      try {
-        if (fs.existsSync(targetFile)) fs.rmSync(targetFile, { force: true })
-      } catch {}
-      return { uid: safeUid, count: 0 }
+  /**
+   * Computes ONLY the verified layered overlay exits and target group for `uid` (N2):
+   * - Never writes base subscription front nodes or full subscription into overlay file.
+   * - Honors `composeChainProfile`'s real target group selection (e.g. `Alpha` vs `Proxies`).
+   */
+  function buildOverlayPayloadForProfile(uid) {
+    const safeUid = sanitizeUidForFilename(uid)
+    if (!safeUid) {
+      throw new Error(`Invalid profile UID for overlay: ${uid}`)
     }
-    const baseCfg = parseBaseConfig(safeUid)
-    if (!baseCfg) return { uid: safeUid, count: 0 }
-    const applied = profilePublisher.applyOverlayToParsedBase(baseCfg, safeUid, {
-      composerLib,
-    })
-    const attachedSet = new Set(
-      Array.isArray(applied?.attachedExitNames) ? applied.attachedExitNames : [],
-    )
-    const allProxies = Array.isArray(applied?.config?.proxies)
-      ? applied.config.proxies
+    const overlayExits = profilePublisher
+      ? profilePublisher.getOverlayExitsForProfile(safeUid)
       : []
-    const overlayProxies = allProxies.filter(
-      (p) => p && typeof p.name === 'string' && attachedSet.has(p.name),
+    if (!overlayExits.length) {
+      return {
+        uid: safeUid,
+        removeOverlay: true,
+        targetGroup: '',
+        proxies: [],
+      }
+    }
+    const loaded = loadParsedBaseWithProviders(safeUid)
+    if (!loaded) {
+      throw new Error(`Base profile YAML not found for UID "${safeUid}"`)
+    }
+    const { parsedBase, providerNodes } = loaded
+    const baseProxyByName = new Map(
+      (Array.isArray(parsedBase.proxies) ? parsedBase.proxies : [])
+        .filter((p) => p?.name)
+        .map((p) => [p.name, p]),
+    )
+    const freshExits = []
+    for (const exitNode of overlayExits) {
+      if (!exitNode?.name) continue
+      if (baseProxyByName.has(exitNode.name)) continue
+      freshExits.push(exitNode)
+    }
+    if (!freshExits.length) {
+      return {
+        uid: safeUid,
+        removeOverlay: true,
+        targetGroup: '',
+        proxies: [],
+      }
+    }
+    const composed = composerLib.composeChainProfile(
+      parsedBase,
+      freshExits,
+      providerNodes ? { providerNodes } : {},
+    )
+    const baseNames = new Set(baseProxyByName.keys())
+    const freshNameSet = new Set(freshExits.map((n) => n.name))
+    const composedProxies = Array.isArray(composed?.profile?.proxies)
+      ? composed.profile.proxies
+      : []
+    const overlayProxies = composedProxies.filter(
+      (p) =>
+        p &&
+        typeof p.name === 'string' &&
+        !baseNames.has(p.name) &&
+        freshNameSet.has(p.name),
     )
     const targetGroup =
-      typeof applied?.targetGroup === 'string' && applied.targetGroup
-        ? applied.targetGroup
+      typeof composed?.group === 'string' && composed.group
+        ? composed.group
         : 'Proxies'
-    atomicWriteFile(
-      targetFile,
-      JSON.stringify(
+    return {
+      uid: safeUid,
+      removeOverlay: overlayProxies.length === 0,
+      targetGroup,
+      proxies: overlayProxies,
+    }
+  }
+
+  function getActiveConfig(uidOverride) {
+    const uid = uidOverride || getCurrentUid()
+    if (!uid) return null
+    const loaded = loadParsedBaseWithProviders(uid)
+    if (!loaded) return null
+    const { parsedBase, providerNodes } = loaded
+    if (!profilePublisher) return parsedBase
+    return profilePublisher.applyOverlayToParsedBase(parsedBase, uid, {
+      providerNodes,
+    })
+  }
+
+  /**
+   * N3 transactional reload:
+   * - Fixes targetUid to the requested profile (never silently reloads a switched profile V).
+   * - Writes a candidate file `runtime-overlay/<uid>.candidate.<opId>.json` (never mutates
+   *   or deletes live `runtime-overlay/<uid>.json` before Rust validates & reloads).
+   * - On timeout / lost parent confirmation, marks state uncertain and pauses auto-publish.
+   */
+  async function reloadCoreConfigForProfile({
+    targetUid,
+    revision = 0,
+    baseFingerprint = '',
+  } = {}) {
+    const uid = sanitizeUidForFilename(targetUid || getCurrentUid())
+    if (!uid) {
+      throw new Error('Cannot reload overlay: missing target profile UID')
+    }
+    const liveCurrentUid = getCurrentUid()
+    if (liveCurrentUid !== uid) {
+      const err = new Error(
+        `当前激活订阅已从 "${uid}" 切换为 "${liveCurrentUid || 'none'}"，已取消本次覆盖层重载`,
+      )
+      err.code = 'PROFILE_CHANGED'
+      throw err
+    }
+
+    const payload = buildOverlayPayloadForProfile(uid)
+    const opId = `${nowFn()}-${crypto.randomBytes(6).toString('hex')}`
+    let candidateFile = null
+    let candidateAbs = null
+    if (!payload.removeOverlay) {
+      candidateFile = `${uid}.candidate.${opId}.json`
+      candidateAbs = path.join(overlayDir, candidateFile)
+      atomicWriteFile(
+        candidateAbs,
+        JSON.stringify(
+          {
+            version: 1,
+            uid,
+            revision: Number(revision || 0),
+            baseFingerprint: String(baseFingerprint || ''),
+            targetGroup: payload.targetGroup,
+            proxies: payload.proxies,
+          },
+          null,
+          2,
+        ),
+      )
+    }
+
+    try {
+      await requestParent(
+        'reload-request',
         {
-          version: 1,
-          uid: safeUid,
-          targetGroup,
-          proxies: overlayProxies,
+          uid,
+          opId,
+          revision: Number(revision || 0),
+          baseFingerprint: String(baseFingerprint || ''),
+          candidateFile,
+          removeOverlay: Boolean(payload.removeOverlay),
         },
-        null,
-        2,
-      ),
-    )
-    return { uid: safeUid, count: overlayProxies.length, targetGroup }
+        reloadTimeoutMs,
+      )
+    } catch (err) {
+      if (candidateAbs) {
+        try {
+          if (fs.existsSync(candidateAbs)) {
+            fs.rmSync(candidateAbs, { force: true })
+          }
+        } catch {}
+      }
+      if (err?.code === 'PARENT_IPC_TIMEOUT' || err?.rollbackFailed) {
+        err.rollbackFailed = true
+        profilePublisher?.markStateUncertain(
+          `reload-request uncertain (${uid}): ${err?.message || err}`,
+        )
+      }
+      throw err
+    }
   }
 
   profilePublisher = createProfilePublisher({
-    engineDir,
+    engineDir: resolvedEngineDir,
     composerLib,
     getCurrentUid,
     readBaseProfileYaml,
@@ -486,9 +676,11 @@ async function main() {
         }
       }
       if (uid === getCurrentUid()) {
-        const live = await requestParent('live-proxies-request', {}, 5000).catch(
-          () => null,
-        )
+        const live = await requestParent(
+          'live-proxies-request',
+          {},
+          liveProxiesTimeoutMs,
+        ).catch(() => null)
         if (Array.isArray(live?.activeNames)) {
           for (const n of live.activeNames) {
             if (typeof n === 'string' && n && !isChainNodeName(n)) {
@@ -500,13 +692,13 @@ async function main() {
       return [...names]
     },
     getExcludedFavoriteKeys: () =>
-      readExcludedFavoriteKeysForEngine(engineDir, qualityLib),
+      readExcludedFavoriteKeysForEngine(resolvedEngineDir, qualityLib),
     getExcludedIdentities: () =>
-      readExcludedIdentitiesForEngine(engineDir, qualityLib),
+      readExcludedIdentitiesForEngine(resolvedEngineDir, qualityLib),
     resolveRefIdentity: (ref, node) => {
       let labels = {}
       try {
-        const labelsPath = path.join(engineDir, 'stable-labels.json')
+        const labelsPath = path.join(resolvedEngineDir, 'stable-labels.json')
         if (fs.existsSync(labelsPath)) {
           labels = JSON.parse(fs.readFileSync(labelsPath, 'utf8'))
         }
@@ -517,47 +709,52 @@ async function main() {
         qualityLib,
       ).identity
     },
-    reloadCoreConfig: async () => {
-      const uid = getCurrentUid()
-      syncRuntimeOverlayFile(uid)
-      await requestParent('reload-request', { uid }, 25000)
-    },
+    reloadCoreConfig: (opts) => reloadCoreConfigForProfile(opts),
     runSerialized: runConfigMutation,
     writeLog: logToParent,
   })
 
-  // Ensure any persisted overlay is materialized for Rust enhance on startup.
+  // Startup self-heal: if persisted manifest has overlay refs for current profile
+  // and its committed runtime-overlay file is missing on disk, materialize it cleanly.
   try {
-    const initialUid = getCurrentUid()
-    if (initialUid && profilePublisher.getRefsForProfile(initialUid).length > 0) {
-      syncRuntimeOverlayFile(initialUid)
+    const initialUid = sanitizeUidForFilename(getCurrentUid())
+    if (initialUid) {
+      const livePath = path.join(overlayDir, `${initialUid}.json`)
+      const refs = profilePublisher.getRefsForProfile(initialUid)
+      if (refs.length > 0 && !fs.existsSync(livePath)) {
+        const payload = buildOverlayPayloadForProfile(initialUid)
+        if (!payload.removeOverlay) {
+          atomicWriteFile(
+            livePath,
+            JSON.stringify(
+              {
+                version: 1,
+                uid: initialUid,
+                targetGroup: payload.targetGroup,
+                proxies: payload.proxies,
+              },
+              null,
+              2,
+            ),
+          )
+        }
+      }
     }
   } catch (err) {
     logToParent(
       'WARN',
-      `Initial runtime overlay sync skipped: ${err?.message || err}`,
+      `Initial runtime overlay check skipped: ${err?.message || err}`,
     )
   }
 
-  function getActiveConfig() {
-    const uid = getCurrentUid()
-    if (!uid) return null
-    const baseCfg = parseBaseConfig(uid)
-    if (!baseCfg) return null
-    const applied = profilePublisher.applyOverlayToParsedBase(baseCfg, uid, {
-      composerLib,
-    })
-    return applied?.config || baseCfg
-  }
-
   lineEngine = createLineEngine({
-    mihomoBin,
-    coreHome: appHome,
-    engineDir,
+    mihomoBin: resolvedMihomoBin,
+    coreHome: resolvedAppHome,
+    engineDir: resolvedEngineDir,
     predecessorStateDir: predecessorStateDir || undefined,
     composerLib,
     qualityLib,
-    getActiveConfig,
+    getActiveConfig: () => getActiveConfig(),
     getCurrentUid,
     getRoleContext: (cfg) => resolveRoleSetsForProfile(undefined, cfg),
     capturePublishBaseline: () => profilePublisher.captureBaseline(),
@@ -589,103 +786,259 @@ async function main() {
       profilePublisher.ensureFavoriteInOverlay({ ref, targetUid }),
     onRetireFavorite: async ({ refKey, targetUid }) =>
       profilePublisher.retireFavoriteFromOverlay({ refKey, targetUid }),
+    autoSchedule,
+    nowFn,
+    _patrolRunner,
+    _screenRunner,
+    _screenProbe,
     writeLog: logToParent,
   })
 
-  const token = crypto.randomBytes(32).toString('hex')
-  const expectedAuth = `Bearer ${token}`
-
-  server = http.createServer(async (req, res) => {
-    const sendJson = (status, data) => {
-      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
-      res.end(JSON.stringify(data))
-    }
-    try {
-      const auth = String(req.headers.authorization || '')
-      const authBuf = Buffer.from(auth, 'utf8')
-      const expectedBuf = Buffer.from(expectedAuth, 'utf8')
-      if (
-        authBuf.length !== expectedBuf.length ||
-        !crypto.timingSafeEqual(authBuf, expectedBuf)
-      ) {
-        sendJson(401, { error: 'Unauthorized' })
-        return
-      }
-
-      const urlObj = new URL(req.url || '/', 'http://127.0.0.1')
-      const pathname = urlObj.pathname
-
-      if (pathname === '/api/line-engine/status' && req.method === 'GET') {
-        sendJson(200, lineEngine.getStatus())
-        return
-      }
-      if (pathname === '/api/line-engine/patrol/start' && req.method === 'POST') {
-        const st = await lineEngine.startPatrol()
-        sendJson(200, st)
-        return
-      }
-      if (pathname === '/api/line-engine/patrol/stop' && req.method === 'POST') {
-        const st = lineEngine.stopPatrol()
-        sendJson(200, st)
-        return
-      }
-      if (pathname === '/api/line-engine/screen/start' && req.method === 'POST') {
-        const body = await readJsonBody(req)
-        const st = await lineEngine.startScreen({
-          skipDownload: Boolean(body?.skipDownload),
+  if (bindHttp) {
+    server = http.createServer(async (req, res) => {
+      const sendJson = (status, data) => {
+        res.writeHead(status, {
+          'Content-Type': 'application/json; charset=utf-8',
         })
-        sendJson(200, st)
-        return
+        res.end(JSON.stringify(data))
       }
-      if (pathname === '/api/line-engine/screen/stop' && req.method === 'POST') {
-        const st = lineEngine.stopScreen()
-        sendJson(200, st)
-        return
+      try {
+        if (shuttingDown) {
+          sendJson(503, { error: 'Engine shutting down' })
+          return
+        }
+        const auth = String(req.headers.authorization || '')
+        const authBuf = Buffer.from(auth, 'utf8')
+        const expectedBuf = Buffer.from(expectedAuth, 'utf8')
+        if (
+          authBuf.length !== expectedBuf.length ||
+          !crypto.timingSafeEqual(authBuf, expectedBuf)
+        ) {
+          sendJson(401, { error: 'Unauthorized' })
+          return
+        }
+
+        const urlObj = new URL(req.url || '/', 'http://127.0.0.1')
+        const pathname = urlObj.pathname
+
+        if (pathname === '/api/line-engine/status' && req.method === 'GET') {
+          sendJson(200, lineEngine.getStatus())
+          return
+        }
+        if (
+          pathname === '/api/line-engine/patrol/start' &&
+          req.method === 'POST'
+        ) {
+          const st = await lineEngine.startPatrol()
+          sendJson(200, st)
+          return
+        }
+        if (
+          pathname === '/api/line-engine/patrol/stop' &&
+          req.method === 'POST'
+        ) {
+          const st = lineEngine.stopPatrol()
+          sendJson(200, st)
+          return
+        }
+        if (
+          pathname === '/api/line-engine/screen/start' &&
+          req.method === 'POST'
+        ) {
+          const body = await readJsonBody(req)
+          const st = await lineEngine.startScreen({
+            skipDownload: Boolean(body?.skipDownload),
+          })
+          sendJson(200, st)
+          return
+        }
+        if (
+          pathname === '/api/line-engine/screen/stop' &&
+          req.method === 'POST'
+        ) {
+          const st = lineEngine.stopScreen()
+          sendJson(200, st)
+          return
+        }
+        if (
+          pathname === '/api/line-engine/conditions' &&
+          req.method === 'POST'
+        ) {
+          const body = await readJsonBody(req)
+          const st = lineEngine.updateConditions(body || {})
+          sendJson(200, st)
+          return
+        }
+        if (pathname === '/api/line-engine/favorite' && req.method === 'POST') {
+          const body = await readJsonBody(req)
+          const out = await lineEngine.toggleFavorite({
+            key: typeof body?.key === 'string' ? body.key : '',
+            label: typeof body?.label === 'string' ? body.label : '',
+            favorite: Boolean(body?.favorite),
+          })
+          sendJson(200, out)
+          return
+        }
+        if (pathname === '/api/line-archive/stamp' && req.method === 'GET') {
+          sendJson(200, { stamp: readArchiveStamp(resolvedEngineDir) })
+          return
+        }
+        if (pathname === '/api/line-archive/bundle' && req.method === 'GET') {
+          sendJson(200, { files: readArchiveSnapshot(resolvedEngineDir) })
+          return
+        }
+
+        sendJson(404, { error: 'Not found' })
+      } catch (err) {
+        const code = Number(err?.statusCode) || 500
+        sendJson(code, { error: err?.message || String(err) })
       }
-      if (pathname === '/api/line-engine/conditions' && req.method === 'POST') {
-        const body = await readJsonBody(req)
-        const st = lineEngine.updateConditions(body || {})
-        sendJson(200, st)
-        return
-      }
-      if (pathname === '/api/line-engine/favorite' && req.method === 'POST') {
-        const body = await readJsonBody(req)
-        const out = await lineEngine.toggleFavorite({
-          key: typeof body?.key === 'string' ? body.key : '',
-          label: typeof body?.label === 'string' ? body.label : '',
-          favorite: Boolean(body?.favorite),
+    })
+
+    await new Promise((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', resolve)
+    })
+    const addr = server.address()
+    port = typeof addr === 'object' && addr ? addr.port : 0
+    if (!port) throw new Error('Failed to bind native engine host port')
+  }
+
+  /**
+   * N4 ordered bounded shutdown:
+   * 1. Stop accepting new HTTP requests immediately (503).
+   * 2. Call `lineEngine.disposeAndWait(timeoutMs)` while keeping parent IPC alive
+   *    so any already-committed reload can finish its round-trip cleanly and any
+   *    cancellable patrol/screen finishes killing children and removing temp dirs.
+   * 3. Wait for any in-flight serialized config mutation within remaining budget.
+   * 4. Close HTTP server, clean leftover candidates, cancel dangling IPC requests,
+   *    and emit `shutdown-ack`.
+   */
+  async function gracefulShutdown({ timeoutMs = 6000 } = {}) {
+    if (shutdownPromise) return shutdownPromise
+    shuttingDown = true
+    const budgetMs = Math.max(200, Number(timeoutMs) || 6000)
+    const deadline = Date.now() + budgetMs
+    shutdownPromise = (async () => {
+      const drain = await lineEngine.disposeAndWait(budgetMs)
+      const remaining = Math.max(50, deadline - Date.now())
+      let mutationSettled = true
+      await Promise.race([
+        mutationQueue,
+        new Promise((resolve) =>
+          setTimeout(() => {
+            mutationSettled = false
+            resolve()
+          }, remaining),
+        ),
+      ])
+      if (server) {
+        await new Promise((resolve) => {
+          try {
+            server.close(() => resolve())
+          } catch {
+            resolve()
+          }
         })
-        sendJson(200, out)
-        return
       }
-      if (pathname === '/api/line-archive/stamp' && req.method === 'GET') {
-        sendJson(200, { stamp: readArchiveStamp(engineDir) })
-        return
+      sweepStaleOverlayCandidates(overlayDir)
+      for (const [id, pending] of pendingParentRequests.entries()) {
+        clearTimeout(pending.timer)
+        pending.reject(new Error('Engine shutting down'))
+        pendingParentRequests.delete(id)
       }
-      if (pathname === '/api/line-archive/bundle' && req.method === 'GET') {
-        sendJson(200, { files: readArchiveSnapshot(engineDir) })
-        return
+      const summary = {
+        settled: Boolean(drain.settled && mutationSettled),
+        patrolRunning: Boolean(drain.patrolRunning),
+        screenRunning: Boolean(drain.screenRunning),
       }
+      sendParentMessage({ type: 'shutdown-ack', ...summary })
+      return summary
+    })()
+    return shutdownPromise
+  }
 
-      sendJson(404, { error: 'Not found' })
-    } catch (err) {
-      const code = Number(err?.statusCode) || 500
-      sendJson(code, { error: err?.message || String(err) })
-    }
-  })
-
-  await new Promise((resolve, reject) => {
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', resolve)
-  })
-  const addr = server.address()
-  const port = typeof addr === 'object' && addr ? addr.port : 0
-  if (!port) throw new Error('Failed to bind native engine host port')
-
-  sendParentMessage({ type: 'ready', port, token })
+  return {
+    port,
+    token,
+    engineDir: resolvedEngineDir,
+    overlayDir,
+    lineEngine,
+    profilePublisher,
+    composerLib,
+    qualityLib,
+    loadParsedBaseWithProviders,
+    resolveRoleSetsForProfile,
+    buildOverlayPayloadForProfile,
+    getActiveConfig,
+    handleParentReply,
+    gracefulShutdown,
+  }
 }
 
-main().catch((err) => {
-  process.stderr.write(`[native-engine-host] fatal: ${err?.stack || err}\n`)
-  process.exit(1)
-})
+async function main() {
+  const host = await createNativeEngineHost({
+    appHome: process.env.VFC_APP_HOME,
+    engineDir: process.env.VFC_ENGINE_DIR,
+    mihomoBin: process.env.VFC_MIHOMO_BIN,
+    predecessorStateDir: process.env.VFC_PREDECESSOR_STATE_DIR || '',
+    bindHttp: true,
+  })
+
+  let exiting = false
+  const runShutdownAndExit = async (timeoutMs = 6000) => {
+    if (exiting) return
+    exiting = true
+    try {
+      await host.gracefulShutdown({ timeoutMs })
+    } catch {}
+    process.stdout.write('', () => {
+      process.exit(0)
+    })
+    setTimeout(() => process.exit(0), 200).unref()
+  }
+
+  const rl = readline.createInterface({
+    input: process.stdin,
+    crlfDelay: Infinity,
+  })
+  rl.on('line', (line) => {
+    const trimmed = String(line || '').trim()
+    if (!trimmed) return
+    let msg
+    try {
+      msg = JSON.parse(trimmed)
+    } catch {
+      return
+    }
+    if (msg?.type === 'shutdown') {
+      void runShutdownAndExit(Number(msg.timeoutMs) || 6000)
+      return
+    }
+    host.handleParentReply(msg)
+  })
+  rl.on('close', () => {
+    void runShutdownAndExit(4000)
+  })
+  process.stdin.on('end', () => {
+    void runShutdownAndExit(4000)
+  })
+
+  process.stdout.write(
+    JSON.stringify({ type: 'ready', port: host.port, token: host.token }) + '\n',
+  )
+}
+
+if (require.main === module) {
+  main().catch((err) => {
+    process.stderr.write(`[native-engine-host] fatal: ${err?.stack || err}\n`)
+    process.exit(1)
+  })
+}
+
+module.exports = {
+  createNativeEngineHost,
+  readArchiveStamp,
+  readArchiveSnapshot,
+  sanitizeUidForFilename,
+}

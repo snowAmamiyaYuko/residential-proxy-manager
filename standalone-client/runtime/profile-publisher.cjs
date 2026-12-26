@@ -864,7 +864,12 @@ function createProfilePublisher({
     stagedByProfile = nextManifest.byProfile
     let coreReloaded = false
     try {
-      await reloadCoreConfig({ strictExistingSelections: true })
+      await reloadCoreConfig({
+        strictExistingSelections: true,
+        targetUid,
+        revision: nextManifest.byProfile[targetUid].revision,
+        baseFingerprint: currentFingerprint,
+      })
       coreReloaded = true
       writeManifestJson(manifestPath, nextManifest)
       manifest = nextManifest
@@ -898,7 +903,12 @@ function createProfilePublisher({
       }
       if (coreReloaded) {
         try {
-          await reloadCoreConfig({ strictExistingSelections: true })
+          await reloadCoreConfig({
+            strictExistingSelections: true,
+            targetUid,
+            revision: Number(prevEntry?.revision || 0),
+            baseFingerprint: currentFingerprint,
+          })
           writeLog?.(
             'WARN',
             `Rolled back Mihomo to previous overlay after manifest commit error: ${err?.message || err}`,

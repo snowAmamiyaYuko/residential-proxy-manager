@@ -57,12 +57,15 @@ jobs:
         run: |
           pnpm run prebuild x86_64-pc-windows-msvc
           node scripts/prepare-line-engine-bundle.mjs
+          node standalone-client/verify-native-host.cjs
 
-      - name: Rust Clippy & Line Probe Tests
+      - name: Rust Clippy & Line Probe / Engine Tests
         working-directory: ./src-tauri
         run: |
           cargo clippy-all
           cargo test --all-features --target x86_64-pc-windows-msvc feat::line_probe -- --nocapture
+          cargo test --all-features --target x86_64-pc-windows-msvc feat::line_engine -- --nocapture
+          cargo test --all-features --target x86_64-pc-windows-msvc enhance::overlay_tests -- --nocapture
 
       - name: Build Tauri Windows Release (NSIS)
         env:

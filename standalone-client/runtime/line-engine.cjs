@@ -1720,6 +1720,85 @@ function combinePatrolObservation(node, first, second) {
   }
 }
 
+function isIpLookupServiceError(err) {
+  if (!err) return false
+  if (err.hadLookupServiceError === true) return true
+  if (err.code === 'INVALID_IP_REPLY') return true
+  const msg = String(err.message || '')
+  return /^ip-api\.com HTTP /i.test(msg) || /^my\.ippure\.com HTTP /i.test(msg)
+}
+
+async function readPublicIpWithDeps(
+  port,
+  signal,
+  {
+    httpGetFn = httpGetViaProxy,
+    httpsDownloadFn = httpsDownloadViaProxy,
+  } = {},
+) {
+  // Primary: ip-api.com (free JSON endpoint uses HTTP; HTTPS returns 403 on free tier).
+  let primaryErr = null
+  try {
+    const text = await httpGetFn({
+      host: 'ip-api.com',
+      reqPath: '/json/?fields=status,query',
+      proxyPort: port,
+      timeout: 9000,
+      maxBytes: 32768,
+      signal,
+    })
+    const parsed = JSON.parse(text)
+    const ip =
+      parsed?.status === 'success' && typeof parsed?.query === 'string'
+        ? parsed.query.trim()
+        : ''
+    if (net.isIP(ip)) return ip
+    const err = new Error('Missing exit IP')
+    err.code = 'INVALID_IP_REPLY'
+    primaryErr = err
+  } catch (err) {
+    signal?.throwIfAborted?.()
+    primaryErr = err
+  }
+
+  // Fallback: IPPure (HTTPS) when ip-api.com fails or rate-limits a node.
+  let fallbackErr = null
+  try {
+    const text = await httpsDownloadFn({
+      host: 'my.ippure.com',
+      reqPath: '/v1/info',
+      proxyPort: port,
+      timeout: 9000,
+      maxBytes: 65536,
+      signal,
+    })
+    const parsed = JSON.parse(text)
+    const ip = typeof parsed?.ip === 'string' ? parsed.ip.trim() : ''
+    if (net.isIP(ip)) return ip
+    const err = new Error('Missing exit IP')
+    err.code = 'INVALID_IP_REPLY'
+    fallbackErr = err
+  } catch (err) {
+    signal?.throwIfAborted?.()
+    fallbackErr = err
+  }
+
+  // IP1: Preserve lookup-service classification across BOTH attempts so a
+  // fallback network timeout never masks a primary rate-limit/invalid-reply
+  // into a false offline verdict.
+  const combined =
+    fallbackErr ||
+    primaryErr ||
+    Object.assign(new Error('Missing exit IP'), { code: 'INVALID_IP_REPLY' })
+  const out = new Error(combined.message || 'Missing exit IP')
+  out.code = combined.code
+  out.primaryError = primaryErr
+  out.fallbackError = fallbackErr
+  out.hadLookupServiceError =
+    isIpLookupServiceError(primaryErr) || isIpLookupServiceError(fallbackErr)
+  throw out
+}
+
 function createLineEngine({
   mihomoBin,
   coreHome,
@@ -1783,6 +1862,8 @@ function createLineEngine({
   let conditions = loadConditions()
   let patrolAbort = null
   let screenAbort = null
+  let activePatrolPromise = null
+  let activeScreenPromise = null
   let screenCommitLocked = false
   let patrolState = {
     running: false,
@@ -2080,51 +2161,10 @@ function createLineEngine({
   }
 
   async function readPublicIp(port, signal) {
-    // Primary: ip-api.com (free JSON endpoint uses HTTP; HTTPS returns 403 on free tier).
-    let lastErr = null
-    try {
-      const text = await httpGetViaProxy({
-        host: 'ip-api.com',
-        reqPath: '/json/?fields=status,query',
-        proxyPort: port,
-        timeout: 9000,
-        maxBytes: 32768,
-        signal,
-      })
-      const parsed = JSON.parse(text)
-      const ip =
-        parsed?.status === 'success' && typeof parsed?.query === 'string'
-          ? parsed.query.trim()
-          : ''
-      if (net.isIP(ip)) return ip
-      const err = new Error('Missing exit IP')
-      err.code = 'INVALID_IP_REPLY'
-      lastErr = err
-    } catch (err) {
-      signal?.throwIfAborted?.()
-      lastErr = err
-    }
-    // Fallback: IPPure (HTTPS) when ip-api.com fails or rate-limits a node.
-    try {
-      const text = await httpsDownloadViaProxy({
-        host: 'my.ippure.com',
-        reqPath: '/v1/info',
-        proxyPort: port,
-        timeout: 9000,
-        maxBytes: 65536,
-        signal,
-      })
-      const parsed = JSON.parse(text)
-      const ip = typeof parsed?.ip === 'string' ? parsed.ip.trim() : ''
-      if (net.isIP(ip)) return ip
-      const err = new Error('Missing exit IP')
-      err.code = 'INVALID_IP_REPLY'
-      lastErr = err
-    } catch (err) {
-      signal?.throwIfAborted?.()
-      lastErr = err
-    }
-    throw lastErr || Object.assign(new Error('Missing exit IP'), { code: 'INVALID_IP_REPLY' })
+    return readPublicIpWithDeps(port, signal, {
+      httpGetFn: httpGetViaProxy,
+      httpsDownloadFn: httpsDownloadViaProxy,
+    })
   }
 
   async function selectLiveEntry(fronts, signal) {
@@ -2170,10 +2210,7 @@ function createLineEngine({
         : { ip, at: ipObservedAt }
     } catch (err) {
       signal.throwIfAborted()
-      lookupError =
-        err.code === 'INVALID_IP_REPLY' ||
-        String(err.message || '').startsWith('ip-api.com HTTP ') ||
-        String(err.message || '').startsWith('my.ippure.com HTTP ')
+      lookupError = isIpLookupServiceError(err)
     }
     try {
       const q = `/delay?url=${encodeURIComponent(DELAY_URL)}&timeout=6000`
@@ -2399,9 +2436,11 @@ function createLineEngine({
       } finally {
         patrolState.running = false
         patrolAbort = null
+        activePatrolPromise = null
         writePatrolStatus('idle', 0, 0, [])
       }
     })()
+    activePatrolPromise = patrolJob
     patrolJob.catch(() => {})
 
     return getStatus()
@@ -2755,8 +2794,10 @@ function createLineEngine({
         screenState.stage = 'idle'
         screenState.cancellable = true
         screenAbort = null
+        activeScreenPromise = null
       }
     })()
+    activeScreenPromise = screenJob
     screenJob.catch(() => {})
 
     return getStatus()
@@ -3165,6 +3206,38 @@ function createLineEngine({
     stopScreen()
   }
 
+  async function disposeAndWait(timeoutMs = 8000) {
+    dispose()
+    const pending = [activePatrolPromise, activeScreenPromise].filter(Boolean)
+    if (!pending.length) {
+      return {
+        settled: true,
+        patrolRunning: patrolState.running,
+        screenRunning: screenState.running,
+      }
+    }
+    let timer = null
+    let timedOut = false
+    try {
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true
+            resolve()
+          }, Math.max(50, Number(timeoutMs) || 8000))
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+    return {
+      settled: !timedOut && !patrolState.running && !screenState.running,
+      patrolRunning: patrolState.running,
+      screenRunning: screenState.running,
+    }
+  }
+
   return {
     getStatus,
     getFrontCandidates,
@@ -3177,12 +3250,15 @@ function createLineEngine({
     startScreen,
     stopScreen,
     dispose,
+    disposeAndWait,
   }
 }
 
 module.exports = {
   createLineEngine,
   combinePatrolObservation,
+  isIpLookupServiceError,
+  readPublicIpWithDeps,
   hostOf,
   patrolResultKey,
   orderFrontCandidatesByHost,

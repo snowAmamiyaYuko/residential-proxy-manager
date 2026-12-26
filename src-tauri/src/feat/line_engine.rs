@@ -1,13 +1,14 @@
 use crate::{
     config::Config,
     core::{CoreManager, handle},
+    enhance::{PendingOverlayAction, install_pending_overlay},
     utils::dirs,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use clash_verge_logging::{Type, logging};
 use serde_json::{Value, json};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::Duration,
@@ -27,10 +28,16 @@ struct EngineProcess {
 }
 
 static ENGINE: Mutex<Option<EngineProcess>> = Mutex::const_new(None);
+static RELOAD_LOCK: Mutex<()> = Mutex::const_new(());
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
-const SHUTDOWN_WAIT: Duration = Duration::from_millis(1500);
+const HOST_DRAIN_MS: u64 = 6000;
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(7);
 const KILL_WAIT: Duration = Duration::from_millis(1000);
+
+fn is_safe_single_segment(name: &str) -> bool {
+    !name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.contains("..")
+}
 
 fn find_host_script() -> Result<PathBuf> {
     if let Ok(res_dir) = dirs::app_resources_dir() {
@@ -80,7 +87,7 @@ fn resolve_node_binary() -> PathBuf {
     PathBuf::from("node")
 }
 
-async fn write_stdin_json(stdin: &Arc<Mutex<ChildStdin>>, payload: &Value) {
+async fn write_stdin_json(stdin: &Mutex<ChildStdin>, payload: &Value) {
     let Ok(mut line) = serde_json::to_string(payload) else {
         return;
     };
@@ -90,29 +97,213 @@ async fn write_stdin_json(stdin: &Arc<Mutex<ChildStdin>>, payload: &Value) {
     let _ = guard.flush().await;
 }
 
+fn cleanup_candidate_file(path: Option<&Path>) {
+    if let Some(p) = path
+        && p.exists()
+    {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+fn commit_live_overlay_file(
+    live_path: &Path,
+    candidate_path: Option<&Path>,
+    remove_overlay: bool,
+) -> Result<()> {
+    if remove_overlay {
+        if live_path.exists() {
+            std::fs::remove_file(live_path).with_context(|| {
+                format!(
+                    "删除旧运行时覆盖层失败: {}",
+                    live_path.display()
+                )
+            })?;
+        }
+        return Ok(());
+    }
+    let Some(candidate) = candidate_path else {
+        bail!("Missing staged candidate overlay path");
+    };
+    if let Some(parent) = live_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::rename(candidate, live_path).with_context(|| {
+        format!(
+            "提交运行时覆盖层失败: {} -> {}",
+            candidate.display(),
+            live_path.display()
+        )
+    })?;
+    Ok(())
+}
+
+struct ReloadTarget {
+    uid: String,
+    live_path: PathBuf,
+    candidate_path: Option<PathBuf>,
+    remove_overlay: bool,
+}
+
+fn resolve_reload_target(msg: &Value) -> std::result::Result<ReloadTarget, (&'static str, String)> {
+    let uid = msg.get("uid").and_then(Value::as_str).unwrap_or_default().trim();
+    if !is_safe_single_segment(uid) {
+        return Err(("INVALID_UID", "无效的订阅 UID".to_owned()));
+    }
+    let remove_overlay = msg
+        .get("removeOverlay")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let app_home = dirs::app_home_dir().map_err(|_| ("", "无法定位应用数据目录".to_owned()))?;
+    let overlay_dir = app_home.join("line-engine").join("runtime-overlay");
+    let live_path = overlay_dir.join(format!("{uid}.json"));
+
+    if remove_overlay {
+        return Ok(ReloadTarget {
+            uid: uid.to_owned(),
+            live_path,
+            candidate_path: None,
+            remove_overlay: true,
+        });
+    }
+
+    let Some(name) = msg
+        .get("candidateFile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(("", "缺少候选覆盖层文件名".to_owned()));
+    };
+    if !is_safe_single_segment(name) || !name.starts_with(&format!("{uid}.candidate.")) {
+        return Err(("", "非法候选覆盖层文件名".to_owned()));
+    }
+    let path = overlay_dir.join(name);
+    if !path.is_file() {
+        return Err(("", "候选覆盖层文件不存在".to_owned()));
+    }
+    Ok(ReloadTarget {
+        uid: uid.to_owned(),
+        live_path,
+        candidate_path: Some(path),
+        remove_overlay: false,
+    })
+}
+
+async fn handle_reload_request(msg: &Value, id: &str) -> Value {
+    let _reload_guard = RELOAD_LOCK.lock().await;
+
+    let target = match resolve_reload_target(msg) {
+        Ok(target) => target,
+        Err((code, error)) => {
+            return if code.is_empty() {
+                json!({ "type": "reload-response", "id": id, "ok": false, "error": error })
+            } else {
+                json!({ "type": "reload-response", "id": id, "ok": false, "code": code, "error": error })
+            };
+        }
+    };
+
+    // N3: Verify target UID matches active profile BEFORE validating/reloading.
+    let active_uid = Config::profiles()
+        .await
+        .data_arc()
+        .current
+        .as_deref()
+        .map(ToOwned::to_owned);
+    if active_uid.as_deref() != Some(target.uid.as_str()) {
+        cleanup_candidate_file(target.candidate_path.as_deref());
+        return json!({
+            "type": "reload-response",
+            "id": id,
+            "ok": false,
+            "code": "PROFILE_CHANGED",
+            "error": format!(
+                "当前激活订阅已切换（目标={}，当前={}），已跳过本次覆盖层重载",
+                target.uid,
+                active_uid.as_deref().unwrap_or("none")
+            )
+        });
+    }
+
+    let action = match &target.candidate_path {
+        Some(path) => PendingOverlayAction::Candidate(path.clone()),
+        None => PendingOverlayAction::Remove,
+    };
+    let pending_guard = install_pending_overlay(target.uid.clone(), action);
+    let update_res = CoreManager::global().update_config_forced().await;
+    drop(pending_guard);
+
+    match update_res {
+        Ok(outcome) if outcome.is_valid() => {
+            let still_active = Config::profiles()
+                .await
+                .data_arc()
+                .current
+                .as_deref()
+                == Some(target.uid.as_str());
+            if !still_active {
+                cleanup_candidate_file(target.candidate_path.as_deref());
+                return json!({
+                    "type": "reload-response",
+                    "id": id,
+                    "ok": false,
+                    "code": "PROFILE_CHANGED",
+                    "error": "重载期间当前激活订阅已切换，已取消覆盖层提交"
+                });
+            }
+            if let Err(commit_err) = commit_live_overlay_file(
+                &target.live_path,
+                target.candidate_path.as_deref(),
+                target.remove_overlay,
+            ) {
+                cleanup_candidate_file(target.candidate_path.as_deref());
+                let rollback_ok = matches!(
+                    CoreManager::global().update_config_forced().await,
+                    Ok(rb) if rb.is_valid()
+                );
+                return json!({
+                    "type": "reload-response",
+                    "id": id,
+                    "ok": false,
+                    "rollbackFailed": !rollback_ok,
+                    "rollbackError": if rollback_ok { "" } else { "覆盖层提交失败后恢复内核失败" },
+                    "error": format!("{commit_err:#}")
+                });
+            }
+            handle::Handle::refresh_clash();
+            json!({ "type": "reload-response", "id": id, "ok": true })
+        }
+        Ok(outcome) => {
+            cleanup_candidate_file(target.candidate_path.as_deref());
+            json!({
+                "type": "reload-response",
+                "id": id,
+                "ok": false,
+                "error": format!("运行时配置校验未通过: {outcome}")
+            })
+        }
+        Err(err) => {
+            cleanup_candidate_file(target.candidate_path.as_deref());
+            json!({
+                "type": "reload-response",
+                "id": id,
+                "ok": false,
+                "error": format!("{err:#}")
+            })
+        }
+    }
+}
+
 async fn handle_parent_message(msg: Value, stdin: Arc<Mutex<ChildStdin>>) {
     let kind = msg.get("type").and_then(Value::as_str).unwrap_or_default();
-    let id = msg.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let id = msg
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
     match kind {
         "reload-request" => {
-            let reply = match CoreManager::global().update_config_forced().await {
-                Ok(outcome) if outcome.is_valid() => {
-                    handle::Handle::refresh_clash();
-                    json!({ "type": "reload-response", "id": id, "ok": true })
-                }
-                Ok(outcome) => json!({
-                    "type": "reload-response",
-                    "id": id,
-                    "ok": false,
-                    "error": format!("运行时配置校验未通过: {outcome}")
-                }),
-                Err(err) => json!({
-                    "type": "reload-response",
-                    "id": id,
-                    "ok": false,
-                    "error": format!("{err:#}")
-                }),
-            };
+            let reply = handle_reload_request(&msg, &id).await;
             write_stdin_json(&stdin, &reply).await;
         }
         "live-proxies-request" => {
@@ -146,6 +337,10 @@ async fn handle_parent_message(msg: Value, stdin: Arc<Mutex<ChildStdin>>) {
                 }),
             };
             write_stdin_json(&stdin, &reply).await;
+        }
+        "shutdown-ack" => {
+            let settled = msg.get("settled").and_then(Value::as_bool).unwrap_or(false);
+            logging!(info, Type::Core, "[line-engine] shutdown-ack settled={settled}");
         }
         "log" => {
             let level = msg.get("level").and_then(Value::as_str).unwrap_or("INFO");
@@ -183,7 +378,7 @@ async fn spawn_engine_process() -> Result<EngineProcess> {
 
     let mut child = command.spawn().with_context(|| {
         format!(
-            "未能启动内置家宽引擎（需要本机 Node.js 22+，尝试路径: {}）",
+            "未能启动内置家宽引擎（需要本机 Node.js 22.18+，尝试路径: {}）",
             node_bin.display()
         )
     })?;
@@ -332,9 +527,49 @@ pub(crate) async fn shutdown() {
     let Some(mut proc) = proc else {
         return;
     };
-    write_stdin_json(&proc.stdin, &json!({ "type": "shutdown" })).await;
+    write_stdin_json(
+        &proc.stdin,
+        &json!({ "type": "shutdown", "timeoutMs": HOST_DRAIN_MS }),
+    )
+    .await;
     if time::timeout(SHUTDOWN_WAIT, proc.child.wait()).await.is_err() {
         let _ = proc.child.start_kill();
         let _ = time::timeout(KILL_WAIT, proc.child.wait()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_single_segment_and_commits_candidate_atomically() -> Result<()> {
+        assert!(is_safe_single_segment("RDzGHY6OpfmS"));
+        assert!(!is_safe_single_segment(""));
+        assert!(!is_safe_single_segment("../escape"));
+        assert!(!is_safe_single_segment("a/b"));
+        assert!(!is_safe_single_segment(r"a\b"));
+
+        let tmp = std::env::temp_dir().join(format!("vfc-overlay-test-{}", nanoid::nanoid!()));
+        std::fs::create_dir_all(&tmp)?;
+        let live = tmp.join("u1.json");
+        let cand1 = tmp.join("u1.candidate.1.json");
+        let cand2 = tmp.join("u1.candidate.2.json");
+
+        std::fs::write(&cand1, r#"{"version":1,"proxies":[{"name":"Exit1"}]}"#)?;
+        commit_live_overlay_file(&live, Some(&cand1), false)?;
+        assert!(!cand1.exists());
+        assert!(std::fs::read_to_string(&live)?.contains("Exit1"));
+
+        std::fs::write(&cand2, r#"{"version":1,"proxies":[{"name":"Exit2"}]}"#)?;
+        commit_live_overlay_file(&live, Some(&cand2), false)?;
+        assert!(!cand2.exists());
+        assert!(std::fs::read_to_string(&live)?.contains("Exit2"));
+
+        commit_live_overlay_file(&live, None, true)?;
+        assert!(!live.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
     }
 }
