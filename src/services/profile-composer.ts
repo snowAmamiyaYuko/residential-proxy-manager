@@ -1036,9 +1036,29 @@ export function composeChainProfile(
 
 export function extractEntryDns(
   profile: ClashProfileDocument,
+  options?: { hostsDnsPort?: number },
 ): Record<string, unknown> | undefined {
   const dns = profile.dns
-  if (!isPlainRecord(dns) || dns.enable !== true) return undefined
+  const hasHosts = Boolean(extractEntryHosts(profile))
+  const hostsDnsPort =
+    hasHosts &&
+    Number.isInteger(options?.hostsDnsPort) &&
+    Number(options?.hostsDnsPort) >= 1 &&
+    Number(options?.hostsDnsPort) <= 65535
+      ? Number(options?.hostsDnsPort)
+      : undefined
+
+  if (!isPlainRecord(dns) || dns.enable !== true) {
+    if (!hostsDnsPort) return undefined
+    return {
+      enable: true,
+      'respect-rules': false,
+      listen: `127.0.0.1:${hostsDnsPort}`,
+      'use-hosts': true,
+      nameserver: ['223.5.5.5', '119.29.29.29'],
+      'proxy-server-nameserver': [`udp://127.0.0.1:${hostsDnsPort}`],
+    }
+  }
 
   const directResolvers = (values: unknown): string[] =>
     Array.isArray(values)
@@ -1080,22 +1100,57 @@ export function extractEntryDns(
       ),
     ),
   ]
-  if (!nodeResolvers.length) return undefined
+  const effectiveUpstreams = nodeResolvers.length
+    ? nodeResolvers
+    : upstreams.length
+      ? upstreams
+      : hostsDnsPort
+        ? ['223.5.5.5', '119.29.29.29']
+        : []
+  if (!effectiveUpstreams.length) return undefined
 
   const entry: Record<string, unknown> = {
     enable: true,
     'respect-rules': false,
-    nameserver: nodeResolvers,
-    'proxy-server-nameserver': nodeResolvers,
+    nameserver: effectiveUpstreams,
+    'proxy-server-nameserver': hostsDnsPort
+      ? [`udp://127.0.0.1:${hostsDnsPort}`]
+      : effectiveUpstreams,
   }
-  for (const field of ['ipv6', 'use-system-hosts'] as const) {
-    if (typeof dns[field] === 'boolean') entry[field] = dns[field]
+  if (hostsDnsPort) {
+    entry.listen = `127.0.0.1:${hostsDnsPort}`
+    entry['use-hosts'] = true
+  }
+  for (const field of ['ipv6', 'use-hosts', 'use-system-hosts'] as const) {
+    if (typeof dns[field] === 'boolean' && !(field === 'use-hosts' && hostsDnsPort)) {
+      entry[field] = dns[field]
+    }
   }
   const bootstrap = directResolvers(dns['default-nameserver']).filter(
     (value) => !usesClashListener(value),
   )
   if (bootstrap.length) entry['default-nameserver'] = bootstrap
   return entry
+}
+
+export function extractEntryHosts(
+  profile: ClashProfileDocument,
+): Record<string, unknown> | undefined {
+  const hosts = profile.hosts
+  if (!isPlainRecord(hosts)) return undefined
+  const entries = Object.entries(hosts).filter(
+    ([key, val]) =>
+      key.trim().length > 0 &&
+      (typeof val === 'string' ||
+        (Array.isArray(val) && val.every((item) => typeof item === 'string'))),
+  )
+  if (!entries.length) return undefined
+  return Object.fromEntries(
+    entries.map(([key, val]) => [
+      key,
+      Array.isArray(val) ? [...val] : val,
+    ]),
+  )
 }
 
 export function isRegionalFront(node: Pick<ClashProxyNode, 'name'>): boolean {

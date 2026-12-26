@@ -1891,13 +1891,20 @@ async function startDesktopClient(options = {}) {
       }
     }
 
-    const entryDns = composerLib.extractEntryDns(activeCfg)
+    const entryHosts = composerLib.extractEntryHosts?.(activeCfg)
+    const hostsDnsPort = entryHosts ? await freePort() : undefined
+    if (!probeManager.isCurrent(gen)) return []
+    const entryDns = composerLib.extractEntryDns(
+      activeCfg,
+      hostsDnsPort ? { hostsDnsPort } : undefined,
+    )
     const probeCfg = {
       'allow-lan': false,
       mode: 'rule',
       'log-level': 'error',
       authentication: [`probe:${password}`],
       ...(entryDns ? { dns: entryDns } : {}),
+      ...(entryHosts ? { hosts: entryHosts } : {}),
       ...(useProviders && activeCfg['proxy-providers']
         ? { 'proxy-providers': structuredClone(activeCfg['proxy-providers']) }
         : {}),
@@ -2666,8 +2673,8 @@ async function startDesktopClient(options = {}) {
       case 'get_runtime_logs':
         return {}
       case 'plugin:window|is_visible':
-        return true
       case 'plugin:window|is_decorated':
+        return true
       case 'plugin:window|is_maximized':
         return false
       case 'plugin:window|theme':

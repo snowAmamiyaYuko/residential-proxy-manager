@@ -3,7 +3,7 @@ use anyhow::{Context as _, Result, ensure};
 use clash_verge_logging::{Type, logging};
 use serde_json::{Value, json};
 use std::{
-    net::{IpAddr, Ipv4Addr, TcpListener},
+    net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket},
     path::Path,
     process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
@@ -276,14 +276,78 @@ async fn public_ip(port: u16, auth: &str) -> Option<String> {
     None
 }
 
-async fn selected_nodes(uid: &str, names: &[String]) -> Result<Vec<Value>> {
+struct SelectedProbeConfig {
+    nodes: Vec<Value>,
+    hosts: Option<Value>,
+    dns: Option<Value>,
+}
+
+fn extract_probe_dns(runtime_cfg: &serde_yaml_ng::Value) -> Option<Value> {
+    let dns = runtime_cfg.get("dns")?;
+    if dns.get("enable").and_then(serde_yaml_ng::Value::as_bool) != Some(true) {
+        return None;
+    }
+    let json_dns = serde_json::to_value(dns).ok()?;
+    let obj = json_dns.as_object()?;
+    let direct_resolvers = |key: &str| -> Vec<String> {
+        obj.get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.contains('#'))
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let resolvers = {
+        let proxy_ns = direct_resolvers("proxy-server-nameserver");
+        if proxy_ns.is_empty() {
+            direct_resolvers("nameserver")
+        } else {
+            proxy_ns
+        }
+    };
+    if resolvers.is_empty() {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("enable".to_string(), json!(true));
+    out.insert("respect-rules".to_string(), json!(false));
+    out.insert("nameserver".to_string(), json!(resolvers));
+    out.insert("proxy-server-nameserver".to_string(), json!(resolvers));
+    for field in ["ipv6", "use-hosts", "use-system-hosts"] {
+        if let Some(flag) = obj.get(field).and_then(Value::as_bool) {
+            out.insert(field.to_string(), json!(flag));
+        }
+    }
+    let bootstrap = direct_resolvers("default-nameserver");
+    if !bootstrap.is_empty() {
+        out.insert("default-nameserver".to_string(), json!(bootstrap));
+    }
+    Some(Value::Object(out))
+}
+
+fn extract_probe_hosts(runtime_cfg: &serde_yaml_ng::Value) -> Option<Value> {
+    let hosts = runtime_cfg.get("hosts")?;
+    let json_hosts = serde_json::to_value(hosts).ok()?;
+    let obj = json_hosts.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    Some(Value::Object(obj.clone()))
+}
+
+async fn selected_nodes(uid: &str, names: &[String]) -> Result<SelectedProbeConfig> {
     let profiles = Config::profiles().await.data_arc();
     ensure!(profiles.current.as_deref() == Some(uid), "Profile changed");
     let runtime = Config::runtime().await.data_arc();
-    let proxies = runtime
-        .config
-        .as_ref()
-        .and_then(|cfg| cfg.get("proxies"))
+    let runtime_cfg = runtime.config.as_ref().context("No runtime config")?;
+    let proxies = runtime_cfg
+        .get("proxies")
         .and_then(serde_yaml_ng::Value::as_sequence)
         .context("No runtime proxies")?;
     let mut nodes = Vec::new();
@@ -303,7 +367,11 @@ async fn selected_nodes(uid: &str, names: &[String]) -> Result<Vec<Value>> {
         }
         nodes.push(node);
     }
-    Ok(nodes)
+    Ok(SelectedProbeConfig {
+        nodes,
+        hosts: extract_probe_hosts(runtime_cfg),
+        dns: extract_probe_dns(runtime_cfg),
+    })
 }
 
 async fn wait_ports(
@@ -515,7 +583,8 @@ pub(crate) async fn measure(uid: &str, names: &[String]) -> Result<Vec<String>> 
     CANCEL.notify_waiters();
     let _guard = PROBE.lock().await;
     ensure!(GENERATION.load(Ordering::SeqCst) == generation, "Probe superseded");
-    let nodes = selected_nodes(uid, names).await?;
+    let selected = selected_nodes(uid, names).await?;
+    let nodes = selected.nodes;
     let core = Config::verge().await.latest_arc().get_valid_clash_core();
     let binary = dirs::clash_core_path(core.as_str())?;
     let reserved = (0..nodes.len())
@@ -535,16 +604,56 @@ pub(crate) async fn measure(uid: &str, names: &[String]) -> Result<Vec<String>> 
             })
         })
         .collect();
+    let reserved_dns = if selected.hosts.is_some() {
+        Some(UdpSocket::bind((LOOPBACK, 0))?)
+    } else {
+        None
+    };
+    let hosts_dns_port = reserved_dns
+        .as_ref()
+        .map(|sock| sock.local_addr().map(|addr| addr.port()))
+        .transpose()?;
     let password = nanoid::nanoid!();
     let secrets = collect_node_secrets(&nodes, &password);
-    let bytes = serde_json::to_vec(&json!({
-        "mode": "rule", "allow-lan": false, "log-level": "silent",
-        "authentication": [format!("probe:{password}")],
-        "listeners": listeners, "proxies": nodes, "rules": ["MATCH,REJECT"]
-    }))?;
+    let mut payload = serde_json::Map::new();
+    payload.insert("mode".to_string(), json!("rule"));
+    payload.insert("allow-lan".to_string(), json!(false));
+    payload.insert("log-level".to_string(), json!("silent"));
+    payload.insert("authentication".to_string(), json!([format!("probe:{password}")]));
+    let final_dns = match (selected.dns, hosts_dns_port) {
+        (Some(Value::Object(mut dns_map)), Some(dns_port)) => {
+            dns_map.insert("listen".to_string(), json!(format!("127.0.0.1:{dns_port}")));
+            dns_map.insert("use-hosts".to_string(), json!(true));
+            dns_map.insert(
+                "proxy-server-nameserver".to_string(),
+                json!([format!("udp://127.0.0.1:{dns_port}")]),
+            );
+            Some(Value::Object(dns_map))
+        }
+        (None, Some(dns_port)) => Some(json!({
+            "enable": true,
+            "respect-rules": false,
+            "listen": format!("127.0.0.1:{dns_port}"),
+            "use-hosts": true,
+            "nameserver": ["223.5.5.5", "119.29.29.29"],
+            "proxy-server-nameserver": [format!("udp://127.0.0.1:{dns_port}")]
+        })),
+        (dns, _) => dns,
+    };
+    if let Some(dns) = final_dns {
+        payload.insert("dns".to_string(), dns);
+    }
+    if let Some(hosts) = selected.hosts {
+        payload.insert("hosts".to_string(), hosts);
+    }
+    payload.insert("listeners".to_string(), json!(listeners));
+    payload.insert("proxies".to_string(), json!(nodes));
+    payload.insert("rules".to_string(), json!(["MATCH,REJECT"]));
+    let bytes = serde_json::to_vec(&Value::Object(payload))?;
     let directory = std::env::temp_dir().join(format!("verge-probe-{}", nanoid::nanoid!()));
     tokio::fs::create_dir(&directory).await?;
     drop(reserved);
+    drop(reserved_dns);
     let spec = ProbeCommandSpec {
         bytes: &bytes,
         ports: &ports,

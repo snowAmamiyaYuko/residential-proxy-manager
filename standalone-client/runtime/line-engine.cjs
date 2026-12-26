@@ -1903,7 +1903,11 @@ function createLineEngine({
   }
 
   async function startEntryCore(frontNode, signal) {
-    const [port] = await reservePorts(1)
+    const activeCfg = getActiveConfig() || {}
+    const entryHosts = composerLib.extractEntryHosts?.(activeCfg)
+    const reservedPorts = await reservePorts(entryHosts ? 2 : 1)
+    const port = reservedPorts[0]
+    const hostsDnsPort = entryHosts ? reservedPorts[1] : undefined
     const dir = fs.mkdtempSync(path.join(engineDir, 'entry-'))
     let child
     const dispose = async () => {
@@ -1924,12 +1928,16 @@ function createLineEngine({
         const s = path.join(coreHome, f)
         if (fs.existsSync(s)) fs.copyFileSync(s, path.join(dir, f))
       }
-      const entryDns = composerLib.extractEntryDns(getActiveConfig() || {})
+      const entryDns = composerLib.extractEntryDns(
+        activeCfg,
+        hostsDnsPort ? { hostsDnsPort } : undefined,
+      )
       const cfg = {
         'allow-lan': false,
         mode: 'rule',
         'log-level': 'error',
         ...(entryDns ? { dns: entryDns } : {}),
+        ...(entryHosts ? { hosts: entryHosts } : {}),
         listeners: [
           {
             name: 'Entry-In',

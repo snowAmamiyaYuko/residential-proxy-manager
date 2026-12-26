@@ -6,6 +6,7 @@ import {
   classifyProxyRole,
   composeChainProfile,
   extractEntryDns,
+  extractEntryHosts,
   hasProxyGroupCycle,
   isRegionalFront,
   parseExitNodesYaml,
@@ -762,5 +763,52 @@ rules:
       'JP-01',
       'Tokyo',
     ])
+  })
+
+  it('preserves static hosts and wires ephemeral loopback DNS listener for hosts-backed probes', () => {
+    const profile = parseProfileYaml(`
+dns:
+  enable: true
+  listen: 127.0.0.1:7874
+  use-hosts: true
+  use-system-hosts: false
+  ipv6: false
+  nameserver:
+    - 119.29.29.29
+    - 223.5.5.5
+  proxy-server-nameserver:
+    - udp://127.0.0.1:7874
+hosts:
+  relay.example.test: target.example.test
+  multi.example.test:
+    - 198.51.100.10
+    - 198.51.100.11
+proxies:
+  - { name: JP-IEPL, type: http, server: relay.example.test, port: 443, tls: true }
+rules:
+  - MATCH,DIRECT
+`)
+    const hosts = extractEntryHosts(profile)
+    expect(hosts).toEqual({
+      'relay.example.test': 'target.example.test',
+      'multi.example.test': ['198.51.100.10', '198.51.100.11'],
+    })
+
+    // Without hostsDnsPort: keeps upstream direct resolvers and preserves use-hosts
+    const plainDns = extractEntryDns(profile)
+    expect(plainDns?.['use-hosts']).toBe(true)
+    expect(plainDns?.['proxy-server-nameserver']).toEqual([
+      '119.29.29.29',
+      '223.5.5.5',
+    ])
+
+    // With ephemeral hostsDnsPort: points proxy-server-nameserver to probe's own loopback DNS listener
+    const hostsDns = extractEntryDns(profile, { hostsDnsPort: 19874 })
+    expect(hostsDns?.listen).toBe('127.0.0.1:19874')
+    expect(hostsDns?.['use-hosts']).toBe(true)
+    expect(hostsDns?.['proxy-server-nameserver']).toEqual([
+      'udp://127.0.0.1:19874',
+    ])
+    expect(hostsDns?.nameserver).toEqual(['119.29.29.29', '223.5.5.5'])
   })
 })
