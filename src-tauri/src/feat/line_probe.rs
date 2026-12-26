@@ -282,7 +282,7 @@ struct SelectedProbeConfig {
     dns: Option<Value>,
 }
 
-fn extract_probe_dns(runtime_cfg: &serde_yaml_ng::Value) -> Option<Value> {
+fn extract_probe_dns(runtime_cfg: &serde_yaml_ng::Mapping) -> Option<Value> {
     let dns = runtime_cfg.get("dns")?;
     if dns.get("enable").and_then(serde_yaml_ng::Value::as_bool) != Some(true) {
         return None;
@@ -330,7 +330,7 @@ fn extract_probe_dns(runtime_cfg: &serde_yaml_ng::Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
-fn extract_probe_hosts(runtime_cfg: &serde_yaml_ng::Value) -> Option<Value> {
+fn extract_probe_hosts(runtime_cfg: &serde_yaml_ng::Mapping) -> Option<Value> {
     let hosts = runtime_cfg.get("hosts")?;
     match serde_json::to_value(hosts).ok()? {
         Value::Object(obj) if !obj.is_empty() => Some(Value::Object(obj)),
