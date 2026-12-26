@@ -324,7 +324,13 @@ async fn wait_ports(
                     Ok(None) => {}
                     Err(err) => return Err(anyhow::anyhow!("Probe core status error: {err}")),
                 }
-                if TcpStream::connect((LOOPBACK, port)).await.is_ok() {
+                // Cap each loopback connect attempt at 200ms so Windows TCP SYN retry
+                // (~2s on a not-yet-bound loopback port) never blinds child-exit detection
+                // or stalls port readiness polling.
+                if let Ok(Ok(_)) =
+                    time::timeout(Duration::from_millis(200), TcpStream::connect((LOOPBACK, port)))
+                        .await
+                {
                     return Ok::<_, anyhow::Error>(());
                 }
                 time::sleep(Duration::from_millis(80)).await;
@@ -655,7 +661,11 @@ mod tests {
         )
         .await;
         assert!(r1.outcome.is_err());
-        assert!(matches!(r1.stage, "wait_ports" | "stdin"));
+        assert!(
+            matches!(r1.stage, "wait_ports" | "stdin"),
+            "unexpected r1 stage: {}",
+            r1.stage
+        );
         assert!(!r1.redacted_stderr.contains("SYNTHETIC_SECRET_MARKER"));
         assert!(r1.redacted_stderr.contains("[redacted]"));
         assert!(r1.elapsed_ms < 5000);
@@ -676,12 +686,16 @@ mod tests {
                 secrets: &secrets,
                 generation: gen_stdin,
                 total_timeout: Duration::from_secs(5),
-                port_timeout: Duration::from_secs(2),
+                port_timeout: Duration::from_secs(3),
             },
         )
         .await;
         assert!(r_stdin.outcome.is_err());
-        assert!(matches!(r_stdin.stage, "stdin" | "wait_ports"));
+        assert!(
+            matches!(r_stdin.stage, "stdin" | "wait_ports"),
+            "unexpected r_stdin stage: {}",
+            r_stdin.stage
+        );
         assert!(r_stdin.elapsed_ms < 5000);
 
         // 3. Continuous stderr flood (>64 KiB) -> concurrent drain prevents pipe deadlock.
