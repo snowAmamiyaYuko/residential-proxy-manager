@@ -206,10 +206,6 @@ pub(crate) fn sanitize_probe_diagnostic_with_truncation(
     }
 }
 
-pub(crate) fn sanitize_probe_diagnostic(raw: &str, secrets: &[String]) -> String {
-    sanitize_probe_diagnostic_with_truncation(raw, secrets, false)
-}
-
 async fn drain_stderr_bounded<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
     let mut kept = Vec::with_capacity(limit.min(1024));
     let mut truncated = false;
@@ -604,7 +600,7 @@ mod tests {
         })];
         let secrets = collect_node_secrets(&nodes, "SYNTHETIC_PROBE_PW_123");
         let raw = "dial http://bob:URLPASS@proxy.example.test:443/sub?token=TOK_888&password=PWD_777&ok=1 auth=SYNTHETIC_PROBE_PW_123 node=SYNTHETIC_NODE_SECRET_999 user=alice-user";
-        let sanitized = sanitize_probe_diagnostic(raw, &secrets);
+        let sanitized = sanitize_probe_diagnostic_with_truncation(raw, &secrets, false);
         assert!(!sanitized.contains("SYNTHETIC_PROBE_PW_123"));
         assert!(!sanitized.contains("SYNTHETIC_NODE_SECRET_999"));
         assert!(!sanitized.contains("alice-user"));
@@ -632,9 +628,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handles_immediate_exit_broken_stdin_stderr_flood_timeout_and_cancellation() {
-        let sock = TcpListener::bind((LOOPBACK, 0)).expect("bind ephemeral port");
-        let unused_port = sock.local_addr().expect("local addr").port();
+    async fn handles_immediate_exit_broken_stdin_stderr_flood_timeout_and_cancellation() -> Result<()> {
+        let sock = TcpListener::bind((LOOPBACK, 0))?;
+        let unused_port = sock.local_addr()?.port();
         drop(sock);
 
         let secrets = vec!["SYNTHETIC_SECRET_MARKER".to_string()];
@@ -756,5 +752,6 @@ mod tests {
         assert!(r4.outcome.is_err());
         assert_eq!(r4.stage, "cancelled");
         assert!(r4.elapsed_ms < 4000);
+        Ok(())
     }
 }
