@@ -1011,8 +1011,16 @@ function createProfilePublisher({
     mergeLatestFavorites = publishMode !== 'tested',
     excludedFavoriteKeys,
     isAutoPublish = true,
+    signal,
+    onBeforeCommit,
   }) {
+    if (signal?.aborted) {
+      throw signal.reason || new Error('Publish cancelled')
+    }
     return runSerialized(async () => {
+      if (signal?.aborted) {
+        throw signal.reason || new Error('Publish cancelled')
+      }
       const targetUid = baseline?.uid || getCurrentUid()
       if (!targetUid) {
         return { ok: false, skipped: 'no_active_profile', published: 0 }
@@ -1030,9 +1038,24 @@ function createProfilePublisher({
       const currentBaseYaml = readBaseProfileYaml(targetUid)
       const currentFingerprint = sha256Text(currentBaseYaml)
       const protectedNodes = await collectProtectedNodeNames(targetUid)
+      if (signal?.aborted) {
+        throw signal.reason || new Error('Publish cancelled')
+      }
+      // C2 · P2-08: Commit staged screening local state (auto-favorites, labels,
+      // quality-state, cooldowns) ONLY after acquiring the serial queue AND
+      // verifying the run has not been cancelled or invalidated by baseline drift.
+      if (typeof onBeforeCommit === 'function') {
+        await onBeforeCommit()
+        if (signal?.aborted) {
+          throw signal.reason || new Error('Publish cancelled')
+        }
+      }
       const excludedFavKeySet =
         await collectExcludedFavoriteKeys(excludedFavoriteKeys)
       const excludedIdSet = await collectExcludedIdentities()
+      if (signal?.aborted) {
+        throw signal.reason || new Error('Publish cancelled')
+      }
 
       const prevEntry = manifest.byProfile[targetUid]
       // A3-1: Index active protected refs BEFORE merging incoming candidates or

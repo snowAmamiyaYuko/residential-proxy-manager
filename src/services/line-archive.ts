@@ -72,6 +72,7 @@ export interface LineRecord {
 }
 export interface Check {
   key: string
+  endpoint?: string
   state: 'ok' | 'recovered' | 'failed' | 'pending' | 'noIp' | 'unknown'
   at: number
   ip?: string
@@ -485,6 +486,10 @@ function parseHistory(text: string) {
         continue
       checks.push({
         key: row.key,
+        endpoint:
+          typeof row.endpoint === 'string' && row.endpoint
+            ? row.endpoint
+            : undefined,
         state: row.state,
         at: Number.isFinite(row.at) ? (row.at as number) : round.at,
         ip: typeof row.ip === 'string' ? row.ip : undefined,

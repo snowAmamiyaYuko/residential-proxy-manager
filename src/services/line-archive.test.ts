@@ -411,4 +411,45 @@ describe('loadArchive Residential tri-state and latest quality evidence (A1 / P1
     expect(newerCsvBeatsStaleSummary.taskRoundSource).toBe('report_estimate')
     expect(newerCsvBeatsStaleSummary.lines[0].inLatestTaskRound).toBe(true)
   })
+
+  it('preserves endpoint metadata on patrol history rows (C1 · P1-09)', async () => {
+    const archive = await loadArchive(
+      async () =>
+        new Map<string, () => Promise<string>>([
+          ['stable-labels.json', async () => '{}'],
+          [
+            'patrol-history.json',
+            async () =>
+              JSON.stringify({
+                history: [
+                  {
+                    at: 1_770_000_000_000,
+                    rows: [
+                      {
+                        key: 'a'.repeat(64),
+                        endpoint: 'http||tls|fav-tokyo.example.test:443',
+                        state: 'ok',
+                        ip: '203.0.113.10',
+                        ms: 72,
+                      },
+                      {
+                        key: 'a'.repeat(64),
+                        endpoint: 'http||tls|active-tokyo.example.test:8443',
+                        state: 'failed',
+                      },
+                    ],
+                  },
+                ],
+              }),
+          ],
+        ]),
+    )
+    expect(archive.checks).toHaveLength(2)
+    expect(archive.checks[0].endpoint).toBe(
+      'http||tls|fav-tokyo.example.test:443',
+    )
+    expect(archive.checks[1].endpoint).toBe(
+      'http||tls|active-tokyo.example.test:8443',
+    )
+  })
 })

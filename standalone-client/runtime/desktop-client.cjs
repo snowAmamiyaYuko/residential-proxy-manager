@@ -238,6 +238,7 @@ function applyRuntimeOverrides(
 }
 
 const PROBE_STDERR_LIMIT_BYTES = 512
+const PROBE_CAPTURE_LIMIT_BYTES = 4096
 const PROBE_TOTAL_TIMEOUT_MS = 21_000
 const PROBE_PORT_WAIT_MS = 4_000
 const PROBE_REAP_TIMEOUT_MS = 2_000
@@ -289,16 +290,38 @@ function collectProbeSecrets(proxies, extraSecrets = []) {
   return [...seen].sort((a, b) => b.length - a.length)
 }
 
-function sanitizeProbeDiagnostic(raw, secrets = []) {
+function sanitizeProbeDiagnostic(
+  raw,
+  secrets = [],
+  { truncated = false } = {},
+) {
   let text = String(raw || '')
+  let maxSecretLen = 64
   for (const secret of secrets) {
-    if (secret) text = text.split(secret).join('[redacted]')
+    if (!secret) continue
+    if (secret.length > maxSecretLen) maxSecretLen = secret.length
+    text = text.split(secret).join('[redacted]')
   }
   text = text.replace(/:\/\/[^/\s?#'"]+@/g, '://[redacted]@')
   text = text.replace(
     /([?&\s;,'"(](?:token|password|pass|pwd|key|secret|auth|apikey|api_key)=)([^&#\s,'")]+)/gi,
     '$1[redacted]',
   )
+  // C3 · P2-01/02: When raw stderr hit the capture limit, a secret or credential
+  // token could have been split right across the truncation boundary. Drop the
+  // unsafe trailing window (at least maxSecretLen chars, backed up to the last
+  // whitespace/newline) BEFORE capping output so no secret prefix fragment leaks.
+  if (truncated) {
+    if (text.length <= maxSecretLen) {
+      text = ''
+    } else {
+      let safeCut = text.length - maxSecretLen
+      while (safeCut > 0 && !/\s/.test(text[safeCut - 1])) {
+        safeCut -= 1
+      }
+      text = text.slice(0, safeCut)
+    }
+  }
   text = text.replace(/[\x00-\x09\x0b-\x1f\x7f]/g, ' ').trim()
   return text.length > PROBE_STDERR_LIMIT_BYTES
     ? text.slice(0, PROBE_STDERR_LIMIT_BYTES)
@@ -366,6 +389,7 @@ async function runDualHopProbeProcess({
   let child = null
   let stderrKept = ''
   let stderrBytes = 0
+  let stderrTruncated = false
   let totalTimer = null
   let timedOut = false
 
@@ -381,14 +405,20 @@ async function runDualHopProbeProcess({
     childClosed = once(child, 'close').catch(() => {})
     onChild(child)
 
-    // Drain stderr concurrently and cap retained bytes so chatty child output
-    // never fills the OS pipe buffer and deadlocks the probe (C3 · P2-01/02).
+    // Drain stderr concurrently up to PROBE_CAPTURE_LIMIT_BYTES (4 KiB) so
+    // chatty child output never deadlocks the OS pipe AND boundary-spanning
+    // secrets can be cleanly dropped before final 512B truncation (C3 · P2-01/02).
     if (child.stderr) {
       stderrDone = new Promise((resolve) => {
         child.stderr.on('data', (chunk) => {
-          if (stderrBytes >= PROBE_STDERR_LIMIT_BYTES) return
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-          const take = Math.min(buf.length, PROBE_STDERR_LIMIT_BYTES - stderrBytes)
+          if (stderrBytes >= PROBE_CAPTURE_LIMIT_BYTES) {
+            if (buf.length > 0) stderrTruncated = true
+            return
+          }
+          const remaining = PROBE_CAPTURE_LIMIT_BYTES - stderrBytes
+          const take = Math.min(buf.length, remaining)
+          if (buf.length > remaining) stderrTruncated = true
           stderrKept += buf.subarray(0, take).toString('utf8')
           stderrBytes += take
         })
@@ -463,7 +493,9 @@ async function runDualHopProbeProcess({
       stage,
       results,
       elapsedMs: Date.now() - startedAt,
-      redactedStderr: sanitizeProbeDiagnostic(stderrKept, secrets),
+      redactedStderr: sanitizeProbeDiagnostic(stderrKept, secrets, {
+        truncated: stderrTruncated,
+      }),
     }
   } catch (err) {
     if (child && child.exitCode === null) {
@@ -475,7 +507,9 @@ async function runDualHopProbeProcess({
       Promise.all([childClosed, stderrDone]),
       sleep(Math.min(250, PROBE_REAP_TIMEOUT_MS)),
     ])
-    const redactedStderr = sanitizeProbeDiagnostic(stderrKept, secrets)
+    const redactedStderr = sanitizeProbeDiagnostic(stderrKept, secrets, {
+      truncated: stderrTruncated,
+    })
     const elapsedMs = Date.now() - startedAt
     const safeErr = sanitizeProbeDiagnostic(err?.message || String(err), secrets)
     if (!isCancelled()) {
@@ -501,7 +535,7 @@ async function runDualHopProbeProcess({
       } catch {}
     }
     await Promise.race([childClosed, sleep(PROBE_REAP_TIMEOUT_MS)])
-    onChild(null)
+    onChild(null, child)
     if (probeDir) {
       try {
         fs.rmSync(probeDir, {
@@ -684,6 +718,120 @@ function readArchiveSnapshot(archiveDir) {
   }
 
   return files
+}
+
+function createProbeManager({
+  binary,
+  coreHome,
+  runProcessFn = runDualHopProbeProcess,
+  mkdtempFn = () => fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-probe-')),
+  copyHelperFilesFn = (srcHome, dstDir) => {
+    for (const f of ['ASN.mmdb', 'Country.mmdb', 'geoip.dat', 'geosite.dat']) {
+      const s = path.join(srcHome, f)
+      if (fs.existsSync(s)) fs.copyFileSync(s, path.join(dstDir, f))
+    }
+  },
+  rmDirFn = (dir) => {
+    fs.rmSync(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
+  },
+  reapTimeoutMs = PROBE_REAP_TIMEOUT_MS,
+  writeLog = () => {},
+} = {}) {
+  let generation = 0
+  let shuttingDown = false
+  const activeChildren = new Set()
+  const activePromises = new Set()
+
+  function beginGeneration() {
+    if (shuttingDown) return null
+    const gen = ++generation
+    for (const c of activeChildren) {
+      if (c && c.exitCode === null) {
+        try {
+          c.kill()
+        } catch {}
+      }
+    }
+    return gen
+  }
+
+  function isCurrent(gen) {
+    return !shuttingDown && gen === generation
+  }
+
+  async function execute({ gen, probeCfg, ports, authHeader, secrets, args }) {
+    if (!isCurrent(gen)) return []
+    const runPromise = (async () => {
+      const probeDir = mkdtempFn()
+      let handedToRunner = false
+      try {
+        copyHelperFilesFn(coreHome, probeDir)
+        if (!isCurrent(gen)) return []
+
+        handedToRunner = true
+        const runRes = await runProcessFn({
+          binary,
+          ...(Array.isArray(args) ? { args } : {}),
+          probeDir,
+          probeCfg,
+          ports,
+          authHeader,
+          secrets,
+          isCancelled: () => !isCurrent(gen),
+          onChild: (spawned, finished) => {
+            if (spawned) activeChildren.add(spawned)
+            else if (finished) activeChildren.delete(finished)
+          },
+          writeLog,
+        })
+        return runRes.ok && isCurrent(gen) ? runRes.results : []
+      } finally {
+        if (!handedToRunner) {
+          try {
+            rmDirFn(probeDir)
+          } catch {}
+        }
+      }
+    })()
+
+    activePromises.add(runPromise)
+    try {
+      return await runPromise
+    } finally {
+      activePromises.delete(runPromise)
+    }
+  }
+
+  async function shutdown() {
+    shuttingDown = true
+    generation++
+    for (const c of activeChildren) {
+      if (c && c.exitCode === null) {
+        try {
+          c.kill()
+        } catch {}
+      }
+    }
+    if (activePromises.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...activePromises]),
+        sleep(reapTimeoutMs + 500),
+      ])
+    }
+  }
+
+  return {
+    beginGeneration,
+    isCurrent,
+    execute,
+    shutdown,
+    getActiveCount: () => activePromises.size,
+  }
 }
 
 function buildDesktopClientScript(csrfToken, sessionHeaderName) {
@@ -1664,24 +1812,24 @@ async function startDesktopClient(options = {}) {
     }
   }
 
-  // Real dual-hop exit IP probing with generation cancellation
-  let probeGeneration = 0
-  let activeProbeChild = null
+  // Real dual-hop exit IP probing with generation cancellation & shutdown tracking (C3)
+  const probeManager = createProbeManager({
+    binary: opts.mihomo,
+    coreHome,
+    writeLog: writeLauncherLog,
+  })
 
   async function runRealDualHopProbe(nodes) {
     if (!Array.isArray(nodes) || nodes.length === 0) return []
-    const gen = ++probeGeneration
-    if (activeProbeChild && activeProbeChild.exitCode === null) {
-      try {
-        activeProbeChild.kill()
-      } catch {}
-    }
+    const gen = probeManager.beginGeneration()
+    if (gen === null) return []
 
     const activeCfg = state.activeConfigObj || {}
     const byName = new Map((activeCfg.proxies || []).map((p) => [p.name, p]))
     const selected = nodes.slice(0, 2)
     const ports = []
     for (let i = 0; i < selected.length; i++) ports.push(await freePort())
+    if (!probeManager.isCurrent(gen)) return []
 
     const password = crypto.randomUUID()
     const authHeader =
@@ -1757,32 +1905,14 @@ async function startDesktopClient(options = {}) {
       proxies: probeProxies,
       rules: ['MATCH,REJECT'],
     }
-
-    const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-probe-'))
-    // Copy provider/geo files if needed for provider-backed probes
-    for (const f of ['ASN.mmdb', 'Country.mmdb', 'geoip.dat', 'geosite.dat']) {
-      const s = path.join(coreHome, f)
-      if (fs.existsSync(s)) fs.copyFileSync(s, path.join(probeDir, f))
-    }
-
     const secrets = collectProbeSecrets(probeProxies, [password, authHeader])
-    const runRes = await runDualHopProbeProcess({
-      binary: opts.mihomo,
-      probeDir,
+    return probeManager.execute({
+      gen,
       probeCfg,
       ports,
       authHeader,
       secrets,
-      isCancelled: () => gen !== probeGeneration,
-      onChild: (c) => {
-        if (c) activeProbeChild = c
-        else if (activeProbeChild && activeProbeChild.exitCode !== null) {
-          activeProbeChild = null
-        }
-      },
-      writeLog: writeLauncherLog,
     })
-    return runRes.ok && gen === probeGeneration ? runRes.results : []
   }
 
   function applySysProxyToggle(enable) {
@@ -2667,12 +2797,16 @@ async function startDesktopClient(options = {}) {
       refs,
       publishMode,
       excludedFavoriteKeys,
+      signal,
+      onBeforeCommit,
     }) =>
       profilePublisher.publishOverlay({
         baseline,
         refs,
         publishMode,
         excludedFavoriteKeys,
+        signal,
+        onBeforeCommit,
       }),
     onAddFavoriteAtomic: async ({ refKey, node, ref, targetUid }) =>
       profilePublisher.addFavoriteAtomic({ refKey, node, ref, targetUid }),
@@ -2719,11 +2853,10 @@ async function startDesktopClient(options = {}) {
     try {
       trafficStreamReq?.destroy()
     } catch {}
-    if (activeProbeChild && activeProbeChild.exitCode === null) {
-      try {
-        activeProbeChild.kill()
-      } catch {}
-    }
+    // C3 · P2-01/02: Invalidate probe generation, block new probes, signal all
+    // active probe children, and wait boundedly for close + temp-dir cleanup
+    // before shutdown() returns (so window close / Ctrl+C never truncates cleanup).
+    await probeManager.shutdown()
     try {
       server.close()
     } catch {}
@@ -3173,4 +3306,5 @@ module.exports = {
   cleanupCandidateFileWithRetry,
   sweepOwnedStaleCandidateFiles,
   runDualHopProbeProcess,
+  createProbeManager,
 }

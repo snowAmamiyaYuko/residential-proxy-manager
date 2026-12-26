@@ -22,6 +22,7 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 static CANCEL: Notify = Notify::const_new();
 const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const STDERR_LIMIT: usize = 512;
+const STDERR_CAPTURE_LIMIT: usize = 4096;
 const TOTAL_PROBE_TIMEOUT: Duration = Duration::from_secs(21);
 const PORT_WAIT_TIMEOUT: Duration = Duration::from_secs(4);
 const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -151,15 +152,44 @@ fn redact_sensitive_query_params(input: &str) -> String {
     out
 }
 
-pub(crate) fn sanitize_probe_diagnostic(raw: &str, secrets: &[String]) -> String {
+pub(crate) fn sanitize_probe_diagnostic_with_truncation(
+    raw: &str,
+    secrets: &[String],
+    truncated: bool,
+) -> String {
     let mut text = raw.to_string();
+    let mut max_secret_len: usize = 64;
     for secret in secrets {
         if !secret.is_empty() {
+            max_secret_len = max_secret_len.max(secret.len());
             text = text.replace(secret.as_str(), "[redacted]");
         }
     }
     text = redact_url_userinfo(&text);
     text = redact_sensitive_query_params(&text);
+    // When raw stderr hit the capture limit, drop the unsafe trailing window
+    // (at least max_secret_len bytes, backed up to the last whitespace boundary)
+    // so a secret sliced across the capture boundary never leaks a prefix fragment.
+    if truncated {
+        if text.len() <= max_secret_len {
+            text.clear();
+        } else {
+            let mut safe_cut = text.len() - max_secret_len;
+            while safe_cut > 0 && !text.is_char_boundary(safe_cut) {
+                safe_cut -= 1;
+            }
+            while safe_cut > 0 {
+                let Some(ch) = text[..safe_cut].chars().next_back() else {
+                    break;
+                };
+                if ch.is_whitespace() {
+                    break;
+                }
+                safe_cut -= ch.len_utf8();
+            }
+            text.truncate(safe_cut);
+        }
+    }
     let compact: String = text
         .chars()
         .map(|ch| if ch.is_control() && ch != '\n' { ' ' } else { ch })
@@ -176,21 +206,32 @@ pub(crate) fn sanitize_probe_diagnostic(raw: &str, secrets: &[String]) -> String
     }
 }
 
-async fn drain_stderr_bounded<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> Vec<u8> {
-    let mut kept = Vec::with_capacity(limit.min(512));
+pub(crate) fn sanitize_probe_diagnostic(raw: &str, secrets: &[String]) -> String {
+    sanitize_probe_diagnostic_with_truncation(raw, secrets, false)
+}
+
+async fn drain_stderr_bounded<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
+    let mut kept = Vec::with_capacity(limit.min(1024));
+    let mut truncated = false;
     let mut chunk = [0u8; 1024];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 if kept.len() < limit {
-                    let take = (limit - kept.len()).min(n);
+                    let remaining = limit - kept.len();
+                    let take = remaining.min(n);
+                    if n > remaining {
+                        truncated = true;
+                    }
                     kept.extend_from_slice(&chunk[..take]);
+                } else if n > 0 {
+                    truncated = true;
                 }
             }
         }
     }
-    kept
+    (kept, truncated)
 }
 
 async fn fetch_ip(client: &reqwest::Client, url: &str) -> Option<String> {
@@ -374,7 +415,7 @@ async fn run_probe_command(mut command: Command, spec: &ProbeCommandSpec<'_>) ->
     let mut stderr_task = child
         .stderr
         .take()
-        .map(|pipe| tokio::spawn(drain_stderr_bounded(pipe, STDERR_LIMIT)));
+        .map(|pipe| tokio::spawn(drain_stderr_bounded(pipe, STDERR_CAPTURE_LIMIT)));
 
     // Never early-return via `?` inside select!; every branch flows through unified teardown.
     let (outcome, stage) = tokio::select! {
@@ -390,24 +431,31 @@ async fn run_probe_command(mut command: Command, spec: &ProbeCommandSpec<'_>) ->
         }
     };
 
-    // Unified explicit termination + bounded reap across ALL outcomes (ok, error, timeout, cancelled).
-    let _ = child.kill().await;
-    let exit_code = time::timeout(CHILD_REAP_TIMEOUT, child.wait())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|status| status.code());
+    // Unified bounded termination + reap across ALL outcomes (ok, error, timeout, cancelled).
+    // Use non-blocking `start_kill` so the entire kill+wait sequence is bounded by CHILD_REAP_TIMEOUT.
+    let exit_code = match child.try_wait() {
+        Ok(Some(status)) => status.code(),
+        Ok(None) => {
+            let _ = child.start_kill();
+            time::timeout(CHILD_REAP_TIMEOUT, child.wait())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|status| status.code())
+        }
+        Err(_) => None,
+    };
 
-    let raw_stderr = if let Some(ref mut handle) = stderr_task {
-        match time::timeout(STDERR_JOIN_TIMEOUT, handle).await {
-            Ok(Ok(buf)) => String::from_utf8_lossy(&buf).into_owned(),
+    let (raw_stderr, stderr_truncated) = if let Some(mut handle) = stderr_task.take() {
+        match time::timeout(STDERR_JOIN_TIMEOUT, &mut handle).await {
+            Ok(Ok((buf, truncated))) => (String::from_utf8_lossy(&buf).into_owned(), truncated),
             _ => {
                 handle.abort();
-                String::new()
+                (String::new(), false)
             }
         }
     } else {
-        String::new()
+        (String::new(), false)
     };
 
     let report = ProbeRunReport {
@@ -415,7 +463,11 @@ async fn run_probe_command(mut command: Command, spec: &ProbeCommandSpec<'_>) ->
         stage,
         exit_code,
         elapsed_ms: started.elapsed().as_millis(),
-        redacted_stderr: sanitize_probe_diagnostic(&raw_stderr, spec.secrets),
+        redacted_stderr: sanitize_probe_diagnostic_with_truncation(
+            &raw_stderr,
+            spec.secrets,
+            stderr_truncated,
+        ),
     };
 
     if report.outcome.is_err() && GENERATION.load(Ordering::SeqCst) == spec.generation {
@@ -561,6 +613,22 @@ mod tests {
         assert!(!sanitized.contains("PWD_777"));
         assert!(sanitized.contains("proxy.example.test:443"));
         assert!(sanitized.contains("[redacted]"));
+    }
+
+    #[test]
+    fn drops_partial_secret_split_across_capture_truncation_boundary() {
+        let secret = "SYNTHETIC_BOUNDARY_SECRET_TOKEN_XYZ987";
+        let secrets = vec![secret.to_string()];
+        // Simulate raw stream truncated mid-secret (first 20 chars of secret at the very end).
+        let truncated_raw = format!(
+            "probe failed on host.example.test {} {}",
+            "a ".repeat(100),
+            &secret[..20]
+        );
+        let sanitized = sanitize_probe_diagnostic_with_truncation(&truncated_raw, &secrets, true);
+        assert!(!sanitized.contains(&secret[..10]));
+        assert!(!sanitized.contains("SYNTHETIC_BOUNDARY"));
+        assert!(sanitized.contains("host.example.test"));
     }
 
     #[tokio::test]

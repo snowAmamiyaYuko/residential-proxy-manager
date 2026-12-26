@@ -61,12 +61,52 @@ const sleep = (ms, signal) =>
 const sha256 = (value) =>
   createHash('sha256').update(String(value), 'utf8').digest('hex')
 
-const hostOf = (node) =>
-  String(node?.server || '')
-    .toLowerCase()
+const hostOf = (node) => {
+  const raw = String(node?.server || '')
     .trim()
     .replace(/^\[|\]$/g, '')
     .replace(/\.$/, '')
+  if (!raw) return ''
+  // C1 · P1-09: Canonicalize IPv6 literals per RFC 5952 via WHATWG URL so
+  // equivalent forms like `[2001:db8::1]` and `2001:0db8:0:0:0:0:0:1` map to
+  // the exact same normalized host and never count as two independent fronts.
+  if (net.isIPv6(raw)) {
+    try {
+      return new URL(`http://[${raw}]`).hostname.replace(/^\[|\]$/g, '').toLowerCase()
+    } catch {}
+  }
+  return raw.toLowerCase()
+}
+
+const CANONICAL_OVPN_ID_RE = /^OVPN (TCP|UDP) ([^:\s]+):(\d+) ([a-f0-9]{8})$/i
+const CANONICAL_HTTPS_ID_RE = /^HTTPS ([^:\s]+):(\d+) ([a-f0-9]{8})$/i
+
+function endpointFromProfileId(id) {
+  const trimmed = String(id || '').trim()
+  let m = CANONICAL_OVPN_ID_RE.exec(trimmed)
+  if (m) {
+    const proto = m[1].toLowerCase()
+    const server = hostOf({ server: m[2] })
+    const port = Number(m[3])
+    if (server && Number.isInteger(port) && port > 0) {
+      return `openvpn|${proto}||${server}:${port}`
+    }
+  }
+  m = CANONICAL_HTTPS_ID_RE.exec(trimmed)
+  if (m) {
+    const server = hostOf({ server: m[1] })
+    const port = Number(m[2])
+    if (server && Number.isInteger(port) && port > 0) {
+      return `http||tls|${server}:${port}`
+    }
+  }
+  return ''
+}
+
+function isCanonicalProfileId(value) {
+  const trimmed = String(value || '').trim()
+  return CANONICAL_OVPN_ID_RE.test(trimmed) || CANONICAL_HTTPS_ID_RE.test(trimmed)
+}
 
 function nodeEndpointKey(node, composerLib) {
   if (!node || typeof node !== 'object') return ''
@@ -575,7 +615,7 @@ function writeQualityState(engineDir, state) {
   )
 }
 
-function resolveNodeIdentity(node, labels = {}, qualityLib) {
+function resolveNodeIdentity(node, labels = {}, qualityLib, composerLib) {
   const extracted = qualityLib?.extractNodeIdentity?.(node)
   if (extracted?.identity) {
     return {
@@ -584,9 +624,17 @@ function resolveNodeIdentity(node, labels = {}, qualityLib) {
     }
   }
   const name = typeof node?.name === 'string' ? node.name.trim() : ''
+  const ep = nodeEndpointKey(node, composerLib)
   if (name && labels && typeof labels === 'object') {
     for (const [id, mapped] of Object.entries(labels)) {
       if (mapped === name || id.toUpperCase() === name.toUpperCase()) {
+        // C1 · P1-09: Only bind a label-mapped canonical ID when the concrete
+        // node endpoint matches (or no endpoint conflict exists). Otherwise two
+        // same-name different-endpoint nodes would collide in quality-state.json.
+        const idEp = endpointFromProfileId(id)
+        if (ep && idEp && ep !== idEp) {
+          continue
+        }
         const upper = id.toUpperCase()
         return {
           identity: upper,
@@ -595,14 +643,16 @@ function resolveNodeIdentity(node, labels = {}, qualityLib) {
       }
     }
   }
-  if (/^(?:OVPN (?:TCP|UDP)|HTTPS) /i.test(name)) {
-    const upper = name.toUpperCase()
-    return {
-      identity: upper,
-      protocol: upper.startsWith('HTTPS ') ? 'https' : 'openvpn',
+  if (isCanonicalProfileId(name)) {
+    const nameEp = endpointFromProfileId(name)
+    if (!ep || !nameEp || ep === nameEp) {
+      const upper = name.toUpperCase()
+      return {
+        identity: upper,
+        protocol: upper.startsWith('HTTPS ') ? 'https' : 'openvpn',
+      }
     }
   }
-  const ep = nodeEndpointKey(node)
   return {
     identity: sha256(ep ? `${name}::${ep}` : name).toUpperCase(),
     protocol: node?.type === 'http' && node?.tls === true ? 'https' : 'openvpn',
@@ -655,7 +705,12 @@ function syncPatrolQualityState({
       (ep ? rowByEndpointKey.get(`${nameKey}::${ep}`) : undefined) ||
       rowByNameKey.get(nameKey)
     if (!row || row.state === 'pending') continue
-    const { identity, protocol } = resolveNodeIdentity(node, labels, qualityLib)
+    const { identity, protocol } = resolveNodeIdentity(
+      node,
+      labels,
+      qualityLib,
+      composerLib,
+    )
     const existing = state.entries[identity]
     const baseEntry = existing
       ? {
@@ -711,9 +766,11 @@ function syncScreeningQualityState({
   conditions,
   now = Date.now(),
   qualityLib,
+  persist = true,
 }) {
   const state = readQualityState(engineDir)
   const appliedOutcomes = new Map()
+  const cooldownClears = []
   for (const row of rows || []) {
     const identity = String(row?.Profile || '').trim().toUpperCase()
     if (!identity) continue
@@ -785,11 +842,17 @@ function syncScreeningQualityState({
     })
 
     if (!qualityLib.shouldSkipForCooldown(updated, now)) {
-      clearPassCooldown(engineDir, identity)
+      if (persist) {
+        clearPassCooldown(engineDir, identity)
+      } else {
+        cooldownClears.push(identity)
+      }
     }
   }
-  writeQualityState(engineDir, state)
-  return { state, appliedOutcomes }
+  if (persist) {
+    writeQualityState(engineDir, state)
+  }
+  return { state, appliedOutcomes, cooldownClears }
 }
 
 /**
@@ -1187,28 +1250,35 @@ async function settleScreeningRound({
   onPublishExits,
   verifyPublishBaseline,
   getReferencedCandidateFiles,
+  signal,
   now = Date.now(),
   qualityLib,
+  composerLib,
 }) {
+  signal?.throwIfAborted?.()
   const labelsFile = path.join(engineDir, 'stable-labels.json')
   const labels = readJsonSafe(labelsFile, {})
   const latestFavorites = readFavoriteNodes(engineDir)
   const latestFavIds = new Set(
     latestFavorites
-      .map((n) => resolveNodeIdentity(n, labels, qualityLib).identity)
+      .map((n) => resolveNodeIdentity(n, labels, qualityLib, composerLib).identity)
       .filter(Boolean),
   )
 
-  const { state: qualityStateAfter, appliedOutcomes } =
-    syncScreeningQualityState({
-      engineDir,
-      rows,
-      labels,
-      favoriteIds: latestFavIds,
-      conditions: cond,
-      now,
-      qualityLib,
-    })
+  const {
+    state: qualityStateAfter,
+    appliedOutcomes,
+    cooldownClears,
+  } = syncScreeningQualityState({
+    engineDir,
+    rows,
+    labels,
+    favoriteIds: latestFavIds,
+    conditions: cond,
+    now,
+    qualityLib,
+    persist: false,
+  })
 
   // A2-2: Only rows that actually produced a fresh, non-superseded Passed state
   // may drive stable labels, auto-favorite, 30-day cooldown, or publish.
@@ -1217,8 +1287,13 @@ async function settleScreeningRound({
     return appliedOutcomes.get(id)?.freshPassed === true
   })
 
+  // C2 · P2-08: Stage all local disk side effects (favorites, cooldowns,
+  // stable-labels, quality-state) in memory so cancellation while queued in
+  // the publish lock produces ZERO reloads and ZERO partial disk mutations.
+  const pendingFavWrites = []
+  const pendingCooldownClears = new Set(cooldownClears || [])
+  const pendingCooldownWrites = []
   const autoFavorite = cond.favoriteMode === 'auto'
-  let qualityStateDirty = false
   for (const row of freshPassedRows) {
     const id = row.Profile.toUpperCase()
     if (!labels[id]) {
@@ -1243,10 +1318,7 @@ async function settleScreeningRound({
           qualityLib,
         })
         if (!conflict.conflict) {
-          atomicWrite(
-            path.join(engineDir, 'favorites', `${favHash}.json`),
-            JSON.stringify(savedNode, null, 2),
-          )
+          pendingFavWrites.push({ favHash, savedNode })
           latestFavorites.push(savedNode)
           latestFavIds.add(id)
           addedAutoFavorite = true
@@ -1254,36 +1326,46 @@ async function settleScreeningRound({
           autoFavoriteConflicted = true
         }
       }
-      // A3-1: Only mark `favorite = true` and clear cooldown when the node
-      // actually IS favorited (either already in `latestFavIds` or cleanly
-      // written without name/identity conflict)! On conflict, preserve its
-      // non-favorite status and normal 30-day cooldown.
       if (addedAutoFavorite || (!autoFavoriteConflicted && latestFavIds.has(id))) {
-        clearPassCooldown(engineDir, id)
+        pendingCooldownClears.add(id)
         if (qualityStateAfter.entries[id]) {
           qualityStateAfter.entries[id].favorite = true
           qualityStateAfter.entries[id].displayName = finalLabel
           qualityStateAfter.entries[id].cooldownUntil = undefined
-          qualityStateDirty = true
         }
       } else if (autoFavoriteConflicted) {
-        rememberPassCooldown(engineDir, id, finalLabel, now)
+        pendingCooldownWrites.push({ id, label: finalLabel })
         if (qualityStateAfter.entries[id]) {
           qualityStateAfter.entries[id].favorite = false
           qualityStateAfter.entries[id].displayName = finalLabel
-          qualityStateDirty = true
         }
       }
     } else if (!latestFavIds.has(id)) {
-      rememberPassCooldown(engineDir, id, finalLabel, now)
+      pendingCooldownWrites.push({ id, label: finalLabel })
       if (qualityStateAfter.entries[id]) {
         qualityStateAfter.entries[id].displayName = finalLabel
-        qualityStateDirty = true
       }
     }
   }
-  atomicWrite(labelsFile, JSON.stringify(labels, null, 2))
-  if (qualityStateDirty) {
+
+  let localCommitted = false
+  const commitLocalSideEffects = () => {
+    if (localCommitted) return
+    signal?.throwIfAborted?.()
+    localCommitted = true
+    for (const { favHash, savedNode } of pendingFavWrites) {
+      atomicWrite(
+        path.join(engineDir, 'favorites', `${favHash}.json`),
+        JSON.stringify(savedNode, null, 2),
+      )
+    }
+    for (const id of pendingCooldownClears) {
+      clearPassCooldown(engineDir, id)
+    }
+    for (const { id, label } of pendingCooldownWrites) {
+      rememberPassCooldown(engineDir, id, label, now)
+    }
+    atomicWrite(labelsFile, JSON.stringify(labels, null, 2))
     writeQualityState(engineDir, qualityStateAfter)
   }
 
@@ -1330,13 +1412,24 @@ async function settleScreeningRound({
   const shouldPublish = roundOutcome === 'completed'
 
   if (shouldPublish && typeof onPublishExits === 'function') {
+    signal?.throwIfAborted?.()
+    if (!signal) {
+      commitLocalSideEffects()
+    }
     const pubOutcome = await onPublishExits({
       baseline: publishBaseline,
       refs: publishRefs,
       exits: publishExits,
       publishMode: cond.publishMode,
       excludedFavoriteKeys,
+      signal,
+      onBeforeCommit: commitLocalSideEffects,
     })
+    if (signal?.aborted) {
+      throw signal.reason || new Error('Screening cancelled by user')
+    }
+    // Fallback for lightweight unit-test mocks that do not invoke onBeforeCommit.
+    commitLocalSideEffects()
     if (pubOutcome && typeof pubOutcome === 'object') {
       published = Number(pubOutcome.published || 0)
       publishSkipped = pubOutcome.skipped || null
@@ -1345,6 +1438,8 @@ async function settleScreeningRound({
       publishSkipped = null
     }
   } else {
+    signal?.throwIfAborted?.()
+    commitLocalSideEffects()
     publishSkipped = roundOutcome
     if (typeof verifyPublishBaseline === 'function') {
       const baseCheck = verifyPublishBaseline(publishBaseline)
@@ -1355,6 +1450,7 @@ async function settleScreeningRound({
   }
 
   // Confirmed bad quality pruning AFTER publish settles cleanly (R-P2-03 + A2-2):
+  signal?.throwIfAborted?.()
   let pruned = 0
   if (!publishSkipped) {
     const protectedFiles =
@@ -1636,6 +1732,7 @@ function createLineEngine({
   autoSchedule = true,
   _patrolRunner,
   _screenRunner,
+  _screenProbe,
   writeLog = () => {},
 }) {
   fs.mkdirSync(engineDir, { recursive: true })
@@ -1835,12 +1932,17 @@ function createLineEngine({
       }
       const file = path.join(dir, 'entry.json')
       atomicWrite(file, JSON.stringify(cfg))
+      let spawnErr = null
       child = spawn(mihomoBin, ['-d', dir, '-f', file], {
         windowsHide: true,
         stdio: 'ignore',
       })
+      child.on('error', (err) => {
+        spawnErr = err
+      })
       for (let i = 0; i < 40; i++) {
         signal.throwIfAborted()
+        if (spawnErr) throw spawnErr
         if (child.exitCode !== null) {
           throw new Error(`Entry Mihomo exited with code ${child.exitCode}`)
         }
@@ -1929,12 +2031,17 @@ function createLineEngine({
       }
       const file = path.join(dir, 'bench.json')
       atomicWrite(file, JSON.stringify(cfg))
+      let spawnErr = null
       child = spawn(mihomoBin, ['-d', dir, '-f', file], {
         windowsHide: true,
         stdio: 'ignore',
       })
+      child.on('error', (err) => {
+        spawnErr = err
+      })
       for (let i = 0; i < 40; i++) {
         signal.throwIfAborted()
+        if (spawnErr) throw spawnErr
         if (child.exitCode !== null) {
           throw new Error(`Bench Mihomo exited with code ${child.exitCode}`)
         }
@@ -2096,11 +2203,28 @@ function createLineEngine({
     } finally {
       try {
         await bench?.dispose()
-      } finally {
+      } catch (disposeErr) {
+        writeLog(
+          'WARN',
+          `Patrol bench cleanup failed: ${disposeErr?.message || disposeErr}`,
+        )
+      }
+      try {
         await entry.dispose()
+      } catch (disposeErr) {
+        writeLog(
+          'WARN',
+          `Patrol entry cleanup failed: ${disposeErr?.message || disposeErr}`,
+        )
       }
     }
   }
+
+  const getCurrentPatrolIntervalMs = () =>
+    Math.max(0, Number(conditions.patrolIntervalMinutes || 0)) * 60000
+
+  const getCurrentScreenIntervalMs = () =>
+    Math.max(0, Number(conditions.screenIntervalHours || 0)) * 3600000
 
   async function startPatrol() {
     if (disposed || patrolState.running) return getStatus()
@@ -2116,7 +2240,6 @@ function createLineEngine({
       throw new Error('当前配置中没有可用的前置 A 节点。')
     }
 
-    const intervalMs = Math.max(0, Number(conditions.patrolIntervalMinutes || 0)) * 60000
     patrolAbort = new AbortController()
     const signal = patrolAbort.signal
     patrolState.running = true
@@ -2136,7 +2259,7 @@ function createLineEngine({
           const finishedAt = nowFn()
           patrolState.lastAt = finishedAt
           patrolState.lastIssue = ''
-          scheduler.onSucceeded('patrol', intervalMs, finishedAt)
+          scheduler.onSucceeded('patrol', getCurrentPatrolIntervalMs(), finishedAt)
           return
         }
         const first = await runPatrolPath(fronts, nodes, signal, 'primary')
@@ -2194,7 +2317,9 @@ function createLineEngine({
         const patrolLabels = readJsonSafe(labelsFile, {})
         const patrolFavoriteIds = new Set(
           readFavoriteNodes(engineDir).map(
-            (fav) => resolveNodeIdentity(fav, patrolLabels, qualityLib).identity,
+            (fav) =>
+              resolveNodeIdentity(fav, patrolLabels, qualityLib, composerLib)
+                .identity,
           ),
         )
         syncPatrolQualityState({
@@ -2209,7 +2334,7 @@ function createLineEngine({
         })
         patrolState.lastAt = entry.at
         patrolState.lastIssue = issue
-        scheduler.onSucceeded('patrol', intervalMs, finishedAt)
+        scheduler.onSucceeded('patrol', getCurrentPatrolIntervalMs(), finishedAt)
         writeLog(
           'INFO',
           `Built-in patrol finished: ${rows.filter((r) => r.state === 'ok' || r.state === 'recovered').length}/${rows.length} online.`,
@@ -2217,10 +2342,15 @@ function createLineEngine({
       } catch (err) {
         const finishedAt = nowFn()
         if (signal.aborted) {
-          scheduler.onCancelled('patrol', intervalMs, finishedAt)
+          scheduler.onCancelled('patrol', getCurrentPatrolIntervalMs(), finishedAt)
         } else {
           patrolState.lastIssue = err?.message || String(err)
-          scheduler.onFailed('patrol', intervalMs, patrolState.lastIssue, finishedAt)
+          scheduler.onFailed(
+            'patrol',
+            getCurrentPatrolIntervalMs(),
+            patrolState.lastIssue,
+            finishedAt,
+          )
           writeLog('ERROR', `Built-in patrol failed: ${patrolState.lastIssue}`)
         }
       } finally {
@@ -2323,8 +2453,6 @@ function createLineEngine({
     const signal = screenAbort.signal
     const cond = loadConditions()
     conditions = cond
-    const intervalMs =
-      Math.max(0, Number(cond.screenIntervalHours || 0)) * 3600000
     scheduler.onStart('screen', nowFn())
     screenState = {
       running: true,
@@ -2355,105 +2483,122 @@ function createLineEngine({
             ? custom.passedKeys
             : []
           screenState.lastAt = finishedAt
-          scheduler.onSucceeded('screen', intervalMs, finishedAt)
+          scheduler.onSucceeded('screen', getCurrentScreenIntervalMs(), finishedAt)
           return
         }
-        entry = await selectLiveEntry(fronts, signal)
-        const profilesDir = path.join(engineDir, 'profiles')
 
-        if (!skipDownload) {
-          screenState.stage = 'fetching'
-          try {
-            const feed = await fetchVpnGateCandidates({
-              profilesDir,
-              proxyPort: entry.port,
-              countries: cond.countries || ['JP'],
-              maxTotalUsers: cond.maxTotalUsers ?? 100000,
-              minAdvertisedMbps: cond.minAdvertisedMbps ?? 700,
-              signal,
-            })
-            writeLog(
-              'INFO',
-              `VPN Gate feed fetched: eligible=${feed.eligible}, added=${feed.added}`,
-            )
-          } catch (err) {
-            if (signal.aborted) throw err
-            writeLog(
-              'WARN',
-              `VPN Gate fetch failed (retaining cached candidates): ${err.message}`,
-            )
-          }
-        }
+        let rows = []
+        let byProfileId = new Map()
+        let totalTested = 0
 
-        const favorites = readFavoriteNodes(engineDir)
-        const preScreenLabels = readJsonSafe(labelsFile, {})
-        const favIds = new Set(
-          favorites
-            .map(
-              (n) =>
-                resolveNodeIdentity(n, preScreenLabels, qualityLib).identity,
-            )
-            .filter(Boolean),
-        )
-        const cooldowns = readActiveCooldowns(engineDir)
-        const qualityStateBefore = readQualityState(engineDir)
-        const cached = loadCachedOvpnCandidates(profilesDir)
+        if (typeof _screenProbe === 'function') {
+          const probed = await _screenProbe({ fronts, cond, signal })
+          entry = probed?.entry
+          bench = probed?.bench
+          rows = Array.isArray(probed?.rows) ? probed.rows : []
+          byProfileId =
+            probed?.byProfileId instanceof Map ? probed.byProfileId : new Map()
+          totalTested = Number.isFinite(probed?.total)
+            ? probed.total
+            : rows.length
+        } else {
+          entry = await selectLiveEntry(fronts, signal)
+          const profilesDir = path.join(engineDir, 'profiles')
 
-        const byProfileId = new Map()
-        for (const item of cached) {
-          byProfileId.set(item.node.name.toUpperCase(), item)
-        }
-        const { toTest } = planScreeningCandidates({
-          cached,
-          favoriteIds: favIds,
-          cooldowns,
-          qualityState: qualityStateBefore,
-          now: Date.now(),
-          qualityLib,
-        })
-        const limited =
-          cond.maxProfiles > 0 ? toTest.slice(0, cond.maxProfiles) : toTest
-
-        screenState.stage = 'screening'
-        screenState.total = limited.length
-        screenState.done = 0
-
-        const rows = []
-        if (limited.length > 0) {
-          bench = await startBenchCore(
-            entry.port,
-            limited,
-            Math.max(1, Math.min(8, Number(cond.parallel || 3))),
-            signal,
-          )
-          let cursor = 0
-          const workers = bench.slots.map(async (slot) => {
-            while (cursor < limited.length) {
-              signal.throwIfAborted()
-              const node = limited[cursor++]
-              const row = await testOneScreeningCandidate(
-                bench,
-                slot,
-                node,
-                entry.front.name,
-                entry.port,
-                cond,
+          if (!skipDownload) {
+            screenState.stage = 'fetching'
+            try {
+              const feed = await fetchVpnGateCandidates({
+                profilesDir,
+                proxyPort: entry.port,
+                countries: cond.countries || ['JP'],
+                maxTotalUsers: cond.maxTotalUsers ?? 100000,
+                minAdvertisedMbps: cond.minAdvertisedMbps ?? 700,
                 signal,
+              })
+              writeLog(
+                'INFO',
+                `VPN Gate feed fetched: eligible=${feed.eligible}, added=${feed.added}`,
               )
-              rows.push(row)
-              screenState.done = rows.length
-              if (row.Status === 'Passed') screenState.passed++
+            } catch (err) {
+              if (signal.aborted) throw err
+              writeLog(
+                'WARN',
+                `VPN Gate fetch failed (retaining cached candidates): ${err.message}`,
+              )
             }
+          }
+
+          const favorites = readFavoriteNodes(engineDir)
+          const preScreenLabels = readJsonSafe(labelsFile, {})
+          const favIds = new Set(
+            favorites
+              .map(
+                (n) =>
+                  resolveNodeIdentity(
+                    n,
+                    preScreenLabels,
+                    qualityLib,
+                    composerLib,
+                  ).identity,
+              )
+              .filter(Boolean),
+          )
+          const cooldowns = readActiveCooldowns(engineDir)
+          const qualityStateBefore = readQualityState(engineDir)
+          const cached = loadCachedOvpnCandidates(profilesDir)
+
+          for (const item of cached) {
+            byProfileId.set(item.node.name.toUpperCase(), item)
+          }
+          const { toTest } = planScreeningCandidates({
+            cached,
+            favoriteIds: favIds,
+            cooldowns,
+            qualityState: qualityStateBefore,
+            now: nowFn(),
+            qualityLib,
           })
-          await Promise.all(workers)
+          const limited =
+            cond.maxProfiles > 0 ? toTest.slice(0, cond.maxProfiles) : toTest
+
+          screenState.stage = 'screening'
+          screenState.total = limited.length
+          screenState.done = 0
+          totalTested = limited.length
+
+          if (limited.length > 0) {
+            bench = await startBenchCore(
+              entry.port,
+              limited,
+              Math.max(1, Math.min(8, Number(cond.parallel || 3))),
+              signal,
+            )
+            let cursor = 0
+            const workers = bench.slots.map(async (slot) => {
+              while (cursor < limited.length) {
+                signal.throwIfAborted()
+                const node = limited[cursor++]
+                const row = await testOneScreeningCandidate(
+                  bench,
+                  slot,
+                  node,
+                  entry.front.name,
+                  entry.port,
+                  cond,
+                  signal,
+                )
+                rows.push(row)
+                screenState.done = rows.length
+                if (row.Status === 'Passed') screenState.passed++
+              }
+            })
+            await Promise.all(workers)
+          }
         }
 
         signal.throwIfAborted()
         screenState.stage = 'publishing'
-
-        // Save CSV report round (compatible with line-archive.ts)
-        const savedReport =
-          rows.length > 0 ? saveReportRound(engineDir, rows) : null
 
         const settled = await settleScreeningRound({
           engineDir,
@@ -2464,9 +2609,18 @@ function createLineEngine({
           onPublishExits,
           verifyPublishBaseline,
           getReferencedCandidateFiles,
-          now: Date.now(),
+          signal,
+          now: nowFn(),
           qualityLib,
+          composerLib,
         })
+        signal.throwIfAborted()
+
+        // Save CSV report round AFTER publish/settle commits cleanly so a run
+        // cancelled while queued in the publish lock leaves zero disk artifacts.
+        const savedReport =
+          rows.length > 0 ? saveReportRound(engineDir, rows) : null
+
         screenState.passed = settled.freshPassedRows.length
         screenState.passedKeys = settled.passedKeys
         screenState.published = settled.published
@@ -2482,7 +2636,7 @@ function createLineEngine({
             reportRound: savedReport?.round || null,
             lastAt: screenState.lastAt,
             status: settled.roundOutcome,
-            total: limited.length,
+            total: totalTested,
             passed: settled.freshPassedRows.length,
             pruned: settled.pruned,
             published: screenState.published,
@@ -2491,7 +2645,11 @@ function createLineEngine({
             passedKeys: settled.passedKeys,
           }),
         )
-        scheduler.onSucceeded('screen', intervalMs, screenState.lastAt)
+        scheduler.onSucceeded(
+          'screen',
+          getCurrentScreenIntervalMs(),
+          screenState.lastAt,
+        )
         writeLog(
           'INFO',
           `Built-in screen finished: tested=${rows.length}, passed=${settled.freshPassedRows.length}, pruned=${settled.pruned}, published=${screenState.published}`,
@@ -2502,21 +2660,43 @@ function createLineEngine({
           screenState.passed = 0
           screenState.published = 0
           screenState.passedKeys = []
-          scheduler.onCancelled('screen', intervalMs, finishedAt)
+          scheduler.onCancelled(
+            'screen',
+            getCurrentScreenIntervalMs(),
+            finishedAt,
+          )
         } else {
           screenState.passed = 0
           screenState.published = 0
           screenState.passedKeys = []
           screenState.lastError = err?.message || String(err)
-          scheduler.onFailed('screen', intervalMs, screenState.lastError, finishedAt)
+          scheduler.onFailed(
+            'screen',
+            getCurrentScreenIntervalMs(),
+            screenState.lastError,
+            finishedAt,
+          )
           writeLog('ERROR', `Built-in screen failed: ${screenState.lastError}`)
         }
       } finally {
         try {
           await bench?.dispose()
-        } finally {
-          await entry?.dispose()
+        } catch (disposeErr) {
+          writeLog(
+            'WARN',
+            `Screen bench cleanup failed: ${disposeErr?.message || disposeErr}`,
+          )
         }
+        try {
+          await entry?.dispose()
+        } catch (disposeErr) {
+          writeLog(
+            'WARN',
+            `Screen entry cleanup failed: ${disposeErr?.message || disposeErr}`,
+          )
+        }
+        // C2 · P2-08: Unconditionally release running flag & abort controller
+        // even if temporary bench/entry directory cleanup throws EBUSY.
         screenState.running = false
         screenState.stage = 'idle'
         screenAbort = null

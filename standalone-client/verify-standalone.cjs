@@ -10,6 +10,7 @@ const { getSystemProxy } = require('./runtime/sysproxy.cjs')
 const {
   cleanupCandidateFileWithRetry,
   collectProbeSecrets,
+  createProbeManager,
   readArchiveSnapshot,
   runDualHopProbeProcess,
   sanitizeProbeDiagnostic,
@@ -5932,6 +5933,479 @@ const yaml = require('js-yaml')
       assert.equal(fs.existsSync(path.join(sweepDir, 'runtime-config.candidate.yaml')), true)
       console.log(
         '[PASS] C3 · P2-01/02 (3/3) cleanupCandidateFileWithRetry (transient recovery & bounded failure) and sweepOwnedStaleCandidateFiles (owned-pattern-only sweep) verified.',
+      )
+    }
+
+    // --- Round 20 Codex Batch C Closure Tests (C1, C2, C3) ---
+    // 1. C1 Round 20: Canonical IPv6 host equality + HTTPS-prefixed & label-bound same-name endpoint separation
+    {
+      const v6Short = { name: 'HK-v6-Short', type: 'ss', server: '[2001:db8::1]', port: 443 }
+      const v6Full = { name: 'HK-v6-Full', type: 'ss', server: '2001:0db8:0:0:0:0:0:1', port: 8443 }
+      const v6Other = { name: 'HK-v6-Other', type: 'ss', server: '2001:0db8::2', port: 443 }
+      assert.equal(
+        hostOf(v6Short),
+        hostOf(v6Full),
+        'C1 R20: equivalent IPv6 representations must normalize to the exact same host',
+      )
+      assert.notEqual(hostOf(v6Short), hostOf(v6Other))
+      const afterPrimarySameV6 = [v6Short, v6Full].filter(
+        (f) => hostOf(f) !== hostOf(v6Short),
+      )
+      assert.equal(
+        afterPrimarySameV6.length,
+        0,
+        'C1 R20: equivalent IPv6 must NOT qualify as a second independent host',
+      )
+      const afterPrimaryDistinctV6 = [v6Short, v6Full, v6Other].filter(
+        (f) => hostOf(f) !== hostOf(v6Short),
+      )
+      assert.deepEqual(
+        afterPrimaryDistinctV6.map((f) => f.name),
+        ['HK-v6-Other'],
+      )
+
+      // Same-name `HTTPS | Tokyo` AND no-suffix OpenVPN with stable-labels binding ONLY endpoint F
+      const c1R20Dir = path.join(tmpRoot, 'c1-r20-identity')
+      fs.mkdirSync(path.join(c1R20Dir, 'favorites'), { recursive: true })
+      const httpsFav = {
+        name: 'HTTPS | Tokyo',
+        type: 'http',
+        server: 'fav-https.example.test',
+        port: 443,
+        tls: true,
+      }
+      const httpsActive = {
+        name: 'HTTPS | Tokyo',
+        type: 'http',
+        server: 'active-https.example.test',
+        port: 8443,
+        tls: true,
+      }
+      const ovpnFav = {
+        name: 'Legacy Tokyo OVPN',
+        type: 'openvpn',
+        server: '198.51.100.11',
+        port: 1194,
+        proto: 'tcp',
+      }
+      const ovpnActive = {
+        name: 'Legacy Tokyo OVPN',
+        type: 'openvpn',
+        server: '198.51.100.22',
+        port: 1194,
+        proto: 'tcp',
+      }
+      const r20Labels = {
+        'OVPN TCP 198.51.100.11:1194 AABBCCDD': 'Legacy Tokyo OVPN',
+      }
+      const idHttpsFav = resolveNodeIdentity(httpsFav, r20Labels, qualityLib, composerModC).identity
+      const idHttpsAct = resolveNodeIdentity(httpsActive, r20Labels, qualityLib, composerModC).identity
+      assert.notEqual(
+        idHttpsFav,
+        idHttpsAct,
+        'C1 R20: HTTPS | Tokyo with distinct endpoints must NEVER collide in quality-state identity',
+      )
+      const idOvpnFav = resolveNodeIdentity(ovpnFav, r20Labels, qualityLib, composerModC).identity
+      const idOvpnAct = resolveNodeIdentity(ovpnActive, r20Labels, qualityLib, composerModC).identity
+      assert.equal(idOvpnFav, 'OVPN TCP 198.51.100.11:1194 AABBCCDD')
+      assert.notEqual(
+        idOvpnFav,
+        idOvpnAct,
+        'C1 R20: label-bound OpenVPN endpoint F must NOT absorb same-name different-endpoint A',
+      )
+
+      const r20FavIds = new Set([idHttpsFav, idOvpnFav])
+      syncPatrolQualityState({
+        engineDir: c1R20Dir,
+        nodes: [httpsFav, httpsActive, ovpnFav, ovpnActive],
+        rows: [
+          {
+            key: sha256Text('HTTPS | Tokyo'),
+            endpoint: composerModC.nodeEndpointSignature(httpsFav),
+            state: 'ok',
+            ip: '203.0.113.10',
+            ms: 68,
+          },
+          {
+            key: sha256Text('HTTPS | Tokyo'),
+            endpoint: composerModC.nodeEndpointSignature(httpsActive),
+            state: 'failed',
+          },
+          {
+            key: sha256Text('Legacy Tokyo OVPN'),
+            endpoint: composerModC.nodeEndpointSignature(ovpnFav),
+            state: 'ok',
+            ip: '203.0.113.20',
+            ms: 74,
+          },
+          {
+            key: sha256Text('Legacy Tokyo OVPN'),
+            endpoint: composerModC.nodeEndpointSignature(ovpnActive),
+            state: 'failed',
+          },
+        ],
+        labels: r20Labels,
+        favoriteIds: r20FavIds,
+        now: 1_771_000_000_000,
+        qualityLib,
+        composerLib: composerModC,
+      })
+      const qR20 = readQualityState(c1R20Dir)
+      assert.equal(Object.keys(qR20.entries).length, 4)
+      assert.equal(qR20.entries[idHttpsFav].liveStatus, 'online')
+      assert.equal(qR20.entries[idHttpsFav].favorite, true)
+      assert.equal(qR20.entries[idHttpsAct].liveStatus, 'offline')
+      assert.equal(qR20.entries[idHttpsAct].favorite, false)
+      assert.equal(qR20.entries[idOvpnFav].liveStatus, 'online')
+      assert.equal(qR20.entries[idOvpnFav].favorite, true)
+      assert.equal(qR20.entries[idOvpnAct].liveStatus, 'offline')
+      assert.equal(qR20.entries[idOvpnAct].favorite, false)
+      console.log(
+        '[PASS] C1 · P1-09 (Round 20) canonical IPv6 host equality + HTTPS-prefixed & label-bound same-name endpoint identity separation verified.',
+      )
+    }
+
+    // 2. C2 Round 20: Gated publish-queue cancellation (stopScreen / dispose / normal), mid-run interval edits, and busy bench.dispose() release
+    {
+      const c2R20Dir = path.join(tmpRoot, 'c2-r20-publish-cancel')
+      fs.mkdirSync(path.join(c2R20Dir, 'profiles'), { recursive: true })
+      fs.mkdirSync(path.join(c2R20Dir, 'favorites'), { recursive: true })
+      const candId = 'OVPN TCP 198.51.140.1:1194 C2200001'
+      const candFile = '198.51.140.1-1194-tcp-client-c220000100000000.ovpn'
+      const candFullPath = path.join(c2R20Dir, 'profiles', candFile)
+      fs.writeFileSync(
+        candFullPath,
+        fakeOvpn
+          .replace('proto tcp', 'proto tcp-client')
+          .replace('198.51.100.42', '198.51.140.1'),
+        'utf8',
+      )
+      const candNode = {
+        name: candId,
+        type: 'openvpn',
+        server: '198.51.140.1',
+        port: 1194,
+        proto: 'tcp',
+      }
+
+      let nowR20 = 1_772_000_000_000
+      let reloadCount = 0
+      let gatePromise = null
+      let releaseGate = null
+      const armGate = () => {
+        gatePromise = new Promise((resolve) => {
+          releaseGate = resolve
+        })
+      }
+      const makeR20Pub = () =>
+        createProfilePublisher({
+          engineDir: c2R20Dir,
+          composerLib: composerModC,
+          getCurrentUid: () => 'p-r20',
+          readBaseProfileYaml: () => 'proxies: []\n',
+          getProtectedActiveNodeNames: async () => [],
+          reloadCoreConfig: async () => {
+            reloadCount++
+          },
+          runSerialized: async (fn) => {
+            if (gatePromise) await gatePromise
+            return fn()
+          },
+        })
+      const r20Pub = makeR20Pub()
+
+      let disposeShouldThrow = false
+      const makeR20Engine = () =>
+        createLineEngine({
+          mihomoBin: 'mihomo',
+          coreHome: path.join(c2R20Dir, 'core'),
+          engineDir: c2R20Dir,
+          composerLib: composerModC,
+          qualityLib,
+          nowFn: () => nowR20,
+          autoSchedule: false,
+          getActiveConfig: () => ({
+            proxies: [
+              { name: 'HK-01', type: 'ss', server: 'hk-r20.example.test', port: 443 },
+            ],
+            'proxy-groups': [{ name: 'Proxy', type: 'select', proxies: ['HK-01'] }],
+            rules: ['MATCH,Proxy'],
+          }),
+          getRoleContext: () => ({
+            attachedExitNames: [],
+            confirmedFrontNames: ['HK-01'],
+          }),
+          capturePublishBaseline: () => r20Pub.captureBaseline(),
+          verifyPublishBaseline: (b) => r20Pub.verifyBaseline(b),
+          getReferencedCandidateFiles: () => r20Pub.getReferencedCandidateFiles(),
+          onPublishExits: (payload) => r20Pub.publishOverlay(payload),
+          _screenProbe: async () => ({
+            total: 1,
+            byProfileId: new Map([[candId, { node: candNode, fullPath: candFullPath }]]),
+            rows: [
+              {
+                Profile: candId,
+                Status: 'Passed',
+                ExitIP: '203.0.113.140',
+                FraudScore: 1,
+                Residential: true,
+                Mbps: 65,
+                DelayMs: 75,
+                Country: 'JP',
+                Region: 'Tokyo',
+                City: 'Minato',
+                CheckedAt: new Date(nowR20).toISOString(),
+              },
+            ],
+            bench: {
+              dispose: async () => {
+                if (disposeShouldThrow) throw new Error('EBUSY: temp bench dir locked')
+              },
+            },
+            entry: { dispose: async () => {} },
+          }),
+        })
+
+      const flush = async () => {
+        for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r))
+      }
+
+      // (a) stopScreen while queued in runSerialized -> 0 reloads, 0 overlay, 0 favorites, cancelled!
+      const engA = makeR20Engine()
+      engA.updateConditions({
+        favoriteMode: 'auto',
+        publishMode: 'combined',
+        patrolIntervalMinutes: 0,
+        screenIntervalHours: 2,
+      })
+      armGate()
+      await engA.startScreen()
+      await flush()
+      assert.equal(engA.getStatus().screen.stage, 'publishing')
+      assert.equal(reloadCount, 0)
+      engA.stopScreen()
+      releaseGate()
+      gatePromise = null
+      await flush()
+      assert.equal(reloadCount, 0, 'C2 R20: stopScreen while queued must cause ZERO Mihomo reloads')
+      assert.equal(r20Pub.getRefsForProfile('p-r20').length, 0)
+      assert.equal(makeR20Pub().getRefsForProfile('p-r20').length, 0)
+      assert.equal(fs.readdirSync(path.join(c2R20Dir, 'favorites')).length, 0)
+      assert.equal(engA.getStatus().screen.lastOutcome, 'cancelled')
+      assert.equal(engA.getStatus().screen.lastSuccessAt, null)
+      assert.equal(engA.getStatus().screen.running, false)
+
+      // (b) dispose while queued in runSerialized -> 0 reloads, 0 overlay, cancelled!
+      armGate()
+      await engA.startScreen()
+      await flush()
+      assert.equal(engA.getStatus().screen.stage, 'publishing')
+      engA.dispose()
+      releaseGate()
+      gatePromise = null
+      await flush()
+      assert.equal(reloadCount, 0, 'C2 R20: dispose while queued must cause ZERO Mihomo reloads')
+      assert.equal(makeR20Pub().getRefsForProfile('p-r20').length, 0)
+      assert.equal(engA.getStatus().screen.lastOutcome, 'cancelled')
+      assert.equal(engA.getStatus().screen.running, false)
+
+      // (c) Normal uncancelled run + mid-run interval change (2h -> 7h) + bench.dispose() throws EBUSY
+      const engB = makeR20Engine()
+      disposeShouldThrow = true
+      armGate()
+      await engB.startScreen()
+      await flush()
+      assert.equal(engB.getStatus().screen.stage, 'publishing')
+      // Change screenIntervalHours from 2h -> 7h while running!
+      engB.updateConditions({ screenIntervalHours: 7 })
+      releaseGate()
+      gatePromise = null
+      await flush()
+      assert.equal(reloadCount, 1, 'C2 R20: uncancelled run must reload once')
+      assert.equal(makeR20Pub().getRefsForProfile('p-r20').length, 1)
+      const stB = engB.getStatus().screen
+      assert.equal(stB.lastOutcome, 'succeeded')
+      assert.equal(stB.running, false, 'C2 R20: EBUSY bench.dispose() must NEVER leave engine stuck running')
+      assert.equal(stB.stage, 'idle')
+      assert.equal(
+        stB.nextAutoRunAt,
+        nowR20 + 7 * 3600_000,
+        'C2 R20: mid-run 2h->7h interval change must NOT be overwritten by stale 2h snapshot',
+      )
+      // Old 2h mark must NOT trigger; new 7h mark triggers once!
+      nowR20 += 2 * 3600_000
+      assert.equal(engB.runScheduledTick().triggered, null)
+      nowR20 += 5 * 3600_000
+      disposeShouldThrow = false
+      assert.equal(engB.runScheduledTick().triggered, 'screen')
+      await flush()
+      assert.equal(engB.getStatus().screen.running, false)
+
+      // Mid-run patrol interval edit (30m -> 120m, and 120m -> 0 disables completely)
+      let releasePatrolR20 = null
+      const engPat = createLineEngine({
+        mihomoBin: 'mihomo',
+        coreHome: path.join(c2R20Dir, 'core'),
+        engineDir: path.join(c2R20Dir, 'patrol-mid-edit'),
+        composerLib: composerModC,
+        qualityLib,
+        nowFn: () => nowR20,
+        autoSchedule: false,
+        getActiveConfig: () => ({
+          proxies: [
+            { name: 'HK-01', type: 'ss', server: 'hk-r20.example.test', port: 443 },
+            { name: 'Exit-1', type: 'http', server: 'exit-r20.example.test', port: 443, tls: true },
+          ],
+          'proxy-groups': [{ name: 'Proxy', type: 'select', proxies: ['HK-01', 'Exit-1'] }],
+          rules: ['MATCH,Proxy'],
+        }),
+        getRoleContext: () => ({
+          attachedExitNames: ['Exit-1'],
+          confirmedFrontNames: ['HK-01'],
+        }),
+        _patrolRunner: async () => {
+          await new Promise((resolve) => {
+            releasePatrolR20 = resolve
+          })
+        },
+      })
+      try {
+        engPat.updateConditions({ patrolIntervalMinutes: 30, screenIntervalHours: 0 })
+        await engPat.startPatrol()
+        engPat.updateConditions({ patrolIntervalMinutes: 120 })
+        releasePatrolR20()
+        await flush()
+        assert.equal(engPat.getStatus().patrol.nextAutoRunAt, nowR20 + 120 * 60_000)
+        // Old 30m point does not fire
+        nowR20 += 30 * 60_000
+        assert.equal(engPat.runScheduledTick().triggered, null)
+        // Setting interval to 0 mid-run clears nextAutoRunAt on completion
+        await engPat.startPatrol()
+        engPat.updateConditions({ patrolIntervalMinutes: 0 })
+        releasePatrolR20()
+        await flush()
+        assert.equal(engPat.getStatus().patrol.nextAutoRunAt, null)
+        nowR20 += 24 * 3600_000
+        assert.equal(engPat.runScheduledTick().triggered, null)
+      } finally {
+        engPat.dispose()
+        engB.dispose()
+      }
+      console.log(
+        '[PASS] C2 · P2-08 (Round 20) gated publish-queue stop/dispose 0-reload cancellation, mid-run interval edits (2h->7h, 30m->120m->0), and EBUSY bench.dispose() release verified.',
+      )
+    }
+
+    // 3. C3 Round 20: Truncation-boundary redaction (zero partial prefix leak), shutdown() waits for close + rmdir, helper-copy failure cleans probeDir
+    {
+      const boundarySecret = 'SYNTHETIC_BOUNDARY_SECRET_TOKEN_XYZ987'
+      const unusedPortR20 = await new Promise((resolve, reject) => {
+        const s = netMod.createServer()
+        s.once('error', reject)
+        s.listen(0, '127.0.0.1', () => {
+          const p = s.address().port
+          s.close(() => resolve(p))
+        })
+      })
+
+      // (a) Secret straddling the 4096-byte capture boundary in a REAL Node child process
+      const bDir = fs.mkdtempSync(path.join(tmpRoot, 'c3-r20-boundary-'))
+      const bLogs = []
+      const bRes = await runDualHopProbeProcess({
+        binary: process.execPath,
+        args: [
+          '-e',
+          `process.stderr.write('err host.example.test ' + 'a '.repeat(2028) + '${boundarySecret}' + ' tail\\n'); process.exit(5);`,
+        ],
+        probeDir: bDir,
+        probeCfg: {},
+        ports: [unusedPortR20],
+        secrets: [boundarySecret],
+        timeoutMs: 5000,
+        portWaitMs: 3000,
+        writeLog: (_lvl, msg) => bLogs.push(msg),
+      })
+      assert.equal(bRes.ok, false)
+      assert.equal(fs.existsSync(bDir), false)
+      assert.equal(
+        bRes.redactedStderr.includes(boundarySecret.slice(0, 10)),
+        false,
+        'C3 R20: secret split across capture boundary must NOT leak prefix characters',
+      )
+      assert.equal(
+        bLogs.some((m) => m.includes('SYNTHETIC_BOUNDARY')),
+        false,
+        'C3 R20: warning log must NOT contain boundary-split secret prefix',
+      )
+
+      // (b) createProbeManager.shutdown() waits until child close AND probeDir deletion finish!
+      const createdDirs = []
+      const pm = createProbeManager({
+        binary: process.execPath,
+        coreHome: path.join(tmpRoot, 'c3-r20-empty-home'),
+        mkdtempFn: () => {
+          const d = fs.mkdtempSync(path.join(tmpRoot, 'c3-r20-pm-'))
+          createdDirs.push(d)
+          return d
+        },
+      })
+      const gen1 = pm.beginGeneration()
+      const probePromise = pm.execute({
+        gen: gen1,
+        args: ['-e', 'setInterval(() => {}, 1000);'],
+        probeCfg: {},
+        ports: [unusedPortR20],
+        authHeader: '',
+        secrets: [],
+      })
+      // Let child actually spawn before shutdown
+      await new Promise((r) => setTimeout(r, 150))
+      assert.equal(createdDirs.length, 1)
+      assert.equal(fs.existsSync(createdDirs[0]), true)
+      await pm.shutdown()
+      // Right when shutdown() resolves, child MUST be closed & probeDir MUST already be gone!
+      assert.equal(
+        fs.existsSync(createdDirs[0]),
+        false,
+        'C3 R20: shutdown() must not return before probeDir is removed',
+      )
+      assert.equal(pm.getActiveCount(), 0)
+      assert.equal(pm.beginGeneration(), null, 'C3 R20: post-shutdown beginGeneration must be blocked')
+      await probePromise
+
+      // (c) Helper-file copy failure STILL deletes newly created probeDir!
+      const copyFailDirs = []
+      const pmCopyFail = createProbeManager({
+        binary: process.execPath,
+        coreHome: path.join(tmpRoot, 'c3-r20-empty-home'),
+        mkdtempFn: () => {
+          const d = fs.mkdtempSync(path.join(tmpRoot, 'c3-r20-copyfail-'))
+          copyFailDirs.push(d)
+          return d
+        },
+        copyHelperFilesFn: () => {
+          throw new Error('EACCES: simulated geoip copy failure')
+        },
+      })
+      const genCopy = pmCopyFail.beginGeneration()
+      await assert.rejects(
+        pmCopyFail.execute({
+          gen: genCopy,
+          probeCfg: {},
+          ports: [unusedPortR20],
+          authHeader: '',
+          secrets: [],
+        }),
+        /EACCES/,
+      )
+      assert.equal(copyFailDirs.length, 1)
+      assert.equal(
+        fs.existsSync(copyFailDirs[0]),
+        false,
+        'C3 R20: helper-file copy failure must still remove probeDir',
+      )
+      console.log(
+        '[PASS] C3 · P2-01/02 (Round 20) boundary-split secret redaction, shutdown() waiting for child close + probeDir cleanup, and helper-copy failure cleanup verified.',
       )
     }
 
