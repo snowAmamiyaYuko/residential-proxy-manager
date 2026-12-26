@@ -237,6 +237,284 @@ function applyRuntimeOverrides(
   return cfg
 }
 
+const PROBE_STDERR_LIMIT_BYTES = 512
+const PROBE_TOTAL_TIMEOUT_MS = 21_000
+const PROBE_PORT_WAIT_MS = 4_000
+const PROBE_REAP_TIMEOUT_MS = 2_000
+const OWNED_CANDIDATE_FILE_RE = /^runtime-config\.candidate\.(\d+)\.(\d+)\.yaml$/
+
+const PROBE_SECRET_FIELDS = new Set([
+  'password',
+  'uuid',
+  'token',
+  'auth',
+  'auth-str',
+  'username',
+  'private-key',
+  'key',
+  'cert',
+  'ca',
+  'tls-crypt',
+  'tls-auth',
+  'psk',
+  'short-id',
+  'public-key',
+  'obfs-password',
+  'encryption',
+])
+
+function collectProbeSecrets(proxies, extraSecrets = []) {
+  const seen = new Set()
+  const add = (val) => {
+    if (typeof val !== 'string') return
+    const trimmed = val.trim()
+    if (trimmed.length >= 3) seen.add(trimmed)
+  }
+  for (const s of extraSecrets) add(s)
+  const walk = (obj) => {
+    if (!obj || typeof obj !== 'object') return
+    if (Array.isArray(obj)) {
+      for (const item of obj) walk(item)
+      return
+    }
+    for (const [k, v] of Object.entries(obj)) {
+      if (PROBE_SECRET_FIELDS.has(k.toLowerCase())) {
+        add(v)
+      } else if (v && typeof v === 'object') {
+        walk(v)
+      }
+    }
+  }
+  walk(proxies)
+  return [...seen].sort((a, b) => b.length - a.length)
+}
+
+function sanitizeProbeDiagnostic(raw, secrets = []) {
+  let text = String(raw || '')
+  for (const secret of secrets) {
+    if (secret) text = text.split(secret).join('[redacted]')
+  }
+  text = text.replace(/:\/\/[^/\s?#'"]+@/g, '://[redacted]@')
+  text = text.replace(
+    /([?&\s;,'"(](?:token|password|pass|pwd|key|secret|auth|apikey|api_key)=)([^&#\s,'")]+)/gi,
+    '$1[redacted]',
+  )
+  text = text.replace(/[\x00-\x09\x0b-\x1f\x7f]/g, ' ').trim()
+  return text.length > PROBE_STDERR_LIMIT_BYTES
+    ? text.slice(0, PROBE_STDERR_LIMIT_BYTES)
+    : text
+}
+
+function cleanupCandidateFileWithRetry(
+  filePath,
+  removeFn = (p) => fs.rmSync(p, { force: true }),
+  { maxAttempts = 3 } = {},
+) {
+  let lastErr = null
+  const attempts = Math.max(1, Number(maxAttempts) || 1)
+  for (let i = 0; i < attempts; i++) {
+    try {
+      removeFn(filePath)
+      return { ok: true, attempts: i + 1 }
+    } catch (err) {
+      lastErr = err
+    }
+  }
+  return { ok: false, attempts, error: lastErr }
+}
+
+function sweepOwnedStaleCandidateFiles(coreHomeDir, writeLog) {
+  const removed = []
+  if (!coreHomeDir || !fs.existsSync(coreHomeDir)) return removed
+  try {
+    for (const entry of fs.readdirSync(coreHomeDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !OWNED_CANDIDATE_FILE_RE.test(entry.name)) {
+        continue
+      }
+      const target = path.join(coreHomeDir, entry.name)
+      const res = cleanupCandidateFileWithRetry(target)
+      if (res.ok) {
+        removed.push(entry.name)
+      } else {
+        writeLog?.(
+          'WARN',
+          `Failed to sweep stale candidate file ${entry.name}: ${res.error?.message || res.error}`,
+        )
+      }
+    }
+  } catch {}
+  return removed
+}
+
+async function runDualHopProbeProcess({
+  binary,
+  args = null,
+  probeDir,
+  probeCfg,
+  ports = [],
+  authHeader = '',
+  secrets = [],
+  isCancelled = () => false,
+  onChild = () => {},
+  queryIpFn = queryPublicIpThroughProbe,
+  timeoutMs = PROBE_TOTAL_TIMEOUT_MS,
+  portWaitMs = PROBE_PORT_WAIT_MS,
+  writeLog = () => {},
+}) {
+  const startedAt = Date.now()
+  let stage = 'spawn'
+  let child = null
+  let stderrKept = ''
+  let stderrBytes = 0
+  let totalTimer = null
+  let timedOut = false
+
+  let stderrDone = Promise.resolve()
+  let childClosed = Promise.resolve()
+
+  try {
+    const spawnArgs = Array.isArray(args) ? args : ['-d', probeDir, '-f', '-']
+    child = spawn(binary, spawnArgs, {
+      windowsHide: true,
+      stdio: ['pipe', 'ignore', 'pipe'],
+    })
+    childClosed = once(child, 'close').catch(() => {})
+    onChild(child)
+
+    // Drain stderr concurrently and cap retained bytes so chatty child output
+    // never fills the OS pipe buffer and deadlocks the probe (C3 · P2-01/02).
+    if (child.stderr) {
+      stderrDone = new Promise((resolve) => {
+        child.stderr.on('data', (chunk) => {
+          if (stderrBytes >= PROBE_STDERR_LIMIT_BYTES) return
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          const take = Math.min(buf.length, PROBE_STDERR_LIMIT_BYTES - stderrBytes)
+          stderrKept += buf.subarray(0, take).toString('utf8')
+          stderrBytes += take
+        })
+        child.stderr.once('end', resolve)
+        child.stderr.once('close', resolve)
+        child.stderr.on('error', resolve)
+      })
+    }
+
+    const runWork = async () => {
+      stage = 'stdin'
+      if (child.stdin) {
+        child.stdin.on('error', () => {})
+        child.stdin.end(
+          typeof probeCfg === 'string' ? probeCfg : JSON.stringify(probeCfg),
+        )
+      }
+
+      stage = 'wait_ports'
+      const deadline = Date.now() + portWaitMs
+      for (const port of ports) {
+        let ready = false
+        while (Date.now() < deadline) {
+          if (isCancelled() || timedOut) {
+            stage = timedOut ? 'timeout' : 'cancelled'
+            return []
+          }
+          if (child.exitCode !== null) {
+            throw new Error(`Probe core stopped (code=${child.exitCode})`)
+          }
+          const sock = net.connect(port, '127.0.0.1')
+          try {
+            await once(sock, 'connect')
+            sock.destroy()
+            ready = true
+            break
+          } catch {
+            sock.destroy()
+            await sleep(80)
+          }
+        }
+        if (!ready) {
+          throw new Error('Probe listener not ready')
+        }
+      }
+
+      if (isCancelled() || timedOut) {
+        stage = timedOut ? 'timeout' : 'cancelled'
+        return []
+      }
+      stage = 'query_ip'
+      const results = await Promise.all(
+        ports.map((p) => queryIpFn(p, authHeader)),
+      )
+      stage = 'ok'
+      return isCancelled() || timedOut ? [] : results
+    }
+
+    const timeoutPromise = new Promise((_, reject) => {
+      totalTimer = setTimeout(() => {
+        timedOut = true
+        stage = 'timeout'
+        reject(new Error('Probe timeout'))
+      }, timeoutMs)
+    })
+
+    const workPromise = runWork()
+    workPromise.catch(() => {})
+    const results = await Promise.race([workPromise, timeoutPromise])
+    return {
+      ok: true,
+      stage,
+      results,
+      elapsedMs: Date.now() - startedAt,
+      redactedStderr: sanitizeProbeDiagnostic(stderrKept, secrets),
+    }
+  } catch (err) {
+    if (child && child.exitCode === null) {
+      try {
+        child.kill()
+      } catch {}
+    }
+    await Promise.race([
+      Promise.all([childClosed, stderrDone]),
+      sleep(Math.min(250, PROBE_REAP_TIMEOUT_MS)),
+    ])
+    const redactedStderr = sanitizeProbeDiagnostic(stderrKept, secrets)
+    const elapsedMs = Date.now() - startedAt
+    const safeErr = sanitizeProbeDiagnostic(err?.message || String(err), secrets)
+    if (!isCancelled()) {
+      writeLog(
+        'WARN',
+        `Dual-hop probe failed: stage=${stage}, exitCode=${child?.exitCode ?? 'null'}, elapsedMs=${elapsedMs}, error=${safeErr}${redactedStderr ? `, stderr=${redactedStderr}` : ''}`,
+      )
+    }
+    return {
+      ok: false,
+      stage,
+      results: [],
+      error: safeErr,
+      exitCode: child?.exitCode ?? null,
+      elapsedMs,
+      redactedStderr,
+    }
+  } finally {
+    if (totalTimer) clearTimeout(totalTimer)
+    if (child && child.exitCode === null) {
+      try {
+        child.kill()
+      } catch {}
+    }
+    await Promise.race([childClosed, sleep(PROBE_REAP_TIMEOUT_MS)])
+    onChild(null)
+    if (probeDir) {
+      try {
+        fs.rmSync(probeDir, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 50,
+        })
+      } catch {}
+    }
+  }
+}
+
 async function queryPublicIpThroughProbe(proxyPort, authHeader) {
   // Unified exit IP lookup via ip-api.com (free JSON endpoint requires HTTP;
   // HTTPS returns 403 SSL unavailable on free tier).
@@ -624,6 +902,7 @@ async function startDesktopClient(options = {}) {
   const profilesDir = path.join(stateDir, 'profiles')
   fs.mkdirSync(coreHome, { recursive: true })
   fs.mkdirSync(profilesDir, { recursive: true })
+  sweepOwnedStaleCandidateFiles(coreHome)
 
   const logFile = path.join(stateDir, 'launcher.log')
   function writeLauncherLog(level, message) {
@@ -1369,14 +1648,17 @@ async function startDesktopClient(options = {}) {
       }
       throw err
     } finally {
-      // R-P0-03 + R-P1-02: Never let temporary candidate cleanup turn a succeeded
-      // reload into a failure or mask an earlier error / rollbackFailed marker.
-      try {
-        removeCandidateFile(candidatePath)
-      } catch (cleanErr) {
+      // R-P0-03 + R-P1-02 + C3: Retry transient locks when removing temporary
+      // candidate file without failing a succeeded reload or masking rollback markers.
+      const cleanRes = cleanupCandidateFileWithRetry(
+        candidatePath,
+        removeCandidateFile,
+        { maxAttempts: 3 },
+      )
+      if (!cleanRes.ok) {
         writeLauncherLog(
           'WARN',
-          `Failed to remove temporary candidate config ${path.basename(candidatePath)}: ${cleanErr?.message || cleanErr}`,
+          `Failed to remove temporary candidate config ${path.basename(candidatePath)} after ${cleanRes.attempts} attempt(s): ${cleanRes.error?.message || cleanRes.error}`,
         )
       }
     }
@@ -1483,39 +1765,24 @@ async function startDesktopClient(options = {}) {
       if (fs.existsSync(s)) fs.copyFileSync(s, path.join(probeDir, f))
     }
 
-    const child = spawn(opts.mihomo, ['-d', probeDir, '-f', '-'], {
-      windowsHide: true,
-      stdio: ['pipe', 'ignore', 'pipe'],
-    })
-    activeProbeChild = child
-    child.stdin.end(JSON.stringify(probeCfg))
-
-    try {
-      for (let i = 0; i < 45; i++) {
-        if (gen !== probeGeneration) return []
-        const sock = net.connect(ports[0], '127.0.0.1')
-        try {
-          await once(sock, 'connect')
-          sock.destroy()
-          break
-        } catch {
-          sock.destroy()
-          await sleep(80)
+    const secrets = collectProbeSecrets(probeProxies, [password, authHeader])
+    const runRes = await runDualHopProbeProcess({
+      binary: opts.mihomo,
+      probeDir,
+      probeCfg,
+      ports,
+      authHeader,
+      secrets,
+      isCancelled: () => gen !== probeGeneration,
+      onChild: (c) => {
+        if (c) activeProbeChild = c
+        else if (activeProbeChild && activeProbeChild.exitCode !== null) {
+          activeProbeChild = null
         }
-      }
-      if (gen !== probeGeneration) return []
-      const results = await Promise.all(
-        ports.map((p) => queryPublicIpThroughProbe(p, authHeader)),
-      )
-      return gen === probeGeneration ? results : []
-    } finally {
-      if (child.exitCode === null) {
-        child.kill()
-        await once(child, 'close').catch(() => {})
-      }
-      if (activeProbeChild === child) activeProbeChild = null
-      fs.rmSync(probeDir, { recursive: true, force: true, maxRetries: 3 })
-    }
+      },
+      writeLog: writeLauncherLog,
+    })
+    return runRes.ok && gen === probeGeneration ? runRes.results : []
   }
 
   function applySysProxyToggle(enable) {
@@ -2898,4 +3165,12 @@ if (require.main === module) {
     })
 }
 
-module.exports = { startDesktopClient, readArchiveSnapshot }
+module.exports = {
+  startDesktopClient,
+  readArchiveSnapshot,
+  collectProbeSecrets,
+  sanitizeProbeDiagnostic,
+  cleanupCandidateFileWithRetry,
+  sweepOwnedStaleCandidateFiles,
+  runDualHopProbeProcess,
+}

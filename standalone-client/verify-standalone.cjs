@@ -8,8 +8,13 @@ const path = require('node:path')
 
 const { getSystemProxy } = require('./runtime/sysproxy.cjs')
 const {
+  cleanupCandidateFileWithRetry,
+  collectProbeSecrets,
   readArchiveSnapshot,
+  runDualHopProbeProcess,
+  sanitizeProbeDiagnostic,
   startDesktopClient,
+  sweepOwnedStaleCandidateFiles,
 } = require('./runtime/desktop-client.cjs')
 const { loadTrustedFileProviders } = require('./runtime/provider-loader.cjs')
 const { sanitizeRuntimeConfigForClient } = require('./runtime/session-auth.cjs')
@@ -22,12 +27,17 @@ const {
   buildEnginePublishPlan,
   combinePatrolObservation,
   createLineEngine,
+  createTaskScheduler,
+  hostOf,
+  orderFrontCandidatesByHost,
+  patrolResultKey,
   planScreeningCandidates,
   readExcludedFavoriteKeysForEngine,
   readExcludedIdentitiesForEngine,
   readQualityState,
   resolveNodeIdentity,
   screenCandidateWithDeps,
+  selectLiveEntryWithDeps,
   settleScreeningRound,
   syncPatrolQualityState,
   syncScreeningQualityState,
@@ -5256,6 +5266,674 @@ const yaml = require('js-yaml')
     console.log(
       '[PASS] B3 · P1-05 (Round 17) live Mihomo Alpha/Beta & 默认分流 active MATCH path tracking + explicit parent enable verified.',
     )
+
+    // =========================================================================
+    // Batch C (C1 · P1-09, C2 · P2-08, C3 · P2-01/02) Verification Suite
+    // =========================================================================
+    const netMod = require('node:net')
+    const composerModC = await import(
+      pathToFileURL(
+        path.resolve(__dirname, '..', 'src', 'services', 'profile-composer.ts'),
+      ).href
+    )
+
+    // --- C1 · P1-09 (1/3): Front ordering, non-regional retention, host normalization ---
+    {
+      const hk1 = { name: 'HK-01', type: 'ss', server: 'HK.Example.Test.', port: 443 }
+      const hk1SameHost = { name: 'HK-02', type: 'ss', server: 'hk.example.test', port: 8443 }
+      const sg1 = { name: 'SG-01', type: 'ss', server: 'sg.example.test', port: 443 }
+      const v6a = { name: 'HK-v6-A', type: 'ss', server: '[2001:db8::1]', port: 443 }
+      const v6b = { name: 'HK-v6-B', type: 'ss', server: '2001:DB8::1.', port: 8443 }
+
+      assert.equal(hostOf(hk1), 'hk.example.test')
+      assert.equal(hostOf(hk1), hostOf(hk1SameHost))
+      assert.equal(hostOf(v6a), '2001:db8::1')
+      assert.equal(hostOf(v6a), hostOf(v6b))
+
+      // 1 HK + 1 SG: SG MUST be retained after HK so cross-host secondary patrol works!
+      const orderedHkSg = orderFrontCandidatesByHost([sg1, hk1], composerModC)
+      assert.deepEqual(
+        orderedHkSg.map((f) => f.name),
+        ['HK-01', 'SG-01'],
+        'C1: HK front must come first while non-regional SG front is retained for secondary patrol',
+      )
+
+      // 10 fronts on Host A + 1 on Host B: Host B interleaved to position #2!
+      const tenHostA = Array.from({ length: 10 }, (_, idx) => ({
+        name: `HK-A-${idx + 1}`,
+        type: 'ss',
+        server: idx % 2 === 0 ? 'host-a.example.test' : 'HOST-A.example.test.',
+        port: 10000 + idx,
+      }))
+      const oneHostB = {
+        name: 'HK-B-1',
+        type: 'ss',
+        server: 'host-b.example.test',
+        port: 443,
+      }
+      const interleaved = orderFrontCandidatesByHost(
+        [...tenHostA, oneHostB],
+        composerModC,
+      )
+      assert.equal(interleaved.length, 11)
+      assert.equal(interleaved[0].name, 'HK-A-1')
+      assert.equal(interleaved[1].name, 'HK-B-1')
+      // Cross-host filter after primary=HK-A-1 must exclude all same-host A variants and keep Host B
+      const secondaryPool = interleaved.filter((f) => hostOf(f) !== hostOf(interleaved[0]))
+      assert.deepEqual(secondaryPool.map((f) => f.name), ['HK-B-1'])
+      console.log(
+        '[PASS] C1 · P1-09 (1/3) orderFrontCandidatesByHost & normalized hostOf (HK+SG retention, 10xA+1xB round-robin interleaving, IPv6/case/dot normalization) verified.',
+      )
+    }
+
+    // --- C1 · P1-09 (2/3): selectLiveEntryWithDeps batched fallback past index 8 + abort ---
+    {
+      const twelveFronts = Array.from({ length: 12 }, (_, idx) => ({
+        name: `Front-${idx + 1}`,
+        type: 'ss',
+        server: `h${idx + 1}.example.test`,
+        port: 443,
+      }))
+      const attempted = []
+      const disposed = []
+      const selected = await selectLiveEntryWithDeps(
+        twelveFronts,
+        new AbortController().signal,
+        {
+          batchSize: 8,
+          maxAttempts: 24,
+          startEntryFn: async (front) => {
+            attempted.push(front.name)
+            return {
+              front,
+              port: 18000,
+              host: hostOf(front),
+              dispose: async () => disposed.push(front.name),
+            }
+          },
+          checkIpFn: async () => {
+            if (attempted.length < 9) {
+              throw new Error(`simulated failure #${attempted.length}`)
+            }
+            return '198.51.100.9'
+          },
+        },
+      )
+      assert.equal(selected.front.name, 'Front-9', 'C1: must reach 9th front when 1..8 fail')
+      assert.equal(attempted.length, 9)
+      assert.equal(disposed.length, 8, 'C1: all 8 failed entries must be disposed')
+
+      // Abort mid-selection disposes active entry and stops immediately
+      const ac = new AbortController()
+      const abortDisposed = []
+      let abortAttempts = 0
+      await assert.rejects(
+        selectLiveEntryWithDeps(twelveFronts, ac.signal, {
+          batchSize: 8,
+          maxAttempts: 24,
+          startEntryFn: async (front) => {
+            abortAttempts++
+            return {
+              front,
+              port: 18001,
+              host: hostOf(front),
+              dispose: async () => abortDisposed.push(front.name),
+            }
+          },
+          checkIpFn: async () => {
+            ac.abort(new Error('cancelled-by-test'))
+            throw new Error('aborted')
+          },
+        }),
+      )
+      assert.equal(abortAttempts, 1, 'C1: abort must stop without trying next front')
+      assert.deepEqual(abortDisposed, ['Front-1'])
+      console.log(
+        '[PASS] C1 · P1-09 (2/3) selectLiveEntryWithDeps batched fallback past index 8 (9th front succeeds, failed entries disposed, abort halts immediately) verified.',
+      )
+    }
+
+    // --- C1 · P1-09 (3/3): Dual-front matrix + Codex R16 same-name different-endpoint patrol attribution ---
+    {
+      const nSample = { name: 'Tokyo', type: 'http', server: 'ep1.example.test', port: 443, tls: true }
+      assert.equal(combinePatrolObservation(nSample, { missed: true }, null).state, 'pending')
+      assert.equal(combinePatrolObservation(nSample, { missed: true }, { unknown: true }).state, 'pending')
+      assert.equal(combinePatrolObservation(nSample, { unknown: true }, { unknown: true }).state, 'unknown')
+      assert.equal(combinePatrolObservation(nSample, { reachable: true }, { missed: true }).state, 'noIp')
+      assert.equal(combinePatrolObservation(nSample, { missed: true }, { ip: '203.0.113.55', ms: 72 }).state, 'recovered')
+      assert.equal(combinePatrolObservation(nSample, { missed: true }, { missed: true }).state, 'failed')
+
+      const c1Dir = path.join(tmpRoot, 'c1-same-name-patrol')
+      fs.mkdirSync(path.join(c1Dir, 'favorites'), { recursive: true })
+      const favTokyo = {
+        name: 'Tokyo',
+        type: 'http',
+        server: 'fav-tokyo.example.test',
+        port: 443,
+        tls: true,
+      }
+      const activeTokyo = {
+        name: 'Tokyo',
+        type: 'http',
+        server: 'active-tokyo.example.test',
+        port: 8443,
+        tls: true,
+      }
+      fs.writeFileSync(
+        path.join(c1Dir, 'favorites', `${sha256Text(favTokyo.name)}.json`),
+        JSON.stringify(favTokyo, null, 2),
+        'utf8',
+      )
+      const c1Engine = createLineEngine({
+        mihomoBin: 'mihomo',
+        coreHome: path.join(c1Dir, 'core'),
+        engineDir: c1Dir,
+        composerLib: composerModC,
+        qualityLib,
+        autoSchedule: false,
+        getActiveConfig: () => ({
+          proxies: [
+            { name: 'HK-01', type: 'ss', server: 'hk.example.test', port: 443 },
+            activeTokyo,
+          ],
+          'proxy-groups': [{ name: 'Proxy', type: 'select', proxies: ['HK-01', 'Tokyo'] }],
+          rules: ['MATCH,Proxy'],
+        }),
+        getRoleContext: () => ({
+          attachedExitNames: ['Tokyo'],
+          confirmedFrontNames: ['HK-01'],
+        }),
+      })
+      try {
+        const patrolNodes = c1Engine.getExitNodesForPatrol()
+        assert.equal(
+          patrolNodes.length,
+          2,
+          'C1 memo: same-name global favorite & different-endpoint active exit must BOTH be included in patrol',
+        )
+        assert.notEqual(
+          patrolResultKey(patrolNodes[0], composerModC),
+          patrolResultKey(patrolNodes[1], composerModC),
+        )
+
+        const epFav = composerModC.nodeEndpointSignature(favTokyo)
+        const epAct = composerModC.nodeEndpointSignature(activeTokyo)
+        const nowC1 = 1_765_000_000_000
+        syncPatrolQualityState({
+          engineDir: c1Dir,
+          nodes: [favTokyo, activeTokyo],
+          rows: [
+            { key: sha256Text('Tokyo'), endpoint: epFav, state: 'ok', ip: '203.0.113.101', ms: 66 },
+            { key: sha256Text('Tokyo'), endpoint: epAct, state: 'failed' },
+          ],
+          labels: {},
+          favoriteIds: new Set([resolveNodeIdentity(favTokyo, {}, qualityLib).identity]),
+          now: nowC1,
+          qualityLib,
+          composerLib: composerModC,
+        })
+        const qC1 = readQualityState(c1Dir)
+        const idFav = resolveNodeIdentity(favTokyo, {}, qualityLib).identity
+        const idAct = resolveNodeIdentity(activeTokyo, {}, qualityLib).identity
+        assert.notEqual(idFav, idAct)
+        assert.equal(qC1.entries[idFav].liveStatus, 'online')
+        assert.equal(qC1.entries[idFav].currentExitIp, '203.0.113.101')
+        assert.equal(qC1.entries[idAct].liveStatus, 'offline')
+      } finally {
+        c1Engine.dispose()
+      }
+      console.log(
+        '[PASS] C1 · P1-09 (3/3) dual-front patrol matrix & Codex R16 same-name different-endpoint patrol deduplication + quality-state attribution verified.',
+      )
+    }
+
+    // --- C2 · P2-08 (1/3, 2/3, 3/3): Virtual-clock scheduler state machine ---
+    {
+      const c2Dir = path.join(tmpRoot, 'c2-scheduler')
+      fs.mkdirSync(path.join(c2Dir, 'favorites'), { recursive: true })
+      const c2Fav = {
+        name: 'OVPN TCP | 60.0 Mbps | JP Tokyo | 203.0.113.88 | C2000001',
+        type: 'http',
+        server: 'c2-exit.example.test',
+        port: 443,
+        tls: true,
+      }
+      fs.writeFileSync(
+        path.join(c2Dir, 'favorites', `${sha256Text(c2Fav.name)}.json`),
+        JSON.stringify(c2Fav, null, 2),
+        'utf8',
+      )
+
+      let virtualNow = 1_770_000_000_000
+      let patrolRuns = 0
+      let screenRuns = 0
+      let publishCalls = 0
+      let patrolMode = 'ok' // 'ok' | 'hang-abort' | 'fail'
+      let screenMode = 'ok' // 'ok' | 'hang-abort' | 'fail'
+      let releasePatrol = null
+      let releaseScreen = null
+
+      const makeC2Engine = () =>
+        createLineEngine({
+          mihomoBin: 'mihomo',
+          coreHome: path.join(c2Dir, 'core'),
+          engineDir: c2Dir,
+          composerLib: composerModC,
+          qualityLib,
+          nowFn: () => virtualNow,
+          autoSchedule: false,
+          getActiveConfig: () => ({
+            proxies: [
+              { name: 'HK-01', type: 'ss', server: 'hk-c2.example.test', port: 443 },
+              c2Fav,
+            ],
+            'proxy-groups': [{ name: 'Proxy', type: 'select', proxies: ['HK-01', c2Fav.name] }],
+            rules: ['MATCH,Proxy'],
+          }),
+          getRoleContext: () => ({
+            attachedExitNames: [c2Fav.name],
+            confirmedFrontNames: ['HK-01'],
+          }),
+          onPublishExits: async () => {
+            publishCalls++
+            return { ok: true, published: 1, skipped: null }
+          },
+          _patrolRunner: async ({ signal }) => {
+            patrolRuns++
+            if (patrolMode === 'fail') throw new Error('simulated patrol failure')
+            if (patrolMode === 'hang-abort') {
+              await new Promise((resolve, reject) => {
+                releasePatrol = resolve
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+              })
+            }
+          },
+          _screenRunner: async ({ signal }) => {
+            screenRuns++
+            if (screenMode === 'fail') throw new Error('simulated screen failure')
+            if (screenMode === 'hang-abort') {
+              await new Promise((resolve, reject) => {
+                releaseScreen = resolve
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+              })
+            }
+            publishCalls++
+            return { passed: 3, published: 3, passedKeys: ['k1', 'k2', 'k3'] }
+          },
+        })
+
+      const flushMicrotasks = async () => {
+        for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r))
+      }
+
+      // (1/3) Due interval triggers auto-run, duplicate manual call single-flight, user cancel never restarts on next 30s ticks
+      const eng1 = makeC2Engine()
+      eng1.updateConditions({ patrolIntervalMinutes: 60, screenIntervalHours: 2 })
+      // Initial run due immediately on fresh engine
+      const tick0 = eng1.runScheduledTick()
+      assert.equal(tick0.triggered, 'patrol')
+      await flushMicrotasks()
+      assert.equal(patrolRuns, 1)
+      assert.equal(eng1.getStatus().patrol.lastOutcome, 'succeeded')
+      assert.equal(eng1.getStatus().patrol.nextAutoRunAt, virtualNow + 60 * 60000)
+
+      // Next tick triggers due screen task
+      const tickScreen0 = eng1.runScheduledTick()
+      assert.equal(tickScreen0.triggered, 'screen')
+      await flushMicrotasks()
+      assert.equal(screenRuns, 1)
+      assert.equal(eng1.getStatus().screen.passed, 3)
+      const prevScreenSuccessAt = eng1.getStatus().screen.lastSuccessAt
+      assert.equal(prevScreenSuccessAt, virtualNow)
+
+      // Single-flight concurrency guard: duplicate startPatrol while running starts ONLY 1 task
+      patrolMode = 'hang-abort'
+      await eng1.startPatrol()
+      await eng1.startPatrol()
+      assert.equal(patrolRuns, 2, 'C2: concurrent startPatrol must not spawn duplicate run')
+      // Cancel patrol -> next 3 consecutive 30s ticks MUST NOT restart it!
+      virtualNow += 10_000
+      eng1.stopPatrol()
+      await flushMicrotasks()
+      assert.equal(eng1.getStatus().patrol.lastOutcome, 'cancelled')
+      assert.equal(eng1.getStatus().patrol.nextAutoRunAt, virtualNow + 60 * 60000)
+      for (let t = 0; t < 3; t++) {
+        virtualNow += 30_000
+        assert.equal(eng1.runScheduledTick().triggered, null)
+      }
+      assert.equal(patrolRuns, 2, 'C2: cancelled patrol must NOT auto-restart on 30s ticks')
+
+      // Cancel screen -> no overlay publish, lastSuccessAt preserved, passed zeroed, waits full interval
+      const publishBeforeCancel = publishCalls
+      screenMode = 'hang-abort'
+      await eng1.startScreen()
+      assert.equal(screenRuns, 2)
+      virtualNow += 5_000
+      eng1.stopScreen()
+      await flushMicrotasks()
+      const stAfterScreenCancel = eng1.getStatus().screen
+      assert.equal(stAfterScreenCancel.lastOutcome, 'cancelled')
+      assert.equal(stAfterScreenCancel.lastSuccessAt, prevScreenSuccessAt)
+      assert.equal(stAfterScreenCancel.passed, 0)
+      assert.equal(stAfterScreenCancel.published, 0)
+      assert.equal(publishCalls, publishBeforeCancel, 'C2: cancelled screen must never publish')
+      for (let t = 0; t < 3; t++) {
+        virtualNow += 30_000
+        assert.equal(eng1.runScheduledTick().triggered, null)
+      }
+      assert.equal(screenRuns, 2)
+      void releasePatrol
+      void releaseScreen
+      console.log(
+        '[PASS] C2 · P2-08 (1/3) virtual-clock due trigger, single-flight guard, and user-cancel full-interval suppression (zero 30s restart, zero cancelled publish) verified.',
+      )
+
+      // (2/3) Consecutive failures -> bounded exponential backoff (5m -> 10m -> 20m -> 40m -> 60m cap) + manual bypass
+      eng1.updateConditions({ screenIntervalHours: 0 })
+      patrolMode = 'fail'
+      const expectedBackoffsMin = [5, 10, 20, 40, 60, 60]
+      for (let idx = 0; idx < expectedBackoffsMin.length; idx++) {
+        const expectedDelayMs = expectedBackoffsMin[idx] * 60_000
+        if (idx === 0) {
+          await eng1.startPatrol()
+        } else {
+          // One millisecond before backoff expires -> MUST NOT trigger
+          virtualNow = eng1.getStatus().patrol.nextAutoRunAt - 1
+          assert.equal(eng1.runScheduledTick().triggered, null)
+          // At exact backoff boundary -> MUST trigger
+          virtualNow = eng1.getStatus().patrol.nextAutoRunAt
+          assert.equal(eng1.runScheduledTick().triggered, 'patrol')
+        }
+        await flushMicrotasks()
+        const pst = eng1.getStatus().patrol
+        assert.equal(pst.lastOutcome, 'failed')
+        assert.equal(pst.consecutiveFailures, idx + 1)
+        assert.equal(
+          pst.nextAutoRunAt,
+          virtualNow + expectedDelayMs,
+          `C2: failure #${idx + 1} must back off by ${expectedBackoffsMin[idx]}m`,
+        )
+      }
+
+      // Failed screening resets passed=0 (never copies prior round) and manual run bypasses active backoff
+      eng1.updateConditions({ screenIntervalHours: 2 })
+      screenMode = 'fail'
+      await eng1.startScreen()
+      await flushMicrotasks()
+      assert.equal(eng1.getStatus().screen.lastOutcome, 'failed')
+      assert.equal(eng1.getStatus().screen.passed, 0)
+      assert.equal(eng1.getStatus().screen.consecutiveFailures, 1)
+      // Manual startPatrol works immediately even while patrol is in 60m backoff!
+      patrolMode = 'ok'
+      const runsBeforeManual = patrolRuns
+      await eng1.startPatrol()
+      await flushMicrotasks()
+      assert.equal(patrolRuns, runsBeforeManual + 1)
+      assert.equal(eng1.getStatus().patrol.consecutiveFailures, 0)
+      assert.equal(eng1.getStatus().patrol.lastOutcome, 'succeeded')
+      console.log(
+        '[PASS] C2 · P2-08 (2/3) bounded exponential backoff (5m->10m->20m->40m->60m cap), failed-screen zeroing, and manual override verified.',
+      )
+
+      // (3/3) Restart persistence (scheduler-state.json), interval=0 disable, interval edit, and dispose()
+      const savedScreenNextAt = eng1.getStatus().screen.nextAutoRunAt
+      const savedPatrolNextAt = eng1.getStatus().patrol.nextAutoRunAt
+      eng1.dispose()
+      // Disposed engine must never trigger even when virtual clock jumps far ahead
+      const beforeDisposedTickRuns = patrolRuns
+      virtualNow += 10 * 3600_000
+      assert.equal(eng1.runScheduledTick().triggered, null)
+      assert.equal(patrolRuns, beforeDisposedTickRuns)
+
+      // Reset clock back before saved nextAutoRunAt and recreate engine against same engineDir
+      virtualNow = savedScreenNextAt - 10_000
+      const eng2 = makeC2Engine()
+      try {
+        assert.equal(
+          eng2.getStatus().screen.nextAutoRunAt,
+          savedScreenNextAt,
+          'C2: recreated engine must restore screen nextAutoRunAt from scheduler-state.json',
+        )
+        assert.equal(eng2.getStatus().screen.consecutiveFailures, 1)
+        assert.equal(eng2.getStatus().patrol.nextAutoRunAt, savedPatrolNextAt)
+        assert.equal(eng2.runScheduledTick().triggered, null)
+
+        // Setting interval to 0 disables auto-run completely
+        eng2.updateConditions({ patrolIntervalMinutes: 0, screenIntervalHours: 0 })
+        assert.equal(eng2.getStatus().patrol.nextAutoRunAt, null)
+        assert.equal(eng2.getStatus().screen.nextAutoRunAt, null)
+        virtualNow += 24 * 3600_000
+        assert.equal(eng2.runScheduledTick().triggered, null)
+
+        // Re-enabling interval recalculates cleanly from persisted lastFinishedAt
+        eng2.updateConditions({ patrolIntervalMinutes: 30 })
+        assert.ok(Number.isFinite(eng2.getStatus().patrol.nextAutoRunAt))
+        assert.equal(eng2.runScheduledTick().triggered, 'patrol')
+        await flushMicrotasks()
+      } finally {
+        eng2.dispose()
+      }
+      console.log(
+        '[PASS] C2 · P2-08 (3/3) scheduler-state.json restart persistence, interval=0 disable/re-enable, and dispose() guard verified.',
+      )
+    }
+
+    // --- C3 · P2-01/02 (1/3): Probe secret collection & diagnostic redaction ---
+    {
+      const sampleProxies = [
+        {
+          name: 'hop-0',
+          type: 'http',
+          server: 'proxy.example.test',
+          port: 443,
+          username: 'probe-user-xyz',
+          password: 'SYNTHETIC_NODE_SECRET_42',
+          tls: true,
+        },
+        {
+          name: 'hop-1',
+          type: 'vless',
+          server: 'exit.example.test',
+          port: 443,
+          uuid: '11111111-2222-3333-4444-555555555555',
+        },
+      ]
+      const secrets = collectProbeSecrets(sampleProxies, ['SYNTHETIC_PROBE_AUTH_99'])
+      const rawDiag =
+        'connect http://bob:URLPASS_77@proxy.example.test:443/sub?token=TOK_123&password=PWD_456&ok=1 auth=SYNTHETIC_PROBE_AUTH_99 pw=SYNTHETIC_NODE_SECRET_42 u=probe-user-xyz id=11111111-2222-3333-4444-555555555555'
+      const safe = sanitizeProbeDiagnostic(rawDiag, secrets)
+      for (const forbidden of [
+        'SYNTHETIC_PROBE_AUTH_99',
+        'SYNTHETIC_NODE_SECRET_42',
+        'probe-user-xyz',
+        '11111111-2222-3333-4444-555555555555',
+        'URLPASS_77',
+        'TOK_123',
+        'PWD_456',
+      ]) {
+        assert.equal(
+          safe.includes(forbidden),
+          false,
+          `C3: diagnostic must redact secret ${forbidden}`,
+        )
+      }
+      assert.ok(safe.includes('proxy.example.test:443'))
+      assert.ok(safe.includes('[redacted]'))
+      console.log(
+        '[PASS] C3 · P2-01/02 (1/3) collectProbeSecrets & sanitizeProbeDiagnostic redaction (probe password, node fields, URL userinfo, sensitive query params) verified.',
+      )
+    }
+
+    // --- C3 · P2-01/02 (2/3): Synthetic child process fault matrix (exit, broken stdin, >64KB stderr flood, timeout, cancel) ---
+    {
+      // Reserve an unused ephemeral port nothing listens on
+      const reserveUnusedPort = () =>
+        new Promise((resolve, reject) => {
+          const s = netMod.createServer()
+          s.once('error', reject)
+          s.listen(0, '127.0.0.1', () => {
+            const p = s.address().port
+            s.close(() => resolve(p))
+          })
+        })
+      const unusedPort = await reserveUnusedPort()
+      const testSecret = 'SYNTHETIC_C3_PROBE_SECRET'
+      const logLines = []
+      const captureLog = (lvl, msg) => logLines.push(`[${lvl}] ${msg}`)
+
+      // 1. Immediate exit (code 7) with secret in stderr
+      const dir1 = fs.mkdtempSync(path.join(tmpRoot, 'c3-exit-'))
+      const resExit = await runDualHopProbeProcess({
+        binary: process.execPath,
+        args: ['-e', `process.stderr.write('boom ${testSecret}\\n'); process.exit(7);`],
+        probeDir: dir1,
+        probeCfg: { secret: testSecret },
+        ports: [unusedPort],
+        secrets: [testSecret],
+        timeoutMs: 4000,
+        portWaitMs: 3000,
+        writeLog: captureLog,
+      })
+      assert.equal(resExit.ok, false)
+      assert.equal(fs.existsSync(dir1), false, 'C3: temp probeDir must be deleted after immediate exit')
+      assert.equal(resExit.redactedStderr.includes(testSecret), false)
+      assert.ok(resExit.redactedStderr.includes('[redacted]'))
+      assert.equal(
+        logLines.some((l) => l.includes(testSecret)),
+        false,
+        'C3: structured warning log must never contain unredacted secret',
+      )
+
+      // 2. Broken stdin (256 KiB payload to fast-exiting child) -> no uncaught EPIPE
+      const dir2 = fs.mkdtempSync(path.join(tmpRoot, 'c3-stdin-'))
+      const resStdin = await runDualHopProbeProcess({
+        binary: process.execPath,
+        args: ['-e', 'process.exit(3);'],
+        probeDir: dir2,
+        probeCfg: 'x'.repeat(256 * 1024),
+        ports: [unusedPort],
+        secrets: [testSecret],
+        timeoutMs: 4000,
+        portWaitMs: 2000,
+        writeLog: captureLog,
+      })
+      assert.equal(resStdin.ok, false)
+      assert.equal(fs.existsSync(dir2), false, 'C3: temp probeDir must be deleted after broken stdin')
+
+      // 3. Continuous >64 KiB stderr flood -> concurrent drain prevents pipe deadlock & caps retained bytes <= 512
+      const dir3 = fs.mkdtempSync(path.join(tmpRoot, 'c3-flood-'))
+      const resFlood = await runDualHopProbeProcess({
+        binary: process.execPath,
+        args: [
+          '-e',
+          `const chunk = 'FLOOD_${testSecret}_0123456789ABCDEF\\n'.repeat(100); for (let i = 0; i < 40; i++) process.stderr.write(chunk); process.exit(9);`,
+        ],
+        probeDir: dir3,
+        probeCfg: {},
+        ports: [unusedPort],
+        secrets: [testSecret],
+        timeoutMs: 5000,
+        portWaitMs: 3000,
+        writeLog: captureLog,
+      })
+      assert.equal(resFlood.ok, false)
+      assert.equal(fs.existsSync(dir3), false)
+      assert.ok(resFlood.redactedStderr.length <= 512)
+      assert.equal(resFlood.redactedStderr.includes(testSecret), false)
+      assert.ok(resFlood.redactedStderr.includes('[redacted]'))
+
+      // 4. Total timeout (300ms) kills & reaps long-lived child cleanly
+      const dir4 = fs.mkdtempSync(path.join(tmpRoot, 'c3-timeout-'))
+      const resTimeout = await runDualHopProbeProcess({
+        binary: process.execPath,
+        args: ['-e', 'setInterval(() => {}, 1000);'],
+        probeDir: dir4,
+        probeCfg: {},
+        ports: [unusedPort],
+        secrets: [testSecret],
+        timeoutMs: 300,
+        portWaitMs: 5000,
+        writeLog: captureLog,
+      })
+      assert.equal(resTimeout.ok, false)
+      assert.equal(resTimeout.stage, 'timeout')
+      assert.ok(resTimeout.elapsedMs < 3500)
+      assert.equal(fs.existsSync(dir4), false, 'C3: temp probeDir must be deleted after total timeout')
+
+      // 5. Rapid cancellation stops child & returns empty results cleanly
+      const dir5 = fs.mkdtempSync(path.join(tmpRoot, 'c3-cancel-'))
+      let cancelledFlag = false
+      setTimeout(() => {
+        cancelledFlag = true
+      }, 120)
+      const resCancel = await runDualHopProbeProcess({
+        binary: process.execPath,
+        args: ['-e', 'setInterval(() => {}, 1000);'],
+        probeDir: dir5,
+        probeCfg: {},
+        ports: [unusedPort],
+        secrets: [testSecret],
+        isCancelled: () => cancelledFlag,
+        timeoutMs: 5000,
+        portWaitMs: 5000,
+        writeLog: captureLog,
+      })
+      assert.equal(resCancel.stage, 'cancelled')
+      assert.deepEqual(resCancel.results, [])
+      assert.ok(resCancel.elapsedMs < 3500)
+      assert.equal(fs.existsSync(dir5), false, 'C3: temp probeDir must be deleted after cancellation')
+      console.log(
+        '[PASS] C3 · P2-01/02 (2/3) runDualHopProbeProcess fault matrix (immediate exit, broken stdin, >64KiB stderr flood, total timeout kill/reap, cancellation, temp dir cleanup & redaction) verified.',
+      )
+    }
+
+    // --- C3 · P2-01/02 (3/3): Candidate cleanup retry & owned stale file sweep ---
+    {
+      let transientCount = 0
+      const retryOk = cleanupCandidateFileWithRetry(
+        'synthetic.yaml',
+        () => {
+          transientCount++
+          if (transientCount < 3) throw new Error('EBUSY')
+        },
+        { maxAttempts: 3 },
+      )
+      assert.equal(retryOk.ok, true)
+      assert.equal(retryOk.attempts, 3)
+
+      const retryFail = cleanupCandidateFileWithRetry(
+        'synthetic.yaml',
+        () => {
+          throw new Error('EPERM')
+        },
+        { maxAttempts: 3 },
+      )
+      assert.equal(retryFail.ok, false)
+      assert.equal(retryFail.attempts, 3)
+
+      const sweepDir = path.join(tmpRoot, 'c3-sweep-core')
+      fs.mkdirSync(sweepDir, { recursive: true })
+      fs.writeFileSync(path.join(sweepDir, 'runtime-config.yaml'), 'keep: true\n', 'utf8')
+      fs.writeFileSync(path.join(sweepDir, 'foreign-user-note.yaml'), 'keep: true\n', 'utf8')
+      fs.writeFileSync(path.join(sweepDir, 'runtime-config.candidate.yaml'), 'keep: true\n', 'utf8')
+      fs.writeFileSync(path.join(sweepDir, 'runtime-config.candidate.12345.1.yaml'), 'stale: 1\n', 'utf8')
+      fs.writeFileSync(path.join(sweepDir, 'runtime-config.candidate.99999.42.yaml'), 'stale: 2\n', 'utf8')
+
+      const removed = sweepOwnedStaleCandidateFiles(sweepDir)
+      assert.deepEqual(
+        [...removed].sort(),
+        [
+          'runtime-config.candidate.12345.1.yaml',
+          'runtime-config.candidate.99999.42.yaml',
+        ],
+      )
+      assert.equal(fs.existsSync(path.join(sweepDir, 'runtime-config.yaml')), true)
+      assert.equal(fs.existsSync(path.join(sweepDir, 'foreign-user-note.yaml')), true)
+      assert.equal(fs.existsSync(path.join(sweepDir, 'runtime-config.candidate.yaml')), true)
+      console.log(
+        '[PASS] C3 · P2-01/02 (3/3) cleanupCandidateFileWithRetry (transient recovery & bounded failure) and sweepOwnedStaleCandidateFiles (owned-pattern-only sweep) verified.',
+      )
+    }
 
     console.log(
       '[PASS] Round 5/6/7 regression matrix (URLTest auto<->fixed mode+node compensation, baseline GET failure 0-write abort, unfix missing-group & persistent type-change 0-compensation-write rejection, implicit GLOBAL rejection & mismatch, atomic runtime-config.yaml write-failure recovery) verified.',

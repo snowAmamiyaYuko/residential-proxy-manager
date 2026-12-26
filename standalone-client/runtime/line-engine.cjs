@@ -65,7 +65,265 @@ const hostOf = (node) =>
   String(node?.server || '')
     .toLowerCase()
     .trim()
+    .replace(/^\[|\]$/g, '')
     .replace(/\.$/, '')
+
+function nodeEndpointKey(node, composerLib) {
+  if (!node || typeof node !== 'object') return ''
+  if (typeof composerLib?.nodeEndpointSignature === 'function') {
+    const sig = composerLib.nodeEndpointSignature(node)
+    if (sig) return sig
+  }
+  const type = String(node.type || '').trim().toLowerCase()
+  const proto = String(node.proto || '').trim().toLowerCase()
+  const tls = node.tls === true ? 'tls' : ''
+  const server = hostOf(node)
+  const port = Number(node.port || 0)
+  if (!type || !server || !Number.isInteger(port) || port <= 0) return ''
+  return `${type}|${proto}|${tls}|${server}:${port}`
+}
+
+function patrolResultKey(node, composerLib) {
+  const name = typeof node?.name === 'string' ? node.name : ''
+  const ep = nodeEndpointKey(node, composerLib)
+  return ep ? `${name}::${ep}` : name
+}
+
+/**
+ * Interleaves front candidates round-robin by normalized host, keeping HK/TW
+ * regional fronts first while retaining non-regional fronts for cross-host
+ * secondary patrol verification and batched fallback (C1 · P1-09).
+ */
+function interleaveByHost(list) {
+  const buckets = new Map()
+  for (const node of list || []) {
+    const h = hostOf(node)
+    if (!h) continue
+    let arr = buckets.get(h)
+    if (!arr) {
+      arr = []
+      buckets.set(h, arr)
+    }
+    arr.push(node)
+  }
+  const interleaved = []
+  let depth = 0
+  let added = true
+  while (added) {
+    added = false
+    for (const arr of buckets.values()) {
+      if (depth < arr.length) {
+        interleaved.push(arr[depth])
+        added = true
+      }
+    }
+    depth += 1
+  }
+  return interleaved
+}
+
+function orderFrontCandidatesByHost(fronts, composerLib) {
+  const regional = []
+  const other = []
+  for (const node of fronts || []) {
+    if (!hostOf(node)) continue
+    if (composerLib?.isRegionalFront?.(node)) {
+      regional.push(node)
+    } else {
+      other.push(node)
+    }
+  }
+  return [...interleaveByHost(regional), ...interleaveByHost(other)]
+}
+
+/**
+ * Selects a live front entry in bounded batches across the host-interleaved
+ * front list (never permanently dropping candidates past index 8 while still
+ * capping total attempts and respecting abort signals) (C1 · P1-09).
+ */
+async function selectLiveEntryWithDeps(
+  fronts,
+  signal,
+  {
+    startEntryFn,
+    checkIpFn,
+    batchSize = 8,
+    maxAttempts = 24,
+  } = {},
+) {
+  const list = Array.isArray(fronts) ? fronts : []
+  const limit = Math.min(list.length, Math.max(1, Number(maxAttempts) || 24))
+  const step = Math.max(1, Number(batchSize) || 8)
+  for (let offset = 0; offset < limit; offset += step) {
+    const batch = list.slice(offset, Math.min(offset + step, limit))
+    for (const front of batch) {
+      signal?.throwIfAborted?.()
+      let entry
+      try {
+        entry = await startEntryFn(front, signal)
+        await checkIpFn(entry.port, signal)
+        return entry
+      } catch (err) {
+        if (entry && typeof entry.dispose === 'function') {
+          await entry.dispose()
+        }
+        if (signal?.aborted) throw err
+      }
+    }
+  }
+  throw new Error('没有可用的前置 A 节点来执行巡检/筛选。')
+}
+
+const DEFAULT_BASE_BACKOFF_MS = 5 * 60 * 1000
+const DEFAULT_MAX_BACKOFF_MS = 60 * 60 * 1000
+
+/**
+ * Persistent, clock-injectable scheduler state machine for patrol & screening
+ * (C2 · P2-08): separates attempt / finish / success timestamps, honours user
+ * cancellation across full intervals, applies bounded exponential backoff on
+ * consecutive failures, and recalculates cleanly on interval edits or restart.
+ */
+function createTaskScheduler({
+  stateFile,
+  nowFn = () => Date.now(),
+  baseBackoffMs = DEFAULT_BASE_BACKOFF_MS,
+  maxBackoffMs = DEFAULT_MAX_BACKOFF_MS,
+} = {}) {
+  const emptyTask = () => ({
+    lastAttemptAt: null,
+    lastFinishedAt: null,
+    lastSuccessAt: null,
+    lastOutcome: 'idle',
+    lastError: '',
+    consecutiveFailures: 0,
+    nextAutoRunAt: null,
+  })
+  const loadState = () => {
+    const raw = stateFile ? readJsonSafe(stateFile, null) : null
+    const clean = (src) => {
+      if (!src || typeof src !== 'object') return emptyTask()
+      return {
+        lastAttemptAt: Number.isFinite(src.lastAttemptAt)
+          ? Number(src.lastAttemptAt)
+          : null,
+        lastFinishedAt: Number.isFinite(src.lastFinishedAt)
+          ? Number(src.lastFinishedAt)
+          : null,
+        lastSuccessAt: Number.isFinite(src.lastSuccessAt)
+          ? Number(src.lastSuccessAt)
+          : null,
+        lastOutcome: ['idle', 'succeeded', 'failed', 'cancelled'].includes(
+          src.lastOutcome,
+        )
+          ? src.lastOutcome
+          : 'idle',
+        lastError: typeof src.lastError === 'string' ? src.lastError : '',
+        consecutiveFailures:
+          Number.isInteger(src.consecutiveFailures) &&
+          src.consecutiveFailures >= 0
+            ? src.consecutiveFailures
+            : 0,
+        nextAutoRunAt: Number.isFinite(src.nextAutoRunAt)
+          ? Number(src.nextAutoRunAt)
+          : null,
+      }
+    }
+    return {
+      version: 1,
+      patrol: clean(raw?.patrol),
+      screen: clean(raw?.screen),
+    }
+  }
+
+  const state = loadState()
+
+  const persist = () => {
+    if (!stateFile) return
+    try {
+      atomicWrite(stateFile, JSON.stringify(state, null, 2))
+    } catch {}
+  }
+
+  const computeFailureBackoffMs = (failures) => {
+    const count = Math.max(1, Number(failures) || 1)
+    const exp = baseBackoffMs * Math.pow(2, count - 1)
+    return Math.min(maxBackoffMs, exp)
+  }
+
+  return {
+    getTask(task) {
+      return { ...(state[task] || emptyTask()) }
+    },
+    seedLastSuccess(task, ts) {
+      const t = state[task]
+      if (!t || !Number.isFinite(ts) || t.lastSuccessAt !== null) return
+      t.lastSuccessAt = Number(ts)
+    },
+    onStart(task, now = nowFn()) {
+      const t = state[task]
+      if (!t) return
+      t.lastAttemptAt = now
+      persist()
+    },
+    onSucceeded(task, intervalMs, now = nowFn()) {
+      const t = state[task]
+      if (!t) return
+      t.lastFinishedAt = now
+      t.lastSuccessAt = now
+      t.lastOutcome = 'succeeded'
+      t.lastError = ''
+      t.consecutiveFailures = 0
+      t.nextAutoRunAt = intervalMs > 0 ? now + intervalMs : null
+      persist()
+    },
+    onCancelled(task, intervalMs, now = nowFn()) {
+      const t = state[task]
+      if (!t) return
+      t.lastFinishedAt = now
+      t.lastOutcome = 'cancelled'
+      t.lastError = ''
+      t.consecutiveFailures = 0
+      t.nextAutoRunAt = intervalMs > 0 ? now + intervalMs : null
+      persist()
+    },
+    onFailed(task, intervalMs, errMsg, now = nowFn()) {
+      const t = state[task]
+      if (!t) return
+      t.lastFinishedAt = now
+      t.lastOutcome = 'failed'
+      t.lastError = String(errMsg || '')
+      t.consecutiveFailures = (t.consecutiveFailures || 0) + 1
+      const backoffMs = computeFailureBackoffMs(t.consecutiveFailures)
+      t.nextAutoRunAt = intervalMs > 0 ? now + backoffMs : null
+      persist()
+    },
+    onIntervalChanged(task, intervalMs, now = nowFn()) {
+      const t = state[task]
+      if (!t) return
+      if (!(intervalMs > 0)) {
+        t.nextAutoRunAt = null
+      } else if (t.lastOutcome === 'failed' && t.consecutiveFailures > 0) {
+        const anchor = t.lastFinishedAt ?? now
+        const backoffMs = computeFailureBackoffMs(t.consecutiveFailures)
+        t.nextAutoRunAt = anchor + backoffMs
+      } else {
+        const anchor = t.lastFinishedAt ?? t.lastSuccessAt
+        t.nextAutoRunAt = anchor !== null ? anchor + intervalMs : now
+      }
+      persist()
+    },
+    shouldAutoRun(task, intervalMs, now = nowFn()) {
+      if (!(intervalMs > 0)) return false
+      const t = state[task]
+      if (!t) return false
+      if (t.nextAutoRunAt !== null) {
+        return now >= t.nextAutoRunAt
+      }
+      const anchor = t.lastFinishedAt ?? t.lastSuccessAt ?? 0
+      return now - anchor >= intervalMs
+    },
+  }
+}
 
 function readJsonSafe(file, fallback) {
   try {
@@ -344,8 +602,9 @@ function resolveNodeIdentity(node, labels = {}, qualityLib) {
       protocol: upper.startsWith('HTTPS ') ? 'https' : 'openvpn',
     }
   }
+  const ep = nodeEndpointKey(node)
   return {
-    identity: sha256(name).toUpperCase(),
+    identity: sha256(ep ? `${name}::${ep}` : name).toUpperCase(),
     protocol: node?.type === 'http' && node?.tls === true ? 'https' : 'openvpn',
   }
 }
@@ -371,18 +630,30 @@ function syncPatrolQualityState({
   favoriteIds = new Set(),
   now = Date.now(),
   qualityLib,
+  composerLib,
 }) {
   const state = readQualityState(engineDir)
-  const rowByKey = new Map()
+  const rowByEndpointKey = new Map()
+  const rowByNameKey = new Map()
   for (const row of rows || []) {
-    if (row?.key) rowByKey.set(row.key, row)
+    if (!row?.key) continue
+    if (typeof row.endpoint === 'string' && row.endpoint) {
+      rowByEndpointKey.set(`${row.key}::${row.endpoint}`, row)
+    }
+    if (!rowByNameKey.has(row.key)) {
+      rowByNameKey.set(row.key, row)
+    }
   }
   const updatedIds = []
   const clearedCooldownIds = []
 
   for (const node of nodes || []) {
     if (!node?.name) continue
-    const row = rowByKey.get(sha256(node.name))
+    const nameKey = sha256(node.name)
+    const ep = nodeEndpointKey(node, composerLib)
+    const row =
+      (ep ? rowByEndpointKey.get(`${nameKey}::${ep}`) : undefined) ||
+      rowByNameKey.get(nameKey)
     if (!row || row.state === 'pending') continue
     const { identity, protocol } = resolveNodeIdentity(node, labels, qualityLib)
     const existing = state.entries[identity]
@@ -754,18 +1025,22 @@ async function screenCandidateWithDeps({
     Front: frontName,
     CheckedAt: new Date(nowFn()).toISOString(),
   }
+  const proxyName =
+    typeof bench?.benchNameOf === 'function'
+      ? bench.benchNameOf(node)
+      : node.name
   try {
     const q = `?url=${encodeURIComponent(DELAY_URL)}&timeout=16000`
     const delayRes = await mihomoApiFn(
       bench.endpoint,
-      `/proxies/${encodeURIComponent(node.name)}/delay${q}`,
+      `/proxies/${encodeURIComponent(proxyName)}/delay${q}`,
       { timeout: 18000, signal },
     )
     row.DelayMs = delayRes.delay
     await mihomoApiFn(
       bench.endpoint,
       `/proxies/${encodeURIComponent(slot.name)}`,
-      { method: 'PUT', body: { name: node.name }, signal },
+      { method: 'PUT', body: { name: proxyName }, signal },
     )
     const quality = JSON.parse(
       await httpsDownloadFn({
@@ -1357,6 +1632,10 @@ function createLineEngine({
   onAddFavoriteAtomic,
   onEnsureExitInProfile,
   onRetireFavorite,
+  nowFn = () => Date.now(),
+  autoSchedule = true,
+  _patrolRunner,
+  _screenRunner,
   writeLog = () => {},
 }) {
   fs.mkdirSync(engineDir, { recursive: true })
@@ -1373,6 +1652,20 @@ function createLineEngine({
   const historyFile = path.join(engineDir, 'patrol-history.json')
   const labelsFile = path.join(engineDir, 'stable-labels.json')
   const lastScreenFile = path.join(engineDir, 'last-screen.json')
+  const schedulerFile = path.join(engineDir, 'scheduler-state.json')
+  const scheduler = createTaskScheduler({
+    stateFile: schedulerFile,
+    nowFn,
+  })
+  const savedHistorySeed = readJsonSafe(historyFile, null)
+  if (Number.isFinite(savedHistorySeed?.history?.[0]?.at)) {
+    scheduler.seedLastSuccess('patrol', savedHistorySeed.history[0].at)
+  }
+  const savedLastScreen = readJsonSafe(lastScreenFile, null)
+  if (Number.isFinite(savedLastScreen?.lastAt)) {
+    scheduler.seedLastSuccess('screen', savedLastScreen.lastAt)
+  }
+  let disposed = false
 
   function loadConditions() {
     const defaults = defaultEngineConditions(qualityLib)
@@ -1391,20 +1684,20 @@ function createLineEngine({
     lastAt: null,
     lastIssue: '',
   }
-  const savedLastScreen = readJsonSafe(lastScreenFile, null)
+  const savedLastScreenInit = savedLastScreen
   let screenState = {
     running: false,
     stage: 'idle',
     done: 0,
     total: 0,
-    passed: Number(savedLastScreen?.passed || 0),
-    pruned: Number(savedLastScreen?.pruned || 0),
-    published: Number(savedLastScreen?.published || 0),
-    publishSkipped: savedLastScreen?.publishSkipped || null,
-    passedKeys: Array.isArray(savedLastScreen?.passedKeys)
-      ? savedLastScreen.passedKeys
+    passed: Number(savedLastScreenInit?.passed || 0),
+    pruned: Number(savedLastScreenInit?.pruned || 0),
+    published: Number(savedLastScreenInit?.published || 0),
+    publishSkipped: savedLastScreenInit?.publishSkipped || null,
+    passedKeys: Array.isArray(savedLastScreenInit?.passedKeys)
+      ? savedLastScreenInit.passedKeys
       : [],
-    lastAt: savedLastScreen?.lastAt || null,
+    lastAt: savedLastScreenInit?.lastAt || null,
     lastError: '',
   }
 
@@ -1475,24 +1768,26 @@ function createLineEngine({
     const fronts = proxies.filter(
       (n) => composerLib.classifyProxyRole(n, roleCtx) === 'front' && hostOf(n),
     )
-    const regional = fronts.filter((n) => composerLib.isRegionalFront(n))
-    return regional.length ? regional : fronts
+    // C1 · P1-09: Prefer HK/TW regional fronts while keeping non-regional fronts
+    // available and interleaving distinct hosts so cross-host fallback works.
+    return orderFrontCandidatesByHost(fronts, composerLib)
   }
 
   function getExitNodesForPatrol() {
+    // C1 memo: Deduplicate by concrete `(name, endpoint)` so an active profile exit
+    // sharing a display name with a different-endpoint global favorite is never dropped.
     const map = new Map()
     for (const fav of readFavoriteNodes(engineDir)) {
-      map.set(fav.name, fav)
+      const k = patrolResultKey(fav, composerLib)
+      if (!map.has(k)) map.set(k, fav)
     }
     const cfg = getActiveConfig() || {}
     const proxies = Array.isArray(cfg.proxies) ? cfg.proxies : []
     const roleCtx = buildRoleContext()
     for (const node of proxies) {
-      if (
-        composerLib.classifyProxyRole(node, roleCtx) === 'exit' &&
-        !map.has(node.name)
-      ) {
-        map.set(node.name, node)
+      if (composerLib.classifyProxyRole(node, roleCtx) === 'exit') {
+        const k = patrolResultKey(node, composerLib)
+        if (!map.has(k)) map.set(k, node)
       }
     }
     return [...map.values()]
@@ -1582,6 +1877,26 @@ function createLineEngine({
       const [apiPort, ...slotPorts] = await reservePorts(1 + slotCount)
       const endpoint = { port: apiPort, secret: randomUUID() }
       const slots = slotPorts.map((port, i) => ({ port, name: `Probe-${i}` }))
+      const usedNames = new Set(['Production-Front'])
+      const benchNameByKey = new Map()
+      const benchProxies = nodes.map((n, idx) => {
+        const baseName = typeof n.name === 'string' && n.name ? n.name : `Exit-${idx}`
+        let benchName = baseName
+        if (usedNames.has(benchName)) {
+          let suffix = idx + 1
+          while (usedNames.has(`${baseName} #${suffix}`)) suffix++
+          benchName = `${baseName} #${suffix}`
+        }
+        usedNames.add(benchName)
+        benchNameByKey.set(patrolResultKey(n, composerLib), benchName)
+        return {
+          ...structuredClone(n),
+          name: benchName,
+          'dialer-proxy': 'Production-Front',
+        }
+      })
+      const benchNameOf = (node) =>
+        benchNameByKey.get(patrolResultKey(node, composerLib)) || node.name
       const cfg = {
         'allow-lan': false,
         mode: 'rule',
@@ -1596,15 +1911,12 @@ function createLineEngine({
             port: frontPort,
             udp: true,
           },
-          ...nodes.map((n) => ({
-            ...structuredClone(n),
-            'dialer-proxy': 'Production-Front',
-          })),
+          ...benchProxies,
         ],
         'proxy-groups': slots.map((s) => ({
           name: s.name,
           type: 'select',
-          proxies: nodes.map((n) => n.name),
+          proxies: benchProxies.map((n) => n.name),
         })),
         listeners: slots.map((s) => ({
           name: `Input-${s.name}`,
@@ -1628,7 +1940,7 @@ function createLineEngine({
         }
         try {
           await mihomoApi(endpoint, '/version', { timeout: 400, signal })
-          return { endpoint, slots, dispose }
+          return { endpoint, slots, benchNameOf, dispose }
         } catch {
           await sleep(120, signal)
         }
@@ -1667,26 +1979,23 @@ function createLineEngine({
   }
 
   async function selectLiveEntry(fronts, signal) {
-    for (const front of fronts.slice(0, 8)) {
-      signal.throwIfAborted()
-      let entry
-      try {
-        entry = await startEntryCore(front, signal)
-        await readPublicIp(entry.port, signal)
-        return entry
-      } catch (err) {
-        if (entry) await entry.dispose()
-        if (signal.aborted) throw err
-      }
-    }
-    throw new Error('没有可用的前置 A 节点来执行巡检/筛选。')
+    return selectLiveEntryWithDeps(fronts, signal, {
+      startEntryFn: startEntryCore,
+      checkIpFn: readPublicIp,
+      batchSize: 8,
+      maxAttempts: 24,
+    })
   }
 
   async function inspectOnePatrolNode(bench, slot, node, signal) {
     const route = (name) => `/proxies/${encodeURIComponent(name)}`
+    const proxyName =
+      typeof bench?.benchNameOf === 'function'
+        ? bench.benchNameOf(node)
+        : node.name
     await mihomoApi(bench.endpoint, route(slot.name), {
       method: 'PUT',
-      body: { name: node.name },
+      body: { name: proxyName },
       signal,
     })
     let lookupError = false
@@ -1697,7 +2006,7 @@ function createLineEngine({
       let ms
       try {
         const q = `/delay?url=${encodeURIComponent(DELAY_URL)}&timeout=12000`
-        const res = await mihomoApi(bench.endpoint, route(node.name) + q, {
+        const res = await mihomoApi(bench.endpoint, route(proxyName) + q, {
           timeout: 14000,
           signal,
         })
@@ -1718,7 +2027,7 @@ function createLineEngine({
     }
     try {
       const q = `/delay?url=${encodeURIComponent(DELAY_URL)}&timeout=6000`
-      const res = await mihomoApi(bench.endpoint, route(node.name) + q, {
+      const res = await mihomoApi(bench.endpoint, route(proxyName) + q, {
         timeout: 8500,
         signal,
       })
@@ -1746,6 +2055,7 @@ function createLineEngine({
         while (cursor < nodes.length) {
           signal.throwIfAborted()
           const node = nodes[cursor++]
+          const rKey = patrolResultKey(node, composerLib)
           const key = sha256(node.name)
           activeKeys.add(key)
           writePatrolStatus(stage, results.size, nodes.length, [...activeKeys])
@@ -1756,9 +2066,9 @@ function createLineEngine({
             if (signal.aborted) throw err
             value = { unknown: true }
           }
-          results.set(node.name, {
+          results.set(rKey, {
             ...value,
-            at: Number.isFinite(value?.at) ? value.at : Date.now(),
+            at: Number.isFinite(value?.at) ? value.at : nowFn(),
           })
           activeKeys.delete(key)
           writePatrolStatus(stage, results.size, nodes.length, [...activeKeys])
@@ -1793,7 +2103,7 @@ function createLineEngine({
   }
 
   async function startPatrol() {
-    if (patrolState.running) return getStatus()
+    if (disposed || patrolState.running) return getStatus()
     if (screenState.running) {
       throw new Error('正在执行拉取与筛选，请等待完成后再巡检。')
     }
@@ -1806,20 +2116,33 @@ function createLineEngine({
       throw new Error('当前配置中没有可用的前置 A 节点。')
     }
 
+    const intervalMs = Math.max(0, Number(conditions.patrolIntervalMinutes || 0)) * 60000
     patrolAbort = new AbortController()
     const signal = patrolAbort.signal
     patrolState.running = true
     patrolState.lastIssue = ''
+    scheduler.onStart('patrol', nowFn())
     writePatrolStatus('starting', 0, nodes.length, [])
     writeLog(
       'INFO',
       `Built-in patrol started: ${nodes.length} exit(s), ${fronts.length} front(s).`,
     )
 
-    ;(async () => {
+    const patrolJob = (async () => {
       try {
+        if (typeof _patrolRunner === 'function') {
+          await _patrolRunner({ nodes, fronts, signal })
+          signal.throwIfAborted()
+          const finishedAt = nowFn()
+          patrolState.lastAt = finishedAt
+          patrolState.lastIssue = ''
+          scheduler.onSucceeded('patrol', intervalMs, finishedAt)
+          return
+        }
         const first = await runPatrolPath(fronts, nodes, signal, 'primary')
-        const retryNodes = nodes.filter((n) => !first.results.get(n.name)?.ip)
+        const retryNodes = nodes.filter(
+          (n) => !first.results.get(patrolResultKey(n, composerLib))?.ip,
+        )
         const otherFronts = fronts.filter((f) => hostOf(f) !== first.host)
         let second
         if (retryNodes.length && otherFronts.length) {
@@ -1834,13 +2157,17 @@ function createLineEngine({
             if (signal.aborted) throw err
           }
         }
-        const rows = nodes.map((node) =>
-          combinePatrolObservation(
+        signal.throwIfAborted()
+        const rows = nodes.map((node) => {
+          const rKey = patrolResultKey(node, composerLib)
+          const ep = nodeEndpointKey(node, composerLib)
+          const combined = combinePatrolObservation(
             node,
-            first.results.get(node.name),
-            second?.results.get(node.name),
-          ),
-        )
+            first.results.get(rKey),
+            second?.results.get(rKey),
+          )
+          return ep ? { ...combined, endpoint: ep } : combined
+        })
         const issue = rows.every((r) => r.state === 'unknown')
           ? 'measurement'
           : retryNodes.length && !second
@@ -1848,8 +2175,9 @@ function createLineEngine({
             : ''
         const saved = readJsonSafe(historyFile, { history: [] })
         const prior = Array.isArray(saved?.history) ? saved.history : []
+        const finishedAt = nowFn()
         const entry = {
-          at: Date.now(),
+          at: finishedAt,
           issue,
           rows,
           primary: first.frontKey,
@@ -1877,16 +2205,22 @@ function createLineEngine({
           favoriteIds: patrolFavoriteIds,
           now: entry.at,
           qualityLib,
+          composerLib,
         })
         patrolState.lastAt = entry.at
         patrolState.lastIssue = issue
+        scheduler.onSucceeded('patrol', intervalMs, finishedAt)
         writeLog(
           'INFO',
           `Built-in patrol finished: ${rows.filter((r) => r.state === 'ok' || r.state === 'recovered').length}/${rows.length} online.`,
         )
       } catch (err) {
-        if (!signal.aborted) {
+        const finishedAt = nowFn()
+        if (signal.aborted) {
+          scheduler.onCancelled('patrol', intervalMs, finishedAt)
+        } else {
           patrolState.lastIssue = err?.message || String(err)
+          scheduler.onFailed('patrol', intervalMs, patrolState.lastIssue, finishedAt)
           writeLog('ERROR', `Built-in patrol failed: ${patrolState.lastIssue}`)
         }
       } finally {
@@ -1895,6 +2229,7 @@ function createLineEngine({
         writePatrolStatus('idle', 0, 0, [])
       }
     })()
+    patrolJob.catch(() => {})
 
     return getStatus()
   }
@@ -1971,7 +2306,7 @@ function createLineEngine({
   }
 
   async function startScreen({ skipDownload = false } = {}) {
-    if (screenState.running) return getStatus()
+    if (disposed || screenState.running) return getStatus()
     if (patrolState.running) {
       throw new Error('正在执行线路巡检，请等待巡检完成后再筛选。')
     }
@@ -1988,6 +2323,9 @@ function createLineEngine({
     const signal = screenAbort.signal
     const cond = loadConditions()
     conditions = cond
+    const intervalMs =
+      Math.max(0, Number(cond.screenIntervalHours || 0)) * 3600000
+    scheduler.onStart('screen', nowFn())
     screenState = {
       running: true,
       stage: 'entry',
@@ -1997,16 +2335,29 @@ function createLineEngine({
       pruned: 0,
       published: 0,
       publishSkipped: null,
-      passedKeys: screenState.passedKeys || [],
+      passedKeys: [],
       lastAt: screenState.lastAt,
       lastError: '',
     }
     writeLog('INFO', 'Built-in VPN Gate fetch & screen started.')
 
-    ;(async () => {
+    const screenJob = (async () => {
       let entry
       let bench
       try {
+        if (typeof _screenRunner === 'function') {
+          const custom = await _screenRunner({ fronts, cond, signal })
+          signal.throwIfAborted()
+          const finishedAt = nowFn()
+          screenState.passed = Number(custom?.passed || 0)
+          screenState.published = Number(custom?.published || 0)
+          screenState.passedKeys = Array.isArray(custom?.passedKeys)
+            ? custom.passedKeys
+            : []
+          screenState.lastAt = finishedAt
+          scheduler.onSucceeded('screen', intervalMs, finishedAt)
+          return
+        }
         entry = await selectLiveEntry(fronts, signal)
         const profilesDir = path.join(engineDir, 'profiles')
 
@@ -2122,7 +2473,7 @@ function createLineEngine({
         screenState.publishSkipped = settled.publishSkipped
         screenState.pruned = settled.pruned
 
-        screenState.lastAt = Date.now()
+        screenState.lastAt = nowFn()
         atomicWrite(
           lastScreenFile,
           JSON.stringify({
@@ -2140,13 +2491,24 @@ function createLineEngine({
             passedKeys: settled.passedKeys,
           }),
         )
+        scheduler.onSucceeded('screen', intervalMs, screenState.lastAt)
         writeLog(
           'INFO',
           `Built-in screen finished: tested=${rows.length}, passed=${settled.freshPassedRows.length}, pruned=${settled.pruned}, published=${screenState.published}`,
         )
       } catch (err) {
-        if (!signal.aborted) {
+        const finishedAt = nowFn()
+        if (signal.aborted) {
+          screenState.passed = 0
+          screenState.published = 0
+          screenState.passedKeys = []
+          scheduler.onCancelled('screen', intervalMs, finishedAt)
+        } else {
+          screenState.passed = 0
+          screenState.published = 0
+          screenState.passedKeys = []
           screenState.lastError = err?.message || String(err)
+          scheduler.onFailed('screen', intervalMs, screenState.lastError, finishedAt)
           writeLog('ERROR', `Built-in screen failed: ${screenState.lastError}`)
         }
       } finally {
@@ -2160,6 +2522,7 @@ function createLineEngine({
         screenAbort = null
       }
     })()
+    screenJob.catch(() => {})
 
     return getStatus()
   }
@@ -2218,8 +2581,24 @@ function createLineEngine({
     if ([0, 2, 5, 7, 10, 14, 17].includes(Number(patch.screenIntervalHours))) {
       next.screenIntervalHours = Number(patch.screenIntervalHours)
     }
+    const prevPatrolMins = Number(conditions.patrolIntervalMinutes || 0)
+    const prevScreenHrs = Number(conditions.screenIntervalHours || 0)
     conditions = next
     atomicWrite(conditionsFile, JSON.stringify(conditions, null, 2))
+    if (Number(next.patrolIntervalMinutes || 0) !== prevPatrolMins) {
+      scheduler.onIntervalChanged(
+        'patrol',
+        Number(next.patrolIntervalMinutes || 0) * 60000,
+        nowFn(),
+      )
+    }
+    if (Number(next.screenIntervalHours || 0) !== prevScreenHrs) {
+      scheduler.onIntervalChanged(
+        'screen',
+        Number(next.screenIntervalHours || 0) * 3600000,
+        nowFn(),
+      )
+    }
     return getStatus()
   }
 
@@ -2456,8 +2835,13 @@ function createLineEngine({
 
   function getStatus() {
     const savedHistory = readJsonSafe(historyFile, { history: [] })
+    const patrolSched = scheduler.getTask('patrol')
+    const screenSched = scheduler.getTask('screen')
     const latestPatrolAt =
-      patrolState.lastAt || savedHistory?.history?.[0]?.at || null
+      patrolState.lastAt ||
+      patrolSched.lastSuccessAt ||
+      savedHistory?.history?.[0]?.at ||
+      null
     const favCount = readFavoriteNodes(engineDir).length
     const cachedCount = loadCachedOvpnCandidates(
       path.join(engineDir, 'profiles'),
@@ -2465,8 +2849,25 @@ function createLineEngine({
     const frozenCount = readActiveCooldowns(engineDir).size
     return {
       engineDir,
-      patrol: { ...patrolState, lastAt: latestPatrolAt },
-      screen: { ...screenState },
+      patrol: {
+        ...patrolState,
+        lastAt: latestPatrolAt,
+        lastAttemptAt: patrolSched.lastAttemptAt,
+        lastFinishedAt: patrolSched.lastFinishedAt,
+        lastSuccessAt: patrolSched.lastSuccessAt ?? latestPatrolAt,
+        lastOutcome: patrolSched.lastOutcome,
+        consecutiveFailures: patrolSched.consecutiveFailures,
+        nextAutoRunAt: patrolSched.nextAutoRunAt,
+      },
+      screen: {
+        ...screenState,
+        lastAttemptAt: screenSched.lastAttemptAt,
+        lastFinishedAt: screenSched.lastFinishedAt,
+        lastSuccessAt: screenSched.lastSuccessAt ?? screenState.lastAt,
+        lastOutcome: screenSched.lastOutcome,
+        consecutiveFailures: screenSched.consecutiveFailures,
+        nextAutoRunAt: screenSched.nextAutoRunAt,
+      },
       conditions: { ...conditions },
       counts: {
         favorites: favCount,
@@ -2476,31 +2877,45 @@ function createLineEngine({
     }
   }
 
-  // Lightweight background scheduler for automatic patrol & screening
-  const scheduleTimer = setInterval(() => {
-    const now = Date.now()
+  function runScheduledTick() {
+    if (disposed) return { triggered: null }
+    const now = nowFn()
     const patrolMins = Number(conditions.patrolIntervalMinutes || 0)
-    if (patrolMins > 0 && !patrolState.running && !screenState.running) {
-      const status = getStatus()
-      const last = status.patrol.lastAt || 0
-      if (
-        now - last >= patrolMins * 60000 &&
-        getExitNodesForPatrol().length > 0
-      ) {
-        startPatrol().catch(() => {})
-      }
+    if (
+      patrolMins > 0 &&
+      !patrolState.running &&
+      !screenState.running &&
+      scheduler.shouldAutoRun('patrol', patrolMins * 60000, now) &&
+      getExitNodesForPatrol().length > 0 &&
+      getFrontCandidates().length > 0
+    ) {
+      startPatrol().catch(() => {})
+      return { triggered: 'patrol' }
     }
     const screenHrs = Number(conditions.screenIntervalHours || 0)
-    if (screenHrs > 0 && !screenState.running && !patrolState.running) {
-      const last = screenState.lastAt || 0
-      if (now - last >= screenHrs * 3600000) {
-        startScreen().catch(() => {})
-      }
+    if (
+      screenHrs > 0 &&
+      !screenState.running &&
+      !patrolState.running &&
+      scheduler.shouldAutoRun('screen', screenHrs * 3600000, now) &&
+      getFrontCandidates().length > 0
+    ) {
+      startScreen().catch(() => {})
+      return { triggered: 'screen' }
     }
-  }, 30000)
+    return { triggered: null }
+  }
+
+  // Lightweight background scheduler for automatic patrol & screening (C2 · P2-08)
+  const scheduleTimer = autoSchedule
+    ? setInterval(() => {
+        runScheduledTick()
+      }, 30000)
+    : null
 
   function dispose() {
-    clearInterval(scheduleTimer)
+    disposed = true
+    if (scheduleTimer) clearInterval(scheduleTimer)
     stopPatrol()
     stopScreen()
   }
@@ -2509,6 +2924,7 @@ function createLineEngine({
     getStatus,
     getFrontCandidates,
     getExitNodesForPatrol,
+    runScheduledTick,
     updateConditions,
     toggleFavorite,
     startPatrol,
@@ -2522,6 +2938,11 @@ function createLineEngine({
 module.exports = {
   createLineEngine,
   combinePatrolObservation,
+  hostOf,
+  patrolResultKey,
+  orderFrontCandidatesByHost,
+  selectLiveEntryWithDeps,
+  createTaskScheduler,
   seedEngineDirFromPredecessor,
   readQualityState,
   writeQualityState,
