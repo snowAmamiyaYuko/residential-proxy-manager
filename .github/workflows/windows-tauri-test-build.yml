@@ -1,0 +1,121 @@
+name: Windows Tauri Test Build
+
+on:
+  workflow_dispatch:
+
+env:
+  HUSKY: 0
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: short
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-x64:
+    name: Build Windows x64 Frameless Test Package
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: clippy
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: 'v1-win-verify'
+          shared-key: 'win-tauri-x64'
+          workspaces: |
+            . -> target
+          cache-all-crates: true
+          cache-workspace-crates: true
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          run_install: false
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26.15.0'
+          cache: 'pnpm'
+
+      - name: Install Dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Isolation & Architecture Guard
+        run: pnpm run arch:check
+
+      - name: Prebuild Windows Sidecar & Resources
+        run: pnpm run prebuild x86_64-pc-windows-msvc
+
+      - name: Rust Clippy & Line Probe Tests
+        working-directory: ./src-tauri
+        run: |
+          cargo clippy-all
+          cargo test --all-features --target x86_64-pc-windows-msvc feat::line_probe -- --nocapture
+
+      - name: Build Tauri Windows Release (NSIS)
+        env:
+          NODE_OPTIONS: '--max_old_space_size=4096'
+        run: pnpm tauri build --target x86_64-pc-windows-msvc -b nsis
+
+      - name: Package Portable ZIP & Collect Installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outRoot = Join-Path $PWD 'artifacts-win-x64'
+          $portableDir = Join-Path $outRoot 'ProxyManager-portable-win-x64'
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+
+          $releaseDirs = @(
+            (Join-Path $PWD 'target\x86_64-pc-windows-msvc\release'),
+            (Join-Path $PWD 'src-tauri\target\x86_64-pc-windows-msvc\release')
+          )
+          $releaseDir = $releaseDirs | Where-Object { Test-Path (Join-Path $_ 'clash-verge.exe') } | Select-Object -First 1
+          if (-not $releaseDir) {
+            throw "Release binary clash-verge.exe not found in: $($releaseDirs -join ', ')"
+          }
+
+          Copy-Item -Path (Join-Path $releaseDir 'clash-verge.exe') -Destination (Join-Path $portableDir 'ProxyManager.exe')
+          Get-ChildItem -Path $releaseDir -Filter '*.dll' -File -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item -Path $_.FullName -Destination $portableDir
+          }
+
+          $sidecar = Join-Path $PWD 'src-tauri\sidecar\verge-mihomo-x86_64-pc-windows-msvc.exe'
+          if (-not (Test-Path $sidecar)) {
+            throw "Sidecar binary not found: $sidecar"
+          }
+          Copy-Item -Path $sidecar -Destination (Join-Path $portableDir 'verge-mihomo.exe')
+
+          $resDir = Join-Path $PWD 'src-tauri\resources'
+          if (Test-Path $resDir) {
+            Copy-Item -Path $resDir -Destination (Join-Path $portableDir 'resources') -Recurse -Force
+          }
+
+          $portableZip = Join-Path $outRoot 'ProxyManager-portable-win-x64.zip'
+          Compress-Archive -Path "$portableDir\*" -DestinationPath $portableZip -Force
+
+          $nsisDir = Join-Path $releaseDir 'bundle\nsis'
+          $installers = Get-ChildItem -Path $nsisDir -Filter '*.exe' -File -ErrorAction SilentlyContinue
+          foreach ($inst in $installers) {
+            Copy-Item -Path $inst.FullName -Destination $outRoot
+          }
+
+          Remove-Item -Path $portableDir -Recurse -Force
+          Get-ChildItem -Path $outRoot | Format-Table Name, Length -AutoSize
+
+      - name: Upload Windows Test Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProxyManager-win-x64-test
+          path: artifacts-win-x64/*
+          retention-days: 7
+          if-no-files-found: error

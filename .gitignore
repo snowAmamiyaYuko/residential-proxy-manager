@@ -21,6 +21,7 @@ target
 # Local subscription state, private profiles and credentials
 /state/
 /standalone-client/state/
+/standalone-client/native-test-build/
 **/subscription-service/state/
 .env
 .env.*

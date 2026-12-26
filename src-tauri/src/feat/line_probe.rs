@@ -292,7 +292,7 @@ fn extract_probe_dns(runtime_cfg: &serde_yaml_ng::Value) -> Option<Value> {
     let direct_resolvers = |key: &str| -> Vec<String> {
         obj.get(key)
             .and_then(Value::as_array)
-            .map(|items| {
+            .map_or_else(Vec::new, |items| {
                 items
                     .iter()
                     .filter_map(Value::as_str)
@@ -301,7 +301,6 @@ fn extract_probe_dns(runtime_cfg: &serde_yaml_ng::Value) -> Option<Value> {
                     .map(ToString::to_string)
                     .collect()
             })
-            .unwrap_or_default()
     };
     let resolvers = {
         let proxy_ns = direct_resolvers("proxy-server-nameserver");
@@ -333,12 +332,10 @@ fn extract_probe_dns(runtime_cfg: &serde_yaml_ng::Value) -> Option<Value> {
 
 fn extract_probe_hosts(runtime_cfg: &serde_yaml_ng::Value) -> Option<Value> {
     let hosts = runtime_cfg.get("hosts")?;
-    let json_hosts = serde_json::to_value(hosts).ok()?;
-    let obj = json_hosts.as_object()?;
-    if obj.is_empty() {
-        return None;
+    match serde_json::to_value(hosts).ok()? {
+        Value::Object(obj) if !obj.is_empty() => Some(Value::Object(obj)),
+        _ => None,
     }
-    Some(Value::Object(obj.clone()))
 }
 
 async fn selected_nodes(uid: &str, names: &[String]) -> Result<SelectedProbeConfig> {

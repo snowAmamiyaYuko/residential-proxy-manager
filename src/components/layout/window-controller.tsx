@@ -40,7 +40,7 @@ export const WindowResizeHandles = () => {
     [currentWindow],
   )
 
-  if (OS !== 'linux' || maximized) return null
+  if ((OS !== 'linux' && OS !== 'windows') || maximized) return null
 
   return (
     <div
