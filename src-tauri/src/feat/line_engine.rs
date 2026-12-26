@@ -247,23 +247,22 @@ async fn spawn_engine_process() -> Result<EngineProcess> {
         }
     });
 
-    match time::timeout(STARTUP_TIMEOUT, ready_rx).await {
-        Ok(Ok(Ok((port, token)))) => Ok(EngineProcess {
-            port,
-            token,
-            child,
-            stdin,
-        }),
-        other => {
-            let _ = child.start_kill();
-            let _ = time::timeout(KILL_WAIT, child.wait()).await;
-            match other {
-                Ok(Ok(Err(err))) => Err(err),
-                Ok(Err(_)) => Err(anyhow!("Line engine handshake channel closed")),
-                Err(_) => Err(anyhow!("Line engine startup timed out")),
-            }
+    let err = match time::timeout(STARTUP_TIMEOUT, ready_rx).await {
+        Ok(Ok(Ok((port, token)))) => {
+            return Ok(EngineProcess {
+                port,
+                token,
+                child,
+                stdin,
+            });
         }
-    }
+        Ok(Ok(Err(err))) => err,
+        Ok(Err(_)) => anyhow!("Line engine handshake channel closed"),
+        Err(_) => anyhow!("Line engine startup timed out"),
+    };
+    let _ = child.start_kill();
+    let _ = time::timeout(KILL_WAIT, child.wait()).await;
+    Err(err)
 }
 
 async fn ensure_started() -> Result<(u16, String)> {
