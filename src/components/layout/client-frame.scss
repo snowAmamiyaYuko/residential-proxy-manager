@@ -142,16 +142,27 @@
     >header>.MuiTypography-root{font-size:15.5px;font-weight:500;color:var(--ink)}
     .base-container{min-height:0;background-color:transparent!important}
     .base-container>section{background-color:transparent!important}
-    .MuiPaper-root,.MuiCard-root{
+    .MuiPaper-root:not(.cvr-tab-pill),.MuiCard-root,.enhanced-card{
       border-radius:12px;
       background-color:var(--sub-card);
       backdrop-filter:blur(var(--sub-blur,8px));
       border:0!important;
       box-shadow:0 4px 16px #1b41650c;
     }
+    .cvr-tab-pill{
+      background-color:color-mix(in srgb,var(--hover) calc(var(--sub-alpha,62%) * .65),transparent);
+      color:var(--ink);
+      backdrop-filter:blur(var(--sub-blur,8px));
+      border:0!important;
+    }
+    .cvr-tab-pill.cvr-tab-pill--active{
+      background-color:var(--accent);
+      color:#fff;
+    }
     .MuiDivider-root{border-color:color-mix(in srgb,var(--stroke) 48%,transparent)}
     .MuiOutlinedInput-notchedOutline{border-color:color-mix(in srgb,var(--stroke) 85%,transparent)}
   }
+  &[data-skin=moon] .base-page .cvr-tab-pill.cvr-tab-pill--active{color:#0b1b35}
   .skin-auto{margin-bottom:10px;color:var(--accent)!important}
   .tools-traffic{
     background:var(--sub-card);backdrop-filter:blur(8px);border-radius:12px;display:flex;gap:20px;align-items:center;padding:10px 16px;margin-bottom:12px;box-shadow:0 4px 16px #1b41650c;

@@ -41,12 +41,15 @@ export const EnhancedCard = forwardRef<HTMLElement, EnhancedCardProps>(
 
     return (
       <Box
+        className="enhanced-card"
         sx={{
           height: '100%',
           display: 'flex',
           flexDirection: 'column',
-          borderRadius: 2,
-          backgroundColor: isDark ? '#282a36' : '#ffffff',
+          borderRadius: '12px',
+          backgroundColor: `var(--sub-card, ${isDark ? '#282a36' : '#ffffff'})`,
+          backdropFilter: 'blur(var(--sub-blur, 8px))',
+          boxShadow: '0 4px 16px #1b41650c',
         }}
         ref={ref}
       >
@@ -57,8 +60,6 @@ export const EnhancedCard = forwardRef<HTMLElement, EnhancedCardProps>(
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
-            borderBottom: 1,
-            borderColor: 'divider',
           }}
         >
           <Box

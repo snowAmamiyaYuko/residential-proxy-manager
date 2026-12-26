@@ -37,6 +37,7 @@ interface TabButtonProps {
 const TabButton: FC<TabButtonProps> = memo(
   ({ isActive, onClick, icon: Icon, label, hasIndicator = false }) => (
     <Paper
+      className={isActive ? 'cvr-tab-pill cvr-tab-pill--active' : 'cvr-tab-pill'}
       elevation={isActive ? 2 : 0}
       onClick={onClick}
       sx={{
@@ -111,10 +112,10 @@ const TabDescription: FC<TabDescriptionProps> = memo(
           color: 'text.secondary',
           p: 0.8,
           borderRadius: 1,
-          borderColor: 'primary.main',
+          borderColor: 'color-mix(in srgb, var(--accent, #275cae) 40%, transparent)',
           borderWidth: 1,
           borderStyle: 'solid',
-          backgroundColor: 'background.paper',
+          backgroundColor: 'transparent',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
