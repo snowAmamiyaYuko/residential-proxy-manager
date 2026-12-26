@@ -356,11 +356,11 @@ async fn handle_parent_message(msg: Value, stdin: Arc<Mutex<ChildStdin>>) {
 }
 
 async fn spawn_engine_process() -> Result<EngineProcess> {
-    let host_script = find_host_script()?;
-    let app_home = dirs::app_home_dir()?;
+    let host_script = dunce::simplified(&find_host_script()?).to_path_buf();
+    let app_home = dunce::simplified(&dirs::app_home_dir()?).to_path_buf();
     let engine_dir = app_home.join("line-engine");
     let core = Config::verge().await.latest_arc().get_valid_clash_core();
-    let mihomo_bin = dirs::clash_core_path(core.as_str())?;
+    let mihomo_bin = dunce::simplified(&dirs::clash_core_path(core.as_str())?).to_path_buf();
     let node_bin = resolve_node_binary();
 
     let mut command = Command::new(&node_bin);

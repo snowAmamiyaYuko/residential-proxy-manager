@@ -5,6 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const crypto = require('node:crypto')
 const readline = require('node:readline')
+const { pathToFileURL } = require('node:url')
 
 const {
   createLineEngine,
@@ -25,10 +26,18 @@ const ARCHIVE_MAX_BYTES = 12 * 1024 * 1024
 const MAX_BODY_BYTES = 256 * 1024
 const CANDIDATE_OVERLAY_RE = /\.candidate\.[^/\\]+\.json$/
 
+function stripWinVerbatim(p) {
+  const s = String(p || '')
+  if (s.startsWith('\\\\?\\UNC\\')) return '\\\\' + s.slice(8)
+  if (s.startsWith('\\\\?\\')) return s.slice(4)
+  return s
+}
+
 function resolveModuleCandidate(bundledName, repoRelPath) {
-  const bundled = path.join(__dirname, bundledName)
+  const baseDir = stripWinVerbatim(__dirname)
+  const bundled = path.join(baseDir, bundledName)
   if (fs.existsSync(bundled)) return bundled
-  const repoRoot = path.resolve(__dirname, '..', '..')
+  const repoRoot = path.resolve(baseDir, '..', '..')
   return path.join(repoRoot, repoRelPath)
 }
 
@@ -269,11 +278,11 @@ async function createNativeEngineHost({
   liveProxiesTimeoutMs = 5000,
   bindHttp = true,
 } = {}) {
-  const resolvedAppHome = String(appHome || '').trim()
+  const resolvedAppHome = stripWinVerbatim(appHome).trim()
   const resolvedEngineDir =
-    String(engineDir || '').trim() ||
+    stripWinVerbatim(engineDir).trim() ||
     (resolvedAppHome ? path.join(resolvedAppHome, 'line-engine') : '')
-  const resolvedMihomoBin = String(mihomoBin || '').trim()
+  const resolvedMihomoBin = stripWinVerbatim(mihomoBin).trim()
 
   if (!resolvedAppHome || !resolvedEngineDir || !resolvedMihomoBin) {
     throw new Error(
@@ -308,11 +317,13 @@ async function createNativeEngineHost({
     path.join('src', 'services', 'quality-library.ts'),
   )
 
-  const yamlLib = await import('file:///' + yamlPath.replace(/\\/g, '/'))
+  const yamlLib = await import(pathToFileURL(stripWinVerbatim(yamlPath)).href)
   const composerLib = await import(
-    'file:///' + composerPath.replace(/\\/g, '/')
+    pathToFileURL(stripWinVerbatim(composerPath)).href
   )
-  const qualityLib = await import('file:///' + qualityPath.replace(/\\/g, '/'))
+  const qualityLib = await import(
+    pathToFileURL(stripWinVerbatim(qualityPath)).href
+  )
 
   const pendingParentRequests = new Map()
   let requestSeq = 0

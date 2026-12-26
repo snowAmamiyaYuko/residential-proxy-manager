@@ -253,9 +253,16 @@ async function testN1OutOfRepoIsolatedBundle() {
       port: 1194,
     })
 
+    const hostScriptPath = path.join(bundleCopy, 'native-engine-host.cjs')
+    // On Windows, Tauri's resource_dir() returns a `\\?\` verbatim path.
+    // Exercise that exact verbatim prefix so ERR_INVALID_FILE_URL_PATH can never regress.
+    const spawnHostArg =
+      process.platform === 'win32'
+        ? `\\\\?\\${path.resolve(hostScriptPath)}`
+        : hostScriptPath
     child = spawn(
       process.execPath,
-      [path.join(bundleCopy, 'native-engine-host.cjs')],
+      [spawnHostArg],
       {
         cwd: isolatedRoot,
         env: {
