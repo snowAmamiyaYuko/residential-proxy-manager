@@ -18,6 +18,15 @@ pub async fn measure_line_exits(profile_uid: String, nodes: Vec<String>) -> CmdR
 
 #[tauri::command]
 #[specta::specta]
+pub async fn line_engine_call(
+    action: String,
+    payload: Option<serde_json::Value>,
+) -> CmdResult<serde_json::Value> {
+    crate::feat::line_engine::call(&action, payload).await.stringify_err()
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn set_proxy_chain(
     profile_uid: String,
     group_names: Vec<tristr::alias::String>,

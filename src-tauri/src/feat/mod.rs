@@ -7,6 +7,7 @@ mod effects;
 mod executor;
 mod icon;
 mod listener;
+pub(crate) mod line_engine;
 pub(crate) mod line_probe;
 mod profile;
 mod proxy;

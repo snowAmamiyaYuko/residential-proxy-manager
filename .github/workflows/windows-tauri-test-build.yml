@@ -54,7 +54,9 @@ jobs:
         run: pnpm run arch:check
 
       - name: Prebuild Windows Sidecar & Resources
-        run: pnpm run prebuild x86_64-pc-windows-msvc
+        run: |
+          pnpm run prebuild x86_64-pc-windows-msvc
+          node scripts/prepare-line-engine-bundle.mjs
 
       - name: Rust Clippy & Line Probe Tests
         working-directory: ./src-tauri

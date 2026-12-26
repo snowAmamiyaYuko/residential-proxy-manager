@@ -23,11 +23,14 @@ static CANCEL: Notify = Notify::const_new();
 const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const STDERR_LIMIT: usize = 512;
 const STDERR_CAPTURE_LIMIT: usize = 4096;
-const TOTAL_PROBE_TIMEOUT: Duration = Duration::from_secs(21);
+const TOTAL_PROBE_TIMEOUT: Duration = Duration::from_secs(24);
 const PORT_WAIT_TIMEOUT: Duration = Duration::from_secs(4);
 const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 const STDERR_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
-const IP_ENDPOINTS: &[&str] = &["http://ip-api.com/json/?fields=status,query"];
+const IP_ENDPOINTS: &[&str] = &[
+    "http://ip-api.com/json/?fields=status,query",
+    "https://my.ippure.com/v1/info",
+];
 
 const SECRET_FIELD_KEYS: &[&str] = &[
     "password",
@@ -264,8 +267,9 @@ async fn public_ip(port: u16, auth: &str) -> Option<String> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .proxy(proxy)
+        .user_agent("ProxyManager/2.6")
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(9))
+        .timeout(Duration::from_secs(8))
         .build()
         .ok()?;
     for &url in IP_ENDPOINTS {

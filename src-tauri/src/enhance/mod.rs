@@ -245,6 +245,120 @@ async fn read_dns_settings(enabled: bool) -> Option<Mapping> {
     serde_yaml_ng::from_str(&yaml).ok()
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeOverlayFile {
+    target_group: Option<std::string::String>,
+    #[serde(default)]
+    proxies: Vec<serde_json::Value>,
+}
+
+fn load_line_engine_overlay(profile_uid: &str) -> Option<RuntimeOverlayFile> {
+    if profile_uid.is_empty()
+        || profile_uid.contains('/')
+        || profile_uid.contains('\\')
+        || profile_uid.contains("..")
+    {
+        return None;
+    }
+    let overlay_path = dirs::app_home_dir()
+        .ok()?
+        .join("line-engine")
+        .join("runtime-overlay")
+        .join(format!("{profile_uid}.json"));
+    let raw = std::fs::read_to_string(overlay_path).ok()?;
+    let overlay = serde_json::from_str::<RuntimeOverlayFile>(&raw).ok()?;
+    (!overlay.proxies.is_empty()).then_some(overlay)
+}
+
+fn append_overlay_names_to_group(
+    config: &mut Mapping,
+    preferred: Option<&str>,
+    added_names: Vec<std::string::String>,
+) {
+    let Some(groups) = config
+        .get_mut("proxy-groups")
+        .and_then(serde_yaml_ng::Value::as_sequence_mut)
+    else {
+        return;
+    };
+    let target_idx = preferred
+        .and_then(|wanted| {
+            groups.iter().position(|g| {
+                g.get("name").and_then(serde_yaml_ng::Value::as_str) == Some(wanted)
+            })
+        })
+        .or_else(|| {
+            groups
+                .iter()
+                .position(|g| g.get("name").and_then(serde_yaml_ng::Value::as_str) == Some("Proxies"))
+        })
+        .or_else(|| {
+            groups
+                .iter()
+                .position(|g| g.get("type").and_then(serde_yaml_ng::Value::as_str) == Some("select"))
+        });
+    let Some(group_map) = target_idx
+        .and_then(|idx| groups.get_mut(idx))
+        .and_then(serde_yaml_ng::Value::as_mapping_mut)
+    else {
+        return;
+    };
+    let members_val = group_map
+        .entry(serde_yaml_ng::Value::String("proxies".to_owned()))
+        .or_insert_with(|| serde_yaml_ng::Value::Sequence(Vec::new()));
+    let Some(members) = members_val.as_sequence_mut() else {
+        return;
+    };
+    let mut member_set: HashSet<std::string::String> = members
+        .iter()
+        .filter_map(serde_yaml_ng::Value::as_str)
+        .map(ToOwned::to_owned)
+        .collect();
+    for name in added_names {
+        if member_set.insert(name.clone()) {
+            members.push(serde_yaml_ng::Value::String(name));
+        }
+    }
+}
+
+fn apply_line_engine_overlay(config: &mut Mapping, profile_uid: &str) {
+    let Some(overlay) = load_line_engine_overlay(profile_uid) else {
+        return;
+    };
+    let proxies_seq = config
+        .entry(serde_yaml_ng::Value::String("proxies".to_owned()))
+        .or_insert_with(|| serde_yaml_ng::Value::Sequence(Vec::new()));
+    let Some(proxies_list) = proxies_seq.as_sequence_mut() else {
+        return;
+    };
+    let mut existing_names: HashSet<std::string::String> = proxies_list
+        .iter()
+        .filter_map(|node| node.get("name").and_then(serde_yaml_ng::Value::as_str))
+        .map(ToOwned::to_owned)
+        .collect();
+    let mut added_names = Vec::new();
+    for proxy_json in overlay.proxies {
+        let Ok(yaml_val) = serde_yaml_ng::to_value(proxy_json) else {
+            continue;
+        };
+        let Some(name) = yaml_val
+            .get("name")
+            .and_then(serde_yaml_ng::Value::as_str)
+            .map(ToOwned::to_owned)
+        else {
+            continue;
+        };
+        if !name.is_empty() && existing_names.insert(name.clone()) {
+            proxies_list.push(yaml_val);
+            added_names.push(name);
+        }
+    }
+    if !added_names.is_empty() {
+        append_overlay_names_to_group(config, overlay.target_group.as_deref(), added_names);
+    }
+}
+
 /// Returns the enhanced profile, its original keys, script logs, and DNS override decision.
 pub async fn render_runtime_config(
     profiles: &IProfiles,
@@ -271,6 +385,7 @@ pub async fn render_runtime_config(
         clash_verge_profile_script::execute,
     )
     .await;
+    apply_line_engine_overlay(&mut config, profile_uid);
     if let Ok(item) = profiles.get_item(profile_uid) {
         proxy_chain::apply(&mut config, item);
     }

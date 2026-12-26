@@ -25,7 +25,7 @@ const {
   readExcludedIdentitiesForEngine,
   resolveNodeIdentity,
 } = require('./line-engine.cjs')
-const { httpGetViaProxy } = require('./ovpn-feed.cjs')
+const { httpGetViaProxy, httpsDownloadViaProxy } = require('./ovpn-feed.cjs')
 const {
   DEFAULT_MAX_BODY_BYTES,
   LARGE_BODY_MAX_BYTES,
@@ -239,7 +239,7 @@ function applyRuntimeOverrides(
 
 const PROBE_STDERR_LIMIT_BYTES = 512
 const PROBE_CAPTURE_LIMIT_BYTES = 4096
-const PROBE_TOTAL_TIMEOUT_MS = 21_000
+const PROBE_TOTAL_TIMEOUT_MS = 24_000
 const PROBE_PORT_WAIT_MS = 4_000
 const PROBE_REAP_TIMEOUT_MS = 2_000
 const OWNED_CANDIDATE_FILE_RE = /^runtime-config\.candidate\.(\d+)\.(\d+)\.yaml$/
@@ -550,15 +550,14 @@ async function runDualHopProbeProcess({
 }
 
 async function queryPublicIpThroughProbe(proxyPort, authHeader) {
-  // Unified exit IP lookup via ip-api.com (free JSON endpoint requires HTTP;
-  // HTTPS returns 403 SSL unavailable on free tier).
+  // Primary: ip-api.com (free JSON endpoint uses HTTP).
   try {
     const text = await httpGetViaProxy({
       host: 'ip-api.com',
       reqPath: '/json/?fields=status,query',
       proxyPort,
       authHeader,
-      timeout: 9000,
+      timeout: 8000,
       maxBytes: 32768,
     })
     const parsed = JSON.parse(String(text || '').trim())
@@ -566,6 +565,20 @@ async function queryPublicIpThroughProbe(proxyPort, authHeader) {
       parsed?.status === 'success' && typeof parsed?.query === 'string'
         ? parsed.query.trim()
         : ''
+    if (net.isIP(ip)) return ip
+  } catch {}
+  // Fallback: IPPure (HTTPS) when ip-api.com is rate-limited or unreachable on some exits.
+  try {
+    const text = await httpsDownloadViaProxy({
+      host: 'my.ippure.com',
+      reqPath: '/v1/info',
+      proxyPort,
+      authHeader,
+      timeout: 8000,
+      maxBytes: 65536,
+    })
+    const parsed = JSON.parse(String(text || '').trim())
+    const ip = typeof parsed?.ip === 'string' ? parsed.ip.trim() : ''
     if (net.isIP(ip)) return ip
   } catch {}
   return ''

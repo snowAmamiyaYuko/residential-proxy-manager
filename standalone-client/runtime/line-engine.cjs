@@ -2080,29 +2080,51 @@ function createLineEngine({
   }
 
   async function readPublicIp(port, signal) {
-    // Unified IP confirmation via ip-api.com (free JSON endpoint uses HTTP;
-    // HTTPS returns 403 on free tier).
-    const text = await httpGetViaProxy({
-      host: 'ip-api.com',
-      reqPath: '/json/?fields=status,query',
-      proxyPort: port,
-      timeout: 12000,
-      maxBytes: 32768,
-      signal,
-    })
-    let ip = ''
+    // Primary: ip-api.com (free JSON endpoint uses HTTP; HTTPS returns 403 on free tier).
+    let lastErr = null
     try {
+      const text = await httpGetViaProxy({
+        host: 'ip-api.com',
+        reqPath: '/json/?fields=status,query',
+        proxyPort: port,
+        timeout: 9000,
+        maxBytes: 32768,
+        signal,
+      })
       const parsed = JSON.parse(text)
-      if (parsed?.status === 'success' && typeof parsed?.query === 'string') {
-        ip = parsed.query.trim()
-      }
-    } catch {}
-    if (!net.isIP(ip)) {
+      const ip =
+        parsed?.status === 'success' && typeof parsed?.query === 'string'
+          ? parsed.query.trim()
+          : ''
+      if (net.isIP(ip)) return ip
       const err = new Error('Missing exit IP')
       err.code = 'INVALID_IP_REPLY'
-      throw err
+      lastErr = err
+    } catch (err) {
+      signal?.throwIfAborted?.()
+      lastErr = err
     }
-    return ip
+    // Fallback: IPPure (HTTPS) when ip-api.com fails or rate-limits a node.
+    try {
+      const text = await httpsDownloadViaProxy({
+        host: 'my.ippure.com',
+        reqPath: '/v1/info',
+        proxyPort: port,
+        timeout: 9000,
+        maxBytes: 65536,
+        signal,
+      })
+      const parsed = JSON.parse(text)
+      const ip = typeof parsed?.ip === 'string' ? parsed.ip.trim() : ''
+      if (net.isIP(ip)) return ip
+      const err = new Error('Missing exit IP')
+      err.code = 'INVALID_IP_REPLY'
+      lastErr = err
+    } catch (err) {
+      signal?.throwIfAborted?.()
+      lastErr = err
+    }
+    throw lastErr || Object.assign(new Error('Missing exit IP'), { code: 'INVALID_IP_REPLY' })
   }
 
   async function selectLiveEntry(fronts, signal) {
@@ -2150,7 +2172,8 @@ function createLineEngine({
       signal.throwIfAborted()
       lookupError =
         err.code === 'INVALID_IP_REPLY' ||
-        String(err.message || '').startsWith('ip-api.com HTTP ')
+        String(err.message || '').startsWith('ip-api.com HTTP ') ||
+        String(err.message || '').startsWith('my.ippure.com HTTP ')
     }
     try {
       const q = `/delay?url=${encodeURIComponent(DELAY_URL)}&timeout=6000`

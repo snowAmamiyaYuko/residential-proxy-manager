@@ -170,6 +170,7 @@ pub(crate) async fn run_exit_cleanup_flow(stop_failed_notice: NoticeStatus) -> C
 
 pub async fn quit() {
     logging!(debug, Type::System, "启动退出流程");
+    crate::feat::line_engine::shutdown().await;
     let cleanup_result = run_exit_cleanup_flow(NoticeStatus::AppQuitCoreStopFailed).await;
 
     utils::server::shutdown_embedded_server();
@@ -260,6 +261,7 @@ async fn clean_session_ending_best_effort() -> CleanupResult {
         Type::System,
         "Starting bounded session-ending best-effort cleanup"
     );
+    crate::feat::line_engine::shutdown().await;
 
     let result = run_session_ending_cleanup_transition(
         || async {

@@ -165,6 +165,10 @@ export function measureLineExits(profileUid: string, nodes: string[]) {
   return commands.measureLineExits(profileUid, nodes)
 }
 
+export function lineEngineCall(action: string, payload?: JsonValue | null) {
+  return commands.lineEngineCall(action, payload ?? null)
+}
+
 // getClashLogs matches both patterns against every log line.
 const CLASH_LOG_REGEX = /time="(.+?)"\s+level=(.+?)\s+msg="(.+?)"/
 const CLASH_LOG_NEW_REGEX = /(.+?)\s+(.+?)\s+(.+)/

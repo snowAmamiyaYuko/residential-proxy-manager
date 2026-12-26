@@ -11,6 +11,7 @@ import {
   type LineRecord,
   type MountedArchive,
 } from '@/services/line-archive'
+import { getTauriArchiveMount } from '@/services/line-engine-bridge'
 import { useQuery } from '@/services/query-client'
 
 type Source = Parameters<typeof loadArchive>[0]
@@ -73,7 +74,7 @@ export function useLineArchive() {
 
   useEffect(() => {
     if (autoMountedRef.current || data) return
-    const hostMount = getMountedArchive()
+    const hostMount = getMountedArchive() ?? getTauriArchiveMount()
     if (!hostMount) return
     autoMountedRef.current = true
     // R-P1-07: Only allow empty state directory for the recognized built-in engine mount.
@@ -94,7 +95,9 @@ export function useLineArchive() {
           failures = 0
           if (!cancelled) setFailed(false)
           if (!cancelled && stamp !== data.stamp) {
-            const isBuiltInHost = mount === getMountedArchive()
+            const isBuiltInHost =
+              mount === getMountedArchive() ||
+              mount === getTauriArchiveMount()
             const archive = await loadArchive(mount.read, {
               allowEmpty: isBuiltInHost,
             })
