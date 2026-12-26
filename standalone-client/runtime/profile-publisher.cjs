@@ -696,6 +696,8 @@ function createProfilePublisher({
     requiredRefNames = new Set(),
     isAutoPublish = false,
     allowEmptyReplace = false,
+    precomputedProtectedNodes = null,
+    signal,
   }) {
     if (isAutoPublish && autoPublishPaused) {
       throw new Error(
@@ -708,7 +710,13 @@ function createProfilePublisher({
     // candidate or favorite for a different node can ever hijack an active exit!
     const prevManifest = structuredClone(manifest)
     const prevEntry = prevManifest.byProfile[targetUid]
-    const protectedNodes = await collectProtectedNodeNames(targetUid)
+    const protectedNodes =
+      precomputedProtectedNodes instanceof Set
+        ? precomputedProtectedNodes
+        : await collectProtectedNodeNames(targetUid)
+    if (!precomputedProtectedNodes && signal?.aborted) {
+      throw signal.reason || new Error('Publish cancelled')
+    }
     const protectedPrevByName = new Map()
     const mergedRequired = new Set(requiredRefNames)
     for (const prevRef of prevEntry?.refs || []) {
@@ -1013,6 +1021,7 @@ function createProfilePublisher({
     isAutoPublish = true,
     signal,
     onBeforeCommit,
+    onEnterCommit,
   }) {
     if (signal?.aborted) {
       throw signal.reason || new Error('Publish cancelled')
@@ -1037,25 +1046,26 @@ function createProfilePublisher({
 
       const currentBaseYaml = readBaseProfileYaml(targetUid)
       const currentFingerprint = sha256Text(currentBaseYaml)
+      // Single async active-node lookup inside the serial lock; reused in
+      // commitOverlayUnlocked so there is NO second cancellable gap after commit starts.
       const protectedNodes = await collectProtectedNodeNames(targetUid)
+
+      // C2 · P2-08 FINAL CANCELLATION DECISION POINT:
+      // Every abort up to here exits cleanly with 0 reloads and 0 disk mutations.
+      // Once this check passes, we synchronously cross the non-cancellable commit
+      // boundary (`onEnterCommit`) before executing any irreversible write/reload.
       if (signal?.aborted) {
         throw signal.reason || new Error('Publish cancelled')
       }
-      // C2 · P2-08: Commit staged screening local state (auto-favorites, labels,
-      // quality-state, cooldowns) ONLY after acquiring the serial queue AND
-      // verifying the run has not been cancelled or invalidated by baseline drift.
+      if (typeof onEnterCommit === 'function') {
+        onEnterCommit()
+      }
       if (typeof onBeforeCommit === 'function') {
         await onBeforeCommit()
-        if (signal?.aborted) {
-          throw signal.reason || new Error('Publish cancelled')
-        }
       }
       const excludedFavKeySet =
         await collectExcludedFavoriteKeys(excludedFavoriteKeys)
       const excludedIdSet = await collectExcludedIdentities()
-      if (signal?.aborted) {
-        throw signal.reason || new Error('Publish cancelled')
-      }
 
       const prevEntry = manifest.byProfile[targetUid]
       // A3-1: Index active protected refs BEFORE merging incoming candidates or
@@ -1156,6 +1166,7 @@ function createProfilePublisher({
         requiredRefNames,
         isAutoPublish,
         allowEmptyReplace: nextRefs.length === 0,
+        precomputedProtectedNodes: protectedNodes,
       })
     })
   }

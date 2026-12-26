@@ -24,6 +24,7 @@ export interface LineEngineStatus {
   screen: {
     running: boolean
     stage: string
+    cancellable?: boolean
     done: number
     total: number
     passed: number
@@ -34,6 +35,8 @@ export interface LineEngineStatus {
     lastAt: number | null
     lastError: string
   }
+  cancelAccepted?: boolean
+  cancelRejectedReason?: string
   conditions: EngineConditions
   counts: {
     favorites: number

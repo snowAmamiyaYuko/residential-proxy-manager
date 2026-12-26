@@ -2799,6 +2799,7 @@ async function startDesktopClient(options = {}) {
       excludedFavoriteKeys,
       signal,
       onBeforeCommit,
+      onEnterCommit,
     }) =>
       profilePublisher.publishOverlay({
         baseline,
@@ -2807,6 +2808,7 @@ async function startDesktopClient(options = {}) {
         excludedFavoriteKeys,
         signal,
         onBeforeCommit,
+        onEnterCommit,
       }),
     onAddFavoriteAtomic: async ({ refKey, node, ref, targetUid }) =>
       profilePublisher.addFavoriteAtomic({ refKey, node, ref, targetUid }),

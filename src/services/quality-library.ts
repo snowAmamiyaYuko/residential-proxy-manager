@@ -1021,21 +1021,98 @@ function mapArchivePatrolState(state: Check['state']): PatrolOutcome['state'] {
   return 'error'
 }
 
+export function endpointFromProfileIdentity(
+  identity: string | undefined,
+): string | undefined {
+  if (typeof identity !== 'string') return undefined
+  const trimmed = identity.trim()
+  if (!trimmed) return undefined
+  const ovpn = /^OVPN (TCP|UDP) ([^:\s]+):(\d+) [a-f0-9]{8}$/i.exec(trimmed)
+  if (ovpn) {
+    const proto = ovpn[1].toLowerCase()
+    const rawHost = ovpn[2].trim().replace(/^\[|\]$/g, '').replace(/\.$/, '')
+    const host = (normalizeIp(rawHost) ?? rawHost).toLowerCase()
+    const port = Number(ovpn[3])
+    if (host && Number.isInteger(port) && port >= 1 && port <= 65535) {
+      return `openvpn|${proto}||${host}:${port}`
+    }
+  }
+  const https = /^HTTPS ([^:\s]+):(\d+) [a-f0-9]{8}$/i.exec(trimmed)
+  if (https) {
+    const rawHost = https[1].trim().replace(/^\[|\]$/g, '').replace(/\.$/, '')
+    const host = (normalizeIp(rawHost) ?? rawHost).toLowerCase()
+    const port = Number(https[2])
+    if (host && Number.isInteger(port) && port >= 1 && port <= 65535) {
+      return `http||tls|${host}:${port}`
+    }
+  }
+  return undefined
+}
+
+function normalizeEndpointTag(endpoint: string | undefined): string {
+  return typeof endpoint === 'string' ? endpoint.trim().toLowerCase() : ''
+}
+
+/**
+ * Single shared patrol-check matcher (C1 · P1-09) used by both preflight
+ * (`entriesFromArchive`) and Home chain selection (`buildHomeChainChoices`):
+ * - When `target.endpoint` is known and checks carry endpoints, matches ONLY
+ *   the exact same endpoint (order-independent; never borrows another endpoint's
+ *   status or IP).
+ * - Falls back to legacy endpoint-less checks when no check carries an endpoint.
+ * - When `target.endpoint` is unknown and multiple distinct endpoints exist
+ *   under the same display-name key, fails closed (returns `[]`) to prevent
+ *   cross-endpoint misattribution.
+ */
+export function matchPatrolChecksForTarget(
+  checks: readonly Check[],
+  target: { key?: string; endpoint?: string },
+): Check[] {
+  const targetEp = normalizeEndpointTag(target.endpoint)
+  const targetKey = typeof target.key === 'string' ? target.key : ''
+
+  const sameKey = targetKey
+    ? checks.filter((c) => c.key === targetKey)
+    : []
+
+  if (sameKey.length > 0) {
+    const withEp = sameKey.filter((c) => Boolean(normalizeEndpointTag(c.endpoint)))
+    if (withEp.length > 0) {
+      if (targetEp) {
+        return withEp.filter((c) => normalizeEndpointTag(c.endpoint) === targetEp)
+      }
+      const distinctEps = new Set(withEp.map((c) => normalizeEndpointTag(c.endpoint)))
+      return distinctEps.size === 1 ? sameKey : []
+    }
+    return sameKey
+  }
+
+  if (targetEp) {
+    return checks.filter((c) => normalizeEndpointTag(c.endpoint) === targetEp)
+  }
+  return []
+}
+
+export function findLatestPatrolCheckForTarget(
+  checks: readonly Check[],
+  target: { key?: string; endpoint?: string },
+): Check | undefined {
+  const matched = matchPatrolChecksForTarget(checks, target)
+  let best: Check | undefined
+  for (const row of matched) {
+    if (!best || row.at > best.at) {
+      best = row
+    }
+  }
+  return best
+}
+
 export function entriesFromArchive(
   archive: Archive,
   conditions: ScreeningConditions,
   now = Date.now(),
 ): QualityNodeEntry[] {
-  const checksByKey = new Map<string, Check[]>()
-  for (const check of archive.checks) {
-    if (check.state === 'pending') continue
-    const list = checksByKey.get(check.key) ?? []
-    list.push(check)
-    checksByKey.set(check.key, list)
-  }
-  for (const list of checksByKey.values()) {
-    list.sort((a, b) => a.at - b.at)
-  }
+  const nonPendingChecks = archive.checks.filter((c) => c.state !== 'pending')
 
   return archive.lines.map((line) => {
     const protocol: ExitProtocol = line.protocol.toUpperCase().includes('HTTPS')
@@ -1055,7 +1132,11 @@ export function entriesFromArchive(
         : Boolean(line.inLatestRound)
 
     const location = line.location !== '—' ? line.location : undefined
-    const checks = checksByKey.get(line.key) ?? []
+    const targetEndpoint = endpointFromProfileIdentity(line.profileId)
+    const checks = matchPatrolChecksForTarget(nonPendingChecks, {
+      key: line.key,
+      endpoint: targetEndpoint,
+    }).sort((a, b) => a.at - b.at)
 
     // Build chronological event stream merging bounded screening events and patrol
     // checks so interleaved IP drift, core rejections, slow-threshold Filtered

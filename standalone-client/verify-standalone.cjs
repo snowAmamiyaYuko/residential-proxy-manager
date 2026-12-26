@@ -6409,6 +6409,266 @@ const yaml = require('js-yaml')
       )
     }
 
+    // --- Round 21 Codex Batch C Final Closure Test: C2 Single Irreversible Commit Boundary ---
+    {
+      const runC2BoundaryCase = async (mode) => {
+        const dir = path.join(tmpRoot, `c2-r21-${mode}`)
+        fs.mkdirSync(path.join(dir, 'profiles'), { recursive: true })
+        fs.mkdirSync(path.join(dir, 'favorites'), { recursive: true })
+        const cId = 'OVPN TCP 198.51.141.1:1194 C2210001'
+        const cFile = '198.51.141.1-1194-tcp-client-c221000100000000.ovpn'
+        const cFullPath = path.join(dir, 'profiles', cFile)
+        fs.writeFileSync(
+          cFullPath,
+          fakeOvpn
+            .replace('proto tcp', 'proto tcp-client')
+            .replace('198.51.100.42', '198.51.141.1'),
+          'utf8',
+        )
+        const cNode = {
+          name: cId,
+          type: 'openvpn',
+          server: '198.51.141.1',
+          port: 1194,
+          proto: 'tcp',
+        }
+        const tNow = 1_776_000_000_000
+        let reloads = 0
+        let protectedReads = 0
+        let gateQueue = null
+        let releaseQueue = null
+        let gateProtected = null
+        let releaseProtected = null
+        let gateReload = null
+        let releaseReload = null
+        let onProtectedEntered = null
+        let onReloadEntered = null
+
+        if (mode === 'queue_stop' || mode === 'queue_dispose') {
+          gateQueue = new Promise((r) => {
+            releaseQueue = r
+          })
+        }
+        if (mode === 'protected_stop') {
+          gateProtected = new Promise((r) => {
+            releaseProtected = r
+          })
+        }
+        if (mode === 'reload_stop' || mode === 'reload_dispose') {
+          gateReload = new Promise((r) => {
+            releaseReload = r
+          })
+        }
+
+        const makePub = () =>
+          createProfilePublisher({
+            engineDir: dir,
+            composerLib: composerModC,
+            getCurrentUid: () => 'p-r21',
+            readBaseProfileYaml: () => 'proxies: []\n',
+            getProtectedActiveNodeNames: async () => {
+              protectedReads++
+              if (onProtectedEntered) onProtectedEntered()
+              if (gateProtected) await gateProtected
+              return []
+            },
+            reloadCoreConfig: async () => {
+              reloads++
+              if (onReloadEntered) onReloadEntered()
+              if (gateReload) await gateReload
+            },
+            runSerialized: async (fn) => {
+              if (gateQueue) await gateQueue
+              return fn()
+            },
+          })
+
+        const pub = makePub()
+        const eng = createLineEngine({
+          mihomoBin: 'mihomo',
+          coreHome: path.join(dir, 'core'),
+          engineDir: dir,
+          composerLib: composerModC,
+          qualityLib,
+          nowFn: () => tNow,
+          autoSchedule: false,
+          getActiveConfig: () => ({
+            proxies: [
+              { name: 'HK-01', type: 'ss', server: 'hk-r21.example.test', port: 443 },
+            ],
+            'proxy-groups': [{ name: 'Proxy', type: 'select', proxies: ['HK-01'] }],
+            rules: ['MATCH,Proxy'],
+          }),
+          getRoleContext: () => ({
+            attachedExitNames: [],
+            confirmedFrontNames: ['HK-01'],
+          }),
+          capturePublishBaseline: () => pub.captureBaseline(),
+          verifyPublishBaseline: (b) => pub.verifyBaseline(b),
+          getReferencedCandidateFiles: () => pub.getReferencedCandidateFiles(),
+          onPublishExits: (payload) => pub.publishOverlay(payload),
+          _screenProbe: async () => ({
+            total: 1,
+            byProfileId: new Map([[cId, { node: cNode, fullPath: cFullPath }]]),
+            rows: [
+              {
+                Profile: cId,
+                Status: 'Passed',
+                ExitIP: '203.0.113.141',
+                FraudScore: 1,
+                Residential: true,
+                Mbps: 65,
+                DelayMs: 75,
+                Country: 'JP',
+                Region: 'Tokyo',
+                City: 'Minato',
+                CheckedAt: new Date(tNow).toISOString(),
+              },
+            ],
+            bench: { dispose: async () => {} },
+            entry: { dispose: async () => {} },
+          }),
+        })
+        eng.updateConditions({
+          favoriteMode: 'auto',
+          publishMode: 'combined',
+          patrolIntervalMinutes: 0,
+          screenIntervalHours: 2,
+        })
+
+        const flush = async () => {
+          for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r))
+        }
+
+        let stopRes = null
+        let stageAtReload = ''
+        let cancellableAtReload = null
+
+        const protectedHit = new Promise((r) => {
+          onProtectedEntered = r
+        })
+        const reloadHit = new Promise((r) => {
+          onReloadEntered = r
+        })
+
+        await eng.startScreen()
+
+        if (mode === 'queue_stop') {
+          await flush()
+          stopRes = eng.stopScreen()
+          releaseQueue()
+        } else if (mode === 'queue_dispose') {
+          await flush()
+          eng.dispose()
+          releaseQueue()
+        } else if (mode === 'protected_stop') {
+          await protectedHit
+          stopRes = eng.stopScreen()
+          releaseProtected()
+        } else if (mode === 'reload_stop') {
+          await reloadHit
+          stageAtReload = eng.getStatus().screen.stage
+          cancellableAtReload = eng.getStatus().screen.cancellable
+          stopRes = eng.stopScreen()
+          releaseReload()
+        } else if (mode === 'reload_dispose') {
+          await reloadHit
+          stageAtReload = eng.getStatus().screen.stage
+          cancellableAtReload = eng.getStatus().screen.cancellable
+          eng.dispose()
+          releaseReload()
+        }
+
+        await flush()
+        const st = eng.getStatus().screen
+        const rebuiltRefs = makePub().getRefsForProfile('p-r21').length
+        const favCount = fs.readdirSync(path.join(dir, 'favorites')).length
+        const reportsDir = path.join(dir, 'reports')
+        const reportCount = fs.existsSync(reportsDir)
+          ? fs.readdirSync(reportsDir).length
+          : 0
+        eng.dispose()
+        return {
+          reloads,
+          protectedReads,
+          rebuiltRefs,
+          favCount,
+          reportCount,
+          stopRes,
+          stageAtReload,
+          cancellableAtReload,
+          lastOutcome: st.lastOutcome,
+          published: st.published,
+          lastSuccessAt: st.lastSuccessAt,
+          running: st.running,
+        }
+      }
+
+      // 1. Queued in runSerialized -> cancelled, 0 reloads, 0 refs/favs/reports
+      for (const m of ['queue_stop', 'queue_dispose']) {
+        const res = await runC2BoundaryCase(m)
+        assert.equal(res.reloads, 0, `C2 R21 ${m}: 0 reloads`)
+        assert.equal(res.rebuiltRefs, 0)
+        assert.equal(res.favCount, 0)
+        assert.equal(res.reportCount, 0)
+        assert.equal(res.lastOutcome, 'cancelled')
+        assert.equal(res.lastSuccessAt, null)
+        assert.equal(res.running, false)
+        if (m === 'queue_stop') assert.equal(res.stopRes.cancelAccepted, true)
+      }
+
+      // 2. Stopped while awaiting single getProtectedActiveNodeNames -> cancelled, 0 reloads, 0 refs/favs/reports
+      const resProt = await runC2BoundaryCase('protected_stop')
+      assert.equal(resProt.protectedReads, 1)
+      assert.equal(resProt.reloads, 0)
+      assert.equal(resProt.rebuiltRefs, 0)
+      assert.equal(resProt.favCount, 0)
+      assert.equal(resProt.reportCount, 0)
+      assert.equal(resProt.lastOutcome, 'cancelled')
+      assert.equal(resProt.lastSuccessAt, null)
+      assert.equal(resProt.stopRes.cancelAccepted, true)
+
+      // 3. Stopped / disposed during reloadCoreConfig (AFTER commit boundary) -> stop rejected, single protected read,
+      //    real commit completes AND reported state faithfully matches (succeeded, published=1, report=1, lastSuccessAt set)!
+      for (const m of ['reload_stop', 'reload_dispose']) {
+        const res = await runC2BoundaryCase(m)
+        assert.equal(
+          res.protectedReads,
+          1,
+          `C2 R21 ${m}: redundant 2nd getProtectedActiveNodeNames must be eliminated`,
+        )
+        assert.equal(res.stageAtReload, 'committing')
+        assert.equal(res.cancellableAtReload, false)
+        if (m === 'reload_stop') {
+          assert.equal(res.stopRes.cancelAccepted, false)
+          assert.equal(res.stopRes.cancelRejectedReason, 'committing')
+        }
+        assert.equal(res.reloads, 1)
+        assert.equal(res.rebuiltRefs, 1)
+        assert.equal(res.favCount, 1)
+        assert.equal(res.reportCount, 1)
+        assert.equal(res.lastOutcome, 'succeeded')
+        assert.equal(res.published, 1)
+        assert.equal(res.lastSuccessAt, 1_776_000_000_000)
+        assert.equal(res.running, false)
+      }
+
+      // 4. Normal uncancelled control -> exact parity with committed reload
+      const resNormal = await runC2BoundaryCase('normal')
+      assert.equal(resNormal.protectedReads, 1)
+      assert.equal(resNormal.reloads, 1)
+      assert.equal(resNormal.rebuiltRefs, 1)
+      assert.equal(resNormal.favCount, 1)
+      assert.equal(resNormal.reportCount, 1)
+      assert.equal(resNormal.lastOutcome, 'succeeded')
+      assert.equal(resNormal.published, 1)
+      assert.equal(resNormal.lastSuccessAt, 1_776_000_000_000)
+
+      console.log(
+        '[PASS] C2 · P2-08 (Round 21) single irreversible commit boundary (queue/protected cancel=0-reload vs committing reload stop/dispose rejected & faithfully reported as succeeded with 1 protected read) verified.',
+      )
+    }
+
     console.log(
       '[PASS] Round 5/6/7 regression matrix (URLTest auto<->fixed mode+node compensation, baseline GET failure 0-write abort, unfix missing-group & persistent type-change 0-compensation-write rejection, implicit GLOBAL rejection & mismatch, atomic runtime-config.yaml write-failure recovery) verified.',
     )

@@ -9,7 +9,15 @@ import {
   readRoute,
   traceEffectiveMatchPath,
 } from '@/services/home-chain'
-import { classifyProxyRole } from '@/services/profile-composer'
+import type { Archive, LineRecord } from '@/services/line-archive'
+import {
+  classifyProxyRole,
+  nodeEndpointSignature,
+} from '@/services/profile-composer'
+import {
+  endpointFromProfileIdentity,
+  findLatestPatrolCheckForTarget,
+} from '@/services/quality-library'
 import {
   isChainActive,
   selectChainMembers,
@@ -35,6 +43,133 @@ type ChangeResult =
   | 'configuredInactive'
   | 'enabledDefaultRoute'
 type Measurement = { key: string; ips: string[] }
+
+type RuntimeChainConfig = Partial<IConfigData> & {
+  proxies?: unknown
+  rules?: string[]
+  attachedExitNames?: string[]
+  confirmedFrontNames?: string[]
+  composedTargetGroup?: string
+  composedCatchAllGroup?: string
+}
+
+export function buildHomeChainChoices({
+  view,
+  groupName,
+  profile,
+  runtimeCfg,
+  archive,
+}: {
+  view: ProxyViewV1 | undefined
+  groupName: string | undefined
+  profile: IProfileItem | undefined
+  runtimeCfg: RuntimeChainConfig | undefined
+  archive: Archive | undefined
+}) {
+  if (!view || !groupName || !profile) return []
+  const proxies = runtimeCfg?.proxies
+  const rawProxyByName = new Map<string, Record<string, unknown>>()
+  const tls = new Set<string>()
+  const vpn = new Set<string>()
+  if (Array.isArray(proxies)) {
+    for (const p of proxies) {
+      if (p && typeof p === 'object' && typeof p.name === 'string') {
+        rawProxyByName.set(p.name, p as Record<string, unknown>)
+      }
+      if (p?.tls === true && p?.type === 'http') tls.add(p.name)
+      if (p?.type === 'openvpn') vpn.add(p.name)
+    }
+  }
+  const knownByLabel = new Map<string, LineRecord[]>()
+  for (const line of archive?.lines ?? []) {
+    const list = knownByLabel.get(line.label) ?? []
+    list.push(line)
+    knownByLabel.set(line.label, list)
+  }
+  const archiveLabels = new Set(knownByLabel.keys())
+  const attachedExitNames = new Set(
+    Array.isArray(runtimeCfg?.attachedExitNames)
+      ? runtimeCfg.attachedExitNames
+      : [],
+  )
+  const confirmedFrontNames = new Set(
+    Array.isArray(runtimeCfg?.confirmedFrontNames)
+      ? runtimeCfg.confirmedFrontNames
+      : [],
+  )
+  const chainExitNames = new Set<string>()
+  const savedExit = profile.proxy_chains?.[groupName]?.nodes.at(-1)
+  if (
+    savedExit &&
+    (profile.proxy_chains?.[groupName]?.nodes.length ?? 0) >= 2 &&
+    !confirmedFrontNames.has(savedExit)
+  ) {
+    chainExitNames.add(savedExit)
+  }
+  const checks = archive?.checks ?? []
+  const seen = new Set<string>()
+  return selectChainMembers(view, groupName, proxies).flatMap(({ member }) => {
+    if (member.kind !== 'node') return []
+    const node = member.node
+    const kind = node.type.toLowerCase()
+    if (node.dialerProxy || nonHops.has(kind) || seen.has(node.name)) return []
+    seen.add(node.name)
+    const rawProxy = rawProxyByName.get(node.name)
+    const nodeEndpoint = rawProxy ? nodeEndpointSignature(rawProxy) : undefined
+    const sameLabelLines = knownByLabel.get(node.name) ?? []
+    const checkKey = sameLabelLines[0]?.key
+    // C1 · P1-09: Only bind an archive line record when its endpoint does not
+    // conflict with the active runtime node's concrete endpoint, so a same-name
+    // different-endpoint exit never inherits a favorite's IP or status.
+    const matchedLine = sameLabelLines.find((candidate) => {
+      const candidateEp = endpointFromProfileIdentity(candidate.profileId)
+      if (nodeEndpoint && candidateEp) return nodeEndpoint === candidateEp
+      return sameLabelLines.length === 1 && !candidateEp
+    })
+    const check = findLatestPatrolCheckForTarget(checks, {
+      key: checkKey,
+      endpoint: nodeEndpoint || undefined,
+    })
+    const role = rawProxy
+      ? classifyProxyRole(rawProxy, {
+          attachedExitNames,
+          confirmedFrontNames,
+          archiveLabels,
+          chainExitNames,
+        })
+      : confirmedFrontNames.has(node.name)
+        ? 'front'
+        : kind === 'openvpn' ||
+            vpn.has(node.name) ||
+            attachedExitNames.has(node.name) ||
+            archiveLabels.has(node.name) ||
+            chainExitNames.has(node.name)
+          ? 'exit'
+          : 'front'
+    if (role === 'none') return []
+    const exit = role === 'exit'
+    const latency = node.history.at(-1)?.delay
+    const checking = Boolean(
+      matchedLine && archive?.progress?.active?.includes(matchedLine.key),
+    )
+    return [
+      {
+        name: node.name,
+        exit,
+        line: matchedLine,
+        check,
+        checking,
+        ip: check?.ip ?? matchedLine?.ip,
+        delay:
+          latency && latency > 0 && latency < 16000
+            ? latency
+            : (check?.ms ?? matchedLine?.delay ?? undefined),
+        offline: check?.state === 'failed',
+        type: tls.has(node.name) ? 'HTTPS' : node.type,
+      },
+    ]
+  })
+}
 
 export function useHomeChain(
   profile: IProfileItem | undefined,
@@ -103,101 +238,17 @@ export function useHomeChain(
       }),
     [groupName, mode, runtimeCfg?.rules, view],
   )
-  const choices = useMemo(() => {
-    if (!view || !groupName || !profile) return []
-    const proxies = runtimeCfg?.proxies
-    const rawProxyByName = new Map<string, Record<string, unknown>>()
-    const tls = new Set<string>()
-    const vpn = new Set<string>()
-    if (Array.isArray(proxies)) {
-      for (const p of proxies) {
-        if (p && typeof p === 'object' && typeof p.name === 'string') {
-          rawProxyByName.set(p.name, p as Record<string, unknown>)
-        }
-        if (p?.tls === true && p?.type === 'http') tls.add(p.name)
-        if (p?.type === 'openvpn') vpn.add(p.name)
-      }
-    }
-    const known = new Map(archive?.lines.map((line) => [line.label, line]))
-    const archiveLabels = new Set(known.keys())
-    const attachedExitNames = new Set(
-      Array.isArray(runtimeCfg?.attachedExitNames)
-        ? runtimeCfg.attachedExitNames
-        : [],
-    )
-    const confirmedFrontNames = new Set(
-      Array.isArray(runtimeCfg?.confirmedFrontNames)
-        ? runtimeCfg.confirmedFrontNames
-        : [],
-    )
-    const chainExitNames = new Set<string>()
-    const savedExit = profile.proxy_chains?.[groupName]?.nodes.at(-1)
-    if (
-      savedExit &&
-      (profile.proxy_chains?.[groupName]?.nodes.length ?? 0) >= 2 &&
-      !confirmedFrontNames.has(savedExit)
-    ) {
-      chainExitNames.add(savedExit)
-    }
-    const last = new Map(
-      archive?.checks
-        .slice()
-        .reverse()
-        .map((row) => [row.key, row]),
-    )
-    const seen = new Set<string>()
-    return selectChainMembers(view, groupName, proxies).flatMap(
-      ({ member }) => {
-        if (member.kind !== 'node') return []
-        const node = member.node
-        const kind = node.type.toLowerCase()
-        if (node.dialerProxy || nonHops.has(kind) || seen.has(node.name))
-          return []
-        seen.add(node.name)
-        const line = known.get(node.name)
-        const check = line ? last.get(line.key) : undefined
-        const rawProxy = rawProxyByName.get(node.name)
-        const role = rawProxy
-          ? classifyProxyRole(rawProxy, {
-              attachedExitNames,
-              confirmedFrontNames,
-              archiveLabels,
-              chainExitNames,
-            })
-          : confirmedFrontNames.has(node.name)
-            ? 'front'
-            : kind === 'openvpn' ||
-                vpn.has(node.name) ||
-                attachedExitNames.has(node.name) ||
-                archiveLabels.has(node.name) ||
-                chainExitNames.has(node.name)
-              ? 'exit'
-              : 'front'
-        if (role === 'none') return []
-        const exit = role === 'exit'
-        const latency = node.history.at(-1)?.delay
-        const checking = Boolean(
-          line && archive?.progress?.active?.includes(line.key),
-        )
-        return [
-          {
-            name: node.name,
-            exit,
-            line,
-            check,
-            checking,
-            ip: check?.ip ?? line?.ip,
-            delay:
-              latency && latency > 0 && latency < 16000
-                ? latency
-                : (check?.ms ?? line?.delay ?? undefined),
-            offline: check?.state === 'failed',
-            type: tls.has(node.name) ? 'HTTPS' : node.type,
-          },
-        ]
-      },
-    )
-  }, [archive, groupName, profile, runtimeCfg, view])
+  const choices = useMemo(
+    () =>
+      buildHomeChainChoices({
+        view,
+        groupName,
+        profile,
+        runtimeCfg,
+        archive,
+      }),
+    [archive, groupName, profile, runtimeCfg, view],
+  )
   const path = current?.nodes ?? []
   const advanced = path.length > 2
   const singleChoice =

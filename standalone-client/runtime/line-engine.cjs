@@ -1251,6 +1251,7 @@ async function settleScreeningRound({
   verifyPublishBaseline,
   getReferencedCandidateFiles,
   signal,
+  onEnterCommit,
   now = Date.now(),
   qualityLib,
   composerLib,
@@ -1349,9 +1350,15 @@ async function settleScreeningRound({
   }
 
   let localCommitted = false
+  let enteredCommit = false
+  const markEnteredCommit = () => {
+    if (enteredCommit) return
+    enteredCommit = true
+    if (typeof onEnterCommit === 'function') onEnterCommit()
+  }
   const commitLocalSideEffects = () => {
     if (localCommitted) return
-    signal?.throwIfAborted?.()
+    if (!enteredCommit) signal?.throwIfAborted?.()
     localCommitted = true
     for (const { favHash, savedNode } of pendingFavWrites) {
       atomicWrite(
@@ -1424,11 +1431,13 @@ async function settleScreeningRound({
       excludedFavoriteKeys,
       signal,
       onBeforeCommit: commitLocalSideEffects,
+      onEnterCommit: markEnteredCommit,
     })
-    if (signal?.aborted) {
+    if (!enteredCommit && signal?.aborted) {
       throw signal.reason || new Error('Screening cancelled by user')
     }
-    // Fallback for lightweight unit-test mocks that do not invoke onBeforeCommit.
+    // Fallback for lightweight unit-test mocks that do not invoke onEnterCommit/onBeforeCommit.
+    markEnteredCommit()
     commitLocalSideEffects()
     if (pubOutcome && typeof pubOutcome === 'object') {
       published = Number(pubOutcome.published || 0)
@@ -1439,6 +1448,7 @@ async function settleScreeningRound({
     }
   } else {
     signal?.throwIfAborted?.()
+    markEnteredCommit()
     commitLocalSideEffects()
     publishSkipped = roundOutcome
     if (typeof verifyPublishBaseline === 'function') {
@@ -1450,7 +1460,7 @@ async function settleScreeningRound({
   }
 
   // Confirmed bad quality pruning AFTER publish settles cleanly (R-P2-03 + A2-2):
-  signal?.throwIfAborted?.()
+  if (!enteredCommit) signal?.throwIfAborted?.()
   let pruned = 0
   if (!publishSkipped) {
     const protectedFiles =
@@ -1773,6 +1783,7 @@ function createLineEngine({
   let conditions = loadConditions()
   let patrolAbort = null
   let screenAbort = null
+  let screenCommitLocked = false
   let patrolState = {
     running: false,
     stage: 'idle',
@@ -1785,6 +1796,7 @@ function createLineEngine({
   let screenState = {
     running: false,
     stage: 'idle',
+    cancellable: true,
     done: 0,
     total: 0,
     passed: Number(savedLastScreenInit?.passed || 0),
@@ -2450,6 +2462,7 @@ function createLineEngine({
         ? capturePublishBaseline()
         : null
     screenAbort = new AbortController()
+    screenCommitLocked = false
     const signal = screenAbort.signal
     const cond = loadConditions()
     conditions = cond
@@ -2457,6 +2470,7 @@ function createLineEngine({
     screenState = {
       running: true,
       stage: 'entry',
+      cancellable: true,
       done: 0,
       total: 0,
       passed: 0,
@@ -2610,14 +2624,22 @@ function createLineEngine({
           verifyPublishBaseline,
           getReferencedCandidateFiles,
           signal,
+          onEnterCommit: () => {
+            screenCommitLocked = true
+            screenState.stage = 'committing'
+            screenState.cancellable = false
+          },
           now: nowFn(),
           qualityLib,
           composerLib,
         })
-        signal.throwIfAborted()
+        if (!screenCommitLocked) {
+          signal.throwIfAborted()
+        }
 
         // Save CSV report round AFTER publish/settle commits cleanly so a run
-        // cancelled while queued in the publish lock leaves zero disk artifacts.
+        // cancelled before the commit boundary leaves zero disk artifacts, while
+        // an already-committed run always records its real report and outcome.
         const savedReport =
           rows.length > 0 ? saveReportRound(engineDir, rows) : null
 
@@ -2656,7 +2678,7 @@ function createLineEngine({
         )
       } catch (err) {
         const finishedAt = nowFn()
-        if (signal.aborted) {
+        if (signal.aborted && !screenCommitLocked) {
           screenState.passed = 0
           screenState.published = 0
           screenState.passedKeys = []
@@ -2697,8 +2719,10 @@ function createLineEngine({
         }
         // C2 · P2-08: Unconditionally release running flag & abort controller
         // even if temporary bench/entry directory cleanup throws EBUSY.
+        screenCommitLocked = false
         screenState.running = false
         screenState.stage = 'idle'
+        screenState.cancellable = true
         screenAbort = null
       }
     })()
@@ -2708,10 +2732,20 @@ function createLineEngine({
   }
 
   function stopScreen() {
+    if (screenState.running && screenCommitLocked) {
+      return {
+        ...getStatus(),
+        cancelAccepted: false,
+        cancelRejectedReason: 'committing',
+      }
+    }
     if (screenAbort) {
       screenAbort.abort(new Error('Screening cancelled by user'))
     }
-    return getStatus()
+    return {
+      ...getStatus(),
+      cancelAccepted: true,
+    }
   }
 
   function updateConditions(patch = {}) {

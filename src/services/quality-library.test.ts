@@ -1,14 +1,20 @@
 import { describe, expect, it } from 'vitest'
 
+import { buildHomeChainChoices } from '@/hooks/use-home-chain'
+import type { ProxyViewV1 } from '@/types/proxy-view'
+
 import { loadArchive } from './line-archive'
 import {
   applyScreeningResult,
   createDefaultScreeningConditions,
   createQualityEntry,
+  endpointFromProfileIdentity,
   entriesFromArchive,
   evaluateCoreQuality,
   extractNodeIdentity,
+  findLatestPatrolCheckForTarget,
   isRejectedForPublish,
+  matchPatrolChecksForTarget,
   normalizeIp,
   planConfirmedQualityPrune,
   recordPatrolOutcome,
@@ -1732,6 +1738,205 @@ describe('quality-library', () => {
             expect(e?.quality.measuredAt).toBe(r14R2Ts)
           }
         }
+      }
+    }
+  })
+
+  it('matches patrol checks strictly by endpoint across preflight and Home choices in both row orders (C1 · P1-09 Round 21)', async () => {
+    const shaHex = async (text: string) => {
+      const buf = await crypto.subtle.digest(
+        'SHA-256',
+        new TextEncoder().encode(text),
+      )
+      return Array.from(new Uint8Array(buf), (b) =>
+        b.toString(16).padStart(2, '0'),
+      ).join('')
+    }
+
+    const favId = 'OVPN TCP 192.0.2.8:1194 AABBCCDD'
+    const favEp = 'openvpn|tcp||192.0.2.8:1194'
+    const activeEp = 'openvpn|tcp||192.0.2.9:1194'
+    expect(endpointFromProfileIdentity(favId)).toBe(favEp)
+
+    const labelVariants = [
+      'OVPN TCP | 60.0 Mbps / 72 ms | 住宅·风险1 | JP Tokyo | 203.0.113.8 | AABBCCDD',
+      'OVPN TCP | JP Tokyo Custom Legacy',
+    ]
+
+    for (const sharedLabel of labelVariants) {
+      const sharedKey = await shaHex(sharedLabel)
+      const favRow = {
+        key: sharedKey,
+        endpoint: favEp,
+        state: 'ok',
+        ip: '203.0.113.8',
+        ms: 72,
+        at: 1_775_000_000_000,
+      }
+      const activeRow = {
+        key: sharedKey,
+        endpoint: activeEp,
+        state: 'failed',
+        at: 1_775_000_000_000,
+      }
+
+      // Test BOTH row orders ([F, A] and [A, F]) to prove order independence
+      for (const orderedRows of [
+        [favRow, activeRow],
+        [activeRow, favRow],
+      ]) {
+        const archive = await loadArchive(
+          async () =>
+            new Map<string, () => Promise<string>>([
+              [
+                'stable-labels.json',
+                async () => JSON.stringify({ [favId]: sharedLabel }),
+              ],
+              [`favorites/${sharedKey}.json`, async () => ''],
+              [
+                'reports/2026-12-25_10-00-00_aaaaaa/results.csv',
+                async () =>
+                  [
+                    '"Profile","Status","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt","Detail"',
+                    `"${favId}","Passed","203.0.113.8","1","true","60.0","72","JP","Tokyo","Chuo","2026-12-25T10:00:00Z",""`,
+                  ].join('\r\n'),
+              ],
+              [
+                'patrol-history.json',
+                async () =>
+                  JSON.stringify({
+                    history: [
+                      {
+                        at: 1_775_000_000_000,
+                        rows: orderedRows,
+                      },
+                    ],
+                  }),
+              ],
+            ]),
+        )
+
+        // 1. Preflight (`entriesFromArchive`): Favorite F MUST stay online with 203.0.113.8
+        const entries = entriesFromArchive(
+          archive,
+          createDefaultScreeningConditions(),
+          1_775_000_001_000,
+        )
+        const favEntry = entries.find((e) => e.identity === favId)!
+        expect(favEntry).toBeDefined()
+        expect(favEntry.liveStatus).toBe('online')
+        expect(favEntry.currentExitIp).toBe('203.0.113.8')
+
+        // 2. Home choices (`buildHomeChainChoices`):
+        //    (a) Active runtime exit A (192.0.2.9:1194) MUST be offline and MUST NOT show F's IP!
+        const view = {
+          standalone: ['rec-hk', 'rec-exit'],
+          groups: [
+            {
+              name: 'Proxies',
+              type: 'Selector',
+              now: sharedLabel,
+              members: [
+                { kind: 'node', name: 'HK-01', recordId: 'rec-hk' },
+                { kind: 'node', name: sharedLabel, recordId: 'rec-exit' },
+              ],
+            },
+          ],
+          records: {
+            'rec-hk': {
+              recordId: 'rec-hk',
+              name: 'HK-01',
+              type: 'Shadowsocks',
+              udp: true,
+              xudp: false,
+              tfo: false,
+              mptcp: false,
+              smux: false,
+              source: { kind: 'core', proxyName: 'HK-01' },
+              history: [],
+            },
+            'rec-exit': {
+              recordId: 'rec-exit',
+              name: sharedLabel,
+              type: 'OpenVPN',
+              udp: false,
+              xudp: false,
+              tfo: false,
+              mptcp: false,
+              smux: false,
+              source: { kind: 'core', proxyName: sharedLabel },
+              history: [],
+            },
+          },
+        } as unknown as ProxyViewV1
+        const profile = { uid: 'p-c1' } as unknown as IProfileItem
+        const choicesForActiveA = buildHomeChainChoices({
+          view,
+          groupName: 'Proxies',
+          profile,
+          runtimeCfg: {
+            proxies: [
+              { name: 'HK-01', type: 'ss', server: 'hk.example.test', port: 443 },
+              {
+                name: sharedLabel,
+                type: 'openvpn',
+                proto: 'tcp',
+                server: '192.0.2.9',
+                port: 1194,
+              },
+            ],
+            attachedExitNames: [sharedLabel],
+            confirmedFrontNames: ['HK-01'],
+          },
+          archive,
+        })
+        const choiceA = choicesForActiveA.find((c) => c.name === sharedLabel)!
+        expect(choiceA.exit).toBe(true)
+        expect(choiceA.offline).toBe(true)
+        expect(choiceA.check?.state).toBe('failed')
+        expect(choiceA.check?.endpoint).toBe(activeEp)
+        expect(choiceA.ip).toBeUndefined()
+        expect(choiceA.line).toBeUndefined()
+
+        //    (b) Active runtime exit F (192.0.2.8:1194) MUST be online and show F's IP!
+        const choicesForFavF = buildHomeChainChoices({
+          view,
+          groupName: 'Proxies',
+          profile,
+          runtimeCfg: {
+            proxies: [
+              { name: 'HK-01', type: 'ss', server: 'hk.example.test', port: 443 },
+              {
+                name: sharedLabel,
+                type: 'openvpn',
+                proto: 'tcp',
+                server: '192.0.2.8',
+                port: 1194,
+              },
+            ],
+            attachedExitNames: [sharedLabel],
+            confirmedFrontNames: ['HK-01'],
+          },
+          archive,
+        })
+        const choiceF = choicesForFavF.find((c) => c.name === sharedLabel)!
+        expect(choiceF.exit).toBe(true)
+        expect(choiceF.offline).toBe(false)
+        expect(choiceF.check?.state).toBe('ok')
+        expect(choiceF.check?.endpoint).toBe(favEp)
+        expect(choiceF.ip).toBe('203.0.113.8')
+        expect(choiceF.line?.favorite).toBe(true)
+
+        // 3. Ambiguous endpoint-less query fails closed; legacy endpoint-less history falls back
+        expect(
+          matchPatrolChecksForTarget(archive.checks, { key: sharedKey }),
+        ).toEqual([])
+        expect(
+          findLatestPatrolCheckForTarget(
+            [{ key: sharedKey, state: 'ok', at: 1_775_000_000_000, ip: '203.0.113.8' }],
+            { key: sharedKey, endpoint: favEp },
+          )?.ip,
+        ).toBe('203.0.113.8')
       }
     }
   })

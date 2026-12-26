@@ -14,7 +14,8 @@ const SCREEN_STAGES: Record<string, string> = {
   entry: '准备前置入口',
   fetching: '拉取 VPN Gate 候选',
   screening: '并发筛选与测速',
-  publishing: '合成并热重载订阅',
+  publishing: '准备发布并等待配置锁',
+  committing: '提交中（已进入不可取消提交阶段）',
 }
 
 function EnginePanel({
@@ -59,7 +60,11 @@ function EnginePanel({
       const next = await fn()
       setStatus(next)
       setDraft(next.conditions)
-      if (okMsg) setNotice(okMsg)
+      if (next.cancelAccepted === false) {
+        setNotice('已进入提交阶段，无法取消，正在等待提交完成。')
+      } else if (okMsg) {
+        setNotice(okMsg)
+      }
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err))
     } finally {
@@ -87,7 +92,12 @@ function EnginePanel({
         </button>
         <button
           type="button"
-          disabled={busy}
+          disabled={
+            busy ||
+            (status.screen.running &&
+              (status.screen.stage === 'committing' ||
+                status.screen.cancellable === false))
+          }
           onClick={() =>
             void runAction(() =>
               status.screen.running
@@ -97,7 +107,10 @@ function EnginePanel({
           }
         >
           {status.screen.running
-            ? `停止筛选 (${status.screen.done}/${status.screen.total})`
+            ? status.screen.stage === 'committing' ||
+              status.screen.cancellable === false
+              ? '提交中（无法取消）'
+              : `停止筛选 (${status.screen.done}/${status.screen.total})`
             : '拉取并筛选新线路'}
         </button>
         <button
