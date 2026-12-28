@@ -6,6 +6,7 @@ import type { Check, LineRecord } from '@/services/line-archive'
 import {
   formatFavoriteToggleFeedback,
   getLineEngineBridge,
+  getSharedLineEngineCoordinator,
   type FavoriteFeedback,
 } from '@/services/line-engine-bridge'
 import { revalidateQueries } from '@/services/query-client'
@@ -41,12 +42,23 @@ export function LineDetails({
         label: line.label,
         favorite: nextFavorite,
       })
-      await archiveCtx?.refresh?.()
-      await revalidateQueries([
-        ['getProfiles'],
-        ['getProxyView'],
-        ['getRuntimeConfig'],
-      ])
+      // D1 · P1-10: Let the shared coordinator confirm the new `(uid, revision)`
+      // so `onPublishAdvance` schedules at most ONE coordinated archive + query
+      // refresh per confirmed revision (preventing duplicate refresh on the next poll).
+      const coordinator = getSharedLineEngineCoordinator()
+      const sync = coordinator
+        ? await coordinator.syncAfterMutation()
+        : { accepted: false, publishAdvanced: false, status: null }
+      if (!sync.publishAdvanced) {
+        await archiveCtx?.refresh?.()
+        if (res.synced) {
+          await revalidateQueries([
+            ['getProfiles'],
+            ['getProxyView'],
+            ['getRuntimeConfig'],
+          ])
+        }
+      }
       if (seq === opSeqRef.current) {
         setFeedback(formatFavoriteToggleFeedback(res, nextFavorite))
       }

@@ -168,10 +168,17 @@ const ProxyControlSwitches = ({
       return false
     }
     if (value && !isTunModeAvailable) {
-      requestService({
-        reason: 'tunNeedsService',
-        restore: { enable_tun_mode: value },
-      })
+      if (capabilities.canManageService) {
+        requestService({
+          reason: 'tunNeedsService',
+          restore: { enable_tun_mode: value },
+        })
+      } else {
+        showNotice.info(
+          capabilities.serviceUnavailableReason ||
+            '当前版本已禁用原版系统服务安装；如需开启 TUN，请以管理员权限启动客户端',
+        )
+      }
       return false
     }
     mutateVerge((prev) => ({ ...prev, enable_tun_mode: value }))

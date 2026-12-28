@@ -34,6 +34,10 @@ export function useLineArchive() {
   const [reading, setReading] = useState(false)
   const [failed, setFailed] = useState(false)
   const autoMountedRef = useRef(false)
+  // D1 · P1-10: Monotonic read generation & active mount token so slower/older
+  // archive reads can never overwrite newer completed reads or a switched/forgotten mount.
+  const readSeqRef = useRef(0)
+  const activeMountRef = useRef<MountedArchive | undefined>(undefined)
   const { data, mutate } = useQuery<Session | null>({
     queryKey: ['home-line-archive'],
     queryFn: () => null,
@@ -48,12 +52,17 @@ export function useLineArchive() {
       mount?: MountedArchive,
       options?: { allowEmpty?: boolean },
     ) => {
+      const seq = ++readSeqRef.current
+      activeMountRef.current = mount
       setReading(true)
       try {
         const stamp = mount ? await mount.stamp() : undefined
         const archive = await loadArchive(source, {
           allowEmpty: Boolean(options?.allowEmpty),
         })
+        if (seq !== readSeqRef.current || activeMountRef.current !== mount) {
+          return
+        }
         await mutate(
           (previous) => {
             const sameMount = Boolean(mount && previous?.mount === mount)
@@ -65,11 +74,17 @@ export function useLineArchive() {
           },
           { revalidate: false },
         )
-        setFailed(false)
+        if (seq === readSeqRef.current && activeMountRef.current === mount) {
+          setFailed(false)
+        }
       } catch {
-        setFailed(true)
+        if (seq === readSeqRef.current && activeMountRef.current === mount) {
+          setFailed(true)
+        }
       } finally {
-        setReading(false)
+        if (seq === readSeqRef.current) {
+          setReading(false)
+        }
       }
     },
     [mutate],
@@ -92,19 +107,34 @@ export function useLineArchive() {
     let timer: ReturnType<typeof setTimeout>
     const check = async () => {
       if (cancelled) return
+      const startSeq = readSeqRef.current
       try {
         if (!document.hidden) {
           const stamp = await mount.stamp()
           failures = 0
-          if (!cancelled) setFailed(false)
-          if (!cancelled && stamp !== data.stamp) {
+          if (
+            cancelled ||
+            startSeq !== readSeqRef.current ||
+            activeMountRef.current !== mount
+          ) {
+            return
+          }
+          setFailed(false)
+          if (stamp !== data.stamp) {
             const isBuiltInHost =
               mount === getMountedArchive() ||
               mount === getTauriArchiveMount()
             const archive = await loadArchive(mount.read, {
               allowEmpty: isBuiltInHost,
             })
-            if (cancelled) return
+            if (
+              cancelled ||
+              startSeq !== readSeqRef.current ||
+              activeMountRef.current !== mount
+            ) {
+              return
+            }
+            readSeqRef.current += 1
             await mutate(
               (previous) => {
                 if (previous !== data) return previous
@@ -119,7 +149,13 @@ export function useLineArchive() {
           }
         }
       } catch (error) {
-        if (cancelled) return
+        if (
+          cancelled ||
+          startSeq !== readSeqRef.current ||
+          activeMountRef.current !== mount
+        ) {
+          return
+        }
         if (isPermissionError(error)) {
           setFailed(true)
           return
@@ -170,7 +206,8 @@ export function useLineArchive() {
     const coordinator = getSharedLineEngineCoordinator()
     if (!coordinator) return
     return coordinator.onPublishAdvance(() => {
-      const mount = data?.mount ?? getMountedArchive() ?? getTauriArchiveMount()
+      const mount =
+        activeMountRef.current ?? getMountedArchive() ?? getTauriArchiveMount()
       if (mount) {
         const isBuiltIn =
           mount === getMountedArchive() || mount === getTauriArchiveMount()
@@ -182,7 +219,7 @@ export function useLineArchive() {
         ['getRuntimeConfig'],
       ])
     })
-  }, [data?.mount, read])
+  }, [read])
 
   const mount = data?.mount
   return {
@@ -203,6 +240,8 @@ export function useLineArchive() {
       : undefined,
     forget: () => {
       autoMountedRef.current = true
+      readSeqRef.current += 1
+      activeMountRef.current = undefined
       setFailed(false)
       void mutate(null, { revalidate: false })
     },

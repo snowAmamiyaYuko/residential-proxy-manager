@@ -171,6 +171,18 @@ export interface LineEngineBridge {
   }) => Promise<ToggleFavoriteResult>
 }
 
+export interface EngineActionOutcome {
+  accepted: boolean
+  response: LineEngineStatus
+  latest: LineEngineStatus | null
+}
+
+export interface EngineSyncOutcome {
+  accepted: boolean
+  publishAdvanced: boolean
+  status: LineEngineStatus | null
+}
+
 export interface LineEngineCoordinator {
   getSnapshot: () => LineEngineStatus | null
   subscribe: (listener: (status: LineEngineStatus) => void) => () => void
@@ -178,9 +190,10 @@ export interface LineEngineCoordinator {
     listener: (info: { uid: string; revision: number }) => void,
   ) => () => void
   pollOnce: () => Promise<LineEngineStatus | null>
+  syncAfterMutation: () => Promise<EngineSyncOutcome>
   runAction: (
     action: (bridge: LineEngineBridge) => Promise<LineEngineStatus>,
-  ) => Promise<LineEngineStatus>
+  ) => Promise<EngineActionOutcome>
   dispose: () => void
 }
 
@@ -189,8 +202,8 @@ export interface LineEngineCoordinator {
  * - Single non-overlapping poll loop shared across Home and Toolbox (keeps running
  *   when Toolbox is closed so background auto-publish triggers one coordinated
  *   query refresh immediately upon confirmed `(uid, revision)` advance).
- * - Monotonic `seq` guard prevents late-arriving status polls from overwriting
- *   newer action results.
+ * - Monotonic `seq` guard prevents late-arriving status polls or slow actions from
+ *   overwriting newer accepted snapshots.
  * - Fires `onPublishAdvance` AT MOST ONCE per confirmed `(uid, revision)` bump.
  */
 export function createLineEngineCoordinator(
@@ -220,15 +233,22 @@ export function createLineEngineCoordinator(
     (info: { uid: string; revision: number }) => void
   >()
 
-  const applyStatus = (seq: number, next: LineEngineStatus) => {
-    if (disposed || seq < appliedSeq) return false
+  const applyStatus = (
+    seq: number,
+    next: LineEngineStatus,
+  ): { accepted: boolean; publishAdvanced: boolean } => {
+    if (disposed || seq < appliedSeq) {
+      return { accepted: false, publishAdvanced: false }
+    }
     appliedSeq = seq
     latest = next
+    let publishAdvanced = false
     const overlay = next.overlay
     if (overlay && overlay.uid) {
       const prevRev = seenRevisionByUid.get(overlay.uid)
       seenRevisionByUid.set(overlay.uid, overlay.revision)
       if (prevRev !== undefined && overlay.revision > prevRev) {
+        publishAdvanced = true
         for (const fn of publishListeners) {
           try {
             fn({ uid: overlay.uid, revision: overlay.revision })
@@ -241,7 +261,7 @@ export function createLineEngineCoordinator(
         fn(next)
       } catch {}
     }
-    return true
+    return { accepted: true, publishAdvanced }
   }
 
   const hasSubscribers = () =>
@@ -279,7 +299,7 @@ export function createLineEngineCoordinator(
     try {
       const next = await bridge.status()
       applyStatus(seq, next)
-      return next
+      return latest
     } catch {
       return null
     } finally {
@@ -287,13 +307,27 @@ export function createLineEngineCoordinator(
     }
   }
 
+  async function syncAfterMutation(): Promise<EngineSyncOutcome> {
+    if (disposed) {
+      return { accepted: false, publishAdvanced: false, status: latest }
+    }
+    const seq = ++latestSeq
+    try {
+      const next = await bridge.status()
+      const { accepted, publishAdvanced } = applyStatus(seq, next)
+      return { accepted, publishAdvanced, status: latest }
+    } catch {
+      return { accepted: false, publishAdvanced: false, status: latest }
+    }
+  }
+
   async function runAction(
     action: (b: LineEngineBridge) => Promise<LineEngineStatus>,
-  ): Promise<LineEngineStatus> {
+  ): Promise<EngineActionOutcome> {
     const seq = ++latestSeq
-    const next = await action(bridge)
-    applyStatus(seq, next)
-    return next
+    const response = await action(bridge)
+    const { accepted } = applyStatus(seq, response)
+    return { accepted, response, latest }
   }
 
   return {
@@ -318,6 +352,7 @@ export function createLineEngineCoordinator(
       }
     },
     pollOnce,
+    syncAfterMutation,
     runAction,
     dispose() {
       disposed = true

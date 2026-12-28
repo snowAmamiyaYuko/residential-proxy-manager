@@ -23,6 +23,7 @@ import { useVerge } from '@/hooks/use-verge'
 import { getSystemInfo } from '@/services/cmds'
 import { showNotice } from '@/services/notice-service'
 import { useQuery } from '@/services/query-client'
+import { getRuntimeCapabilities } from '@/services/runtime-capabilities'
 import { version as appVersion } from '@root/package.json'
 
 import { EnhancedCard } from './enhanced-card'
@@ -46,6 +47,8 @@ export const SystemInfoCard = () => {
   const { runningMode, isAdminMode, isSidecarMode, mutateSystemState } =
     useSystemState()
   const { installServiceAndRestartCore } = useServiceInstaller()
+  const capabilities = getRuntimeCapabilities()
+  const canInstallService = capabilities.canManageService && isSidecarMode
 
   const { checkUpdate: triggerCheckUpdate, lastCheckUpdate } = useUpdate(true)
 
@@ -84,11 +87,11 @@ export const SystemInfoCard = () => {
   }, [verge, patchVerge])
 
   const handleRunningModeClick = useCallback(async () => {
-    if (isSidecarMode) {
+    if (canInstallService) {
       await installServiceAndRestartCore()
       await mutateSystemState()
     }
-  }, [isSidecarMode, installServiceAndRestartCore, mutateSystemState])
+  }, [canInstallService, installServiceAndRestartCore, mutateSystemState])
 
   const onCheckUpdate = useLockFn(async () => {
     try {
@@ -115,16 +118,16 @@ export const SystemInfoCard = () => {
 
   const runningModeStyle = useMemo(
     () => ({
-      cursor: isSidecarMode ? 'pointer' : 'default',
-      textDecoration: isSidecarMode ? 'underline' : 'none',
+      cursor: canInstallService ? 'pointer' : 'default',
+      textDecoration: canInstallService ? 'underline' : 'none',
       display: 'flex',
       alignItems: 'center',
       gap: 0.5,
       '&:hover': {
-        opacity: isSidecarMode ? 0.7 : 1,
+        opacity: canInstallService ? 0.7 : 1,
       },
     }),
-    [isSidecarMode],
+    [canInstallService],
   )
 
   const getModeIcon = () => {
@@ -249,7 +252,12 @@ export const SystemInfoCard = () => {
           </Typography>
           <Typography
             variant="body2"
-            onClick={handleRunningModeClick}
+            onClick={canInstallService ? handleRunningModeClick : undefined}
+            title={
+              !canInstallService && isSidecarMode
+                ? capabilities.serviceUnavailableReason
+                : undefined
+            }
             sx={{ ...runningModeStyle, fontWeight: 'medium' }}
           >
             {getModeIcon()}

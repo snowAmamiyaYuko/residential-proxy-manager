@@ -124,7 +124,9 @@ describe('Batch D1: engine coordinator & favorite feedback', () => {
 
     // Start a slow poll (seq 2), then run a newer action (seq 3) returning rev=2 + patrol.running=true
     const pSlow = coord.pollOnce()
-    await coord.runAction((b) => b.startPatrol())
+    const actOutcome = await coord.runAction((b) => b.startPatrol())
+    expect(actOutcome.accepted).toBe(true)
+    expect(actOutcome.latest?.patrol.running).toBe(true)
     expect(advances).toEqual([{ uid: 'u1', revision: 2 }])
     expect(coord.getSnapshot()?.patrol.running).toBe(true)
 
@@ -149,6 +151,108 @@ describe('Batch D1: engine coordinator & favorite feedback', () => {
     // Subsequent poll at the same rev=2 must NOT fire duplicate publish refreshes
     await coord.pollOnce()
     expect(advances).toEqual([{ uid: 'u1', revision: 2 }])
+    coord.dispose()
+  })
+
+  it('prevents duplicate refresh after manual favorite + immediate poll AND rejects late action responses in reverse race', async () => {
+    let rev = 1
+    let patrolRunning = false
+    let resolveSlowAction!: (s: LineEngineStatus) => void
+    const slowActionPromise = new Promise<LineEngineStatus>((resolve) => {
+      resolveSlowAction = resolve
+    })
+
+    const bridge: LineEngineBridge = {
+      status: vi.fn(async () =>
+        makeStatus({
+          overlay: { uid: 'u1', revision: rev, paused: false },
+          patrol: {
+            running: patrolRunning,
+            stage: patrolRunning ? 'primary' : 'idle',
+            done: 0,
+            total: 1,
+            lastAt: null,
+            lastIssue: '',
+          },
+        }),
+      ),
+      startPatrol: vi.fn(() => slowActionPromise),
+      stopPatrol: vi.fn(async () => makeStatus()),
+      startScreen: vi.fn(async () => makeStatus()),
+      stopScreen: vi.fn(async () => makeStatus()),
+      updateConditions: vi.fn(async () => makeStatus()),
+      toggleFavorite: vi.fn(async () => {
+        rev = 2
+        return { ok: true, favorite: true, key: 'k', synced: true }
+      }),
+    }
+
+    const coord = createLineEngineCoordinator(bridge, {
+      fastIntervalMs: 60_000,
+      idleIntervalMs: 60_000,
+    })
+    let archiveReads = 0
+    let queryRevalidations = 0
+    const panelSnapshots: LineEngineStatus[] = []
+    coord.subscribe((s) => panelSnapshots.push(s))
+    coord.onPublishAdvance(() => {
+      archiveReads += 1
+      queryRevalidations += 1
+    })
+
+    // Establish baseline rev=1
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(archiveReads).toBe(0)
+    expect(queryRevalidations).toBe(0)
+
+    // Manual favorite bumps rev 1 -> 2; single coordinator sync fires onPublishAdvance ONCE
+    const favRes = await bridge.toggleFavorite({
+      key: 'k',
+      label: 'OVPN UDP | Tokyo',
+      favorite: true,
+    })
+    const syncRes = await coord.syncAfterMutation()
+    expect(favRes.synced).toBe(true)
+    expect(syncRes.publishAdvanced).toBe(true)
+    expect(archiveReads).toBe(1)
+    expect(queryRevalidations).toBe(1)
+
+    // Subsequent poll sees same rev=2 -> ZERO additional refreshes!
+    await coord.pollOnce()
+    expect(archiveReads).toBe(1)
+    expect(queryRevalidations).toBe(1)
+
+    // Reverse race: slow control action (seq N) resolves AFTER a newer poll (seq N+1)
+    const slowAct = coord.runAction((b) => b.startPatrol())
+    rev = 3
+    patrolRunning = false
+    await coord.pollOnce()
+    expect(coord.getSnapshot()?.overlay?.revision).toBe(3)
+    expect(coord.getSnapshot()?.patrol.running).toBe(false)
+
+    // Late action arrives claiming stale rev=2 & patrol.running=true -> MUST NOT roll back latest!
+    resolveSlowAction(
+      makeStatus({
+        overlay: { uid: 'u1', revision: 2, paused: false },
+        patrol: {
+          running: true,
+          stage: 'primary',
+          done: 0,
+          total: 1,
+          lastAt: null,
+          lastIssue: '',
+        },
+        cancelAccepted: false,
+      }),
+    )
+    const outcome = await slowAct
+    expect(outcome.accepted).toBe(false)
+    expect(outcome.response.cancelAccepted).toBe(false)
+    expect(outcome.latest?.overlay?.revision).toBe(3)
+    expect(outcome.latest?.patrol.running).toBe(false)
+    expect(panelSnapshots.at(-1)?.overlay?.revision).toBe(3)
+    expect(panelSnapshots.at(-1)?.patrol.running).toBe(false)
     coord.dispose()
   })
 
@@ -247,7 +351,10 @@ describe('Batch D2: 3-runtime capabilities & legacy ambiguous chain detection', 
     )
     expect(nativeCaps.mode).toBe('native')
     expect(nativeCaps.canControlTun).toBe(true)
-    expect(nativeCaps.canManageService).toBe(true)
+    // Phase-1 isolated native build disables upstream Clash Verge service management
+    // (`ISOLATED_SIDECAR_ONLY = true`), while retaining admin-mode TUN support.
+    expect(nativeCaps.canManageService).toBe(false)
+    expect(nativeCaps.serviceUnavailableReason).toBeTruthy()
     expect(nativeCaps.canImportProfileUrl).toBe(true)
     expect(nativeCaps.canUpdateRemoteProfile).toBe(true)
     expect(nativeCaps.canControlWindow).toBe(true)
@@ -397,5 +504,101 @@ describe('Batch D3: recent task vs last passed round & historical fallback guard
     expect(arch3.lastScreen?.status).toBe('cancelled')
     expect(arch3.lastScreen?.lastPassedRound).toBe(round1)
     expect(findDiscoveredLine(arch1, arch3)).toBeUndefined()
+  })
+
+  it('keeps v3 lastPassedRound as authoritative history when a newer all_stale CSV contains an older raw Passed row', async () => {
+    const round1 = '2026-12-28_08-30-00_a11111'
+    const round2 = '2026-12-28_09-30-00_b22222'
+    const r1Rows = Array.from({ length: 8 }, (_, idx) => {
+      const hex = `AA00000${idx}`
+      return `"Passed","OVPN UDP 192.0.2.${10 + idx}:1194 ${hex}","198.51.100.${10 + idx}","2","True","25.0","110","JP","Tokyo","Ward${idx}","2026-12-28T08:30:00Z"`
+    })
+    const staleR2Row =
+      '"Passed","OVPN UDP 192.0.2.99:1194 STALE001","198.51.100.99","1","True","30.0","90","JP","Osaka","Chuo","2026-12-28T07:00:00Z"'
+    const labels: Record<string, string> = {
+      'OVPN UDP 192.0.2.99:1194 STALE001': 'OVPN UDP | Osaka STALE001',
+    }
+    const r1Ids: string[] = []
+    for (let idx = 0; idx < 8; idx++) {
+      const id = `OVPN UDP 192.0.2.${10 + idx}:1194 AA00000${idx}`
+      r1Ids.push(id)
+      labels[id] = `OVPN UDP | Tokyo${idx} AA00000${idx}`
+    }
+
+    const arch = await loadArchive(
+      makeArchiveFiles({
+        'stable-labels.json': JSON.stringify(labels),
+        [`reports/${round1}/results.csv`]: `${csvHeader}\r\n${r1Rows.join('\r\n')}\r\n`,
+        [`reports/${round2}/results.csv`]: `${csvHeader}\r\n${staleR2Row}\r\n`,
+        'last-screen.json': JSON.stringify({
+          version: 3,
+          taskId: round2,
+          reportRound: round2,
+          lastAt: Date.parse('2026-12-28T09:30:05Z'),
+          status: 'zero_passed',
+          total: 1,
+          passed: 0,
+          published: 0,
+          passedIds: [],
+          passedKeys: [],
+          lastPassedRound: round1,
+          lastPassedAt: Date.parse('2026-12-28T08:30:05Z'),
+          lastPassedCount: 8,
+        }),
+      }),
+    )
+
+    expect(arch.latestTaskRound).toBe(round2)
+    expect(arch.latestPassedRound).toBe(round1)
+    expect(arch.showingHistoricalFallback).toBe(true)
+    const historyLines = arch.lines.filter((l) => l.inLatestRound)
+    expect(historyLines).toHaveLength(8)
+    expect(historyLines.some((l) => l.profileId?.includes('STALE001'))).toBe(
+      false,
+    )
+    expect(arch.lines.filter((l) => l.inLatestTaskRound)).toHaveLength(0)
+  })
+
+  it('never leaks star-only unpassed favorites into history view and distinguishes downloadFailed with vs without cached candidates', async () => {
+    const round0 = '2026-12-28_10-00-00_000000'
+    const favLabel = 'OVPN UDP | StarOnly FAV00001'
+    const digest = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(favLabel),
+    )
+    const favKey = Array.from(new Uint8Array(digest), (b) =>
+      b.toString(16).padStart(2, '0'),
+    ).join('')
+
+    const archZeroWithFav = await loadArchive(
+      makeArchiveFiles({
+        'stable-labels.json': JSON.stringify({
+          'OVPN UDP 192.0.2.50:1194 FAV00001': favLabel,
+        }),
+        'favorites.json': JSON.stringify({ [favKey]: true }),
+        [`reports/${round0}/results.csv`]: `${csvHeader}\r\n${failRow}\r\n`,
+        'last-screen.json': JSON.stringify({
+          version: 3,
+          taskId: round0,
+          reportRound: round0,
+          lastAt: Date.parse('2026-12-28T10:00:05Z'),
+          status: 'no_candidates',
+          total: 0,
+          passed: 0,
+          published: 0,
+          passedIds: [],
+          passedKeys: [],
+          downloadFailed: true,
+          downloadError: 'upstream timeout',
+          lastPassedRound: null,
+          lastPassedAt: null,
+          lastPassedCount: 0,
+          lastPassedKeys: [],
+        }),
+      }),
+    )
+
+    expect(archZeroWithFav.latestPassedRound).toBeUndefined()
+    expect(archZeroWithFav.lines.filter((l) => l.inLatestRound)).toHaveLength(0)
   })
 })

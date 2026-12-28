@@ -28,6 +28,7 @@ import { useAppRefreshers } from '@/providers/app-data-context'
 import { updateProfile } from '@/services/cmds'
 import { mutate } from '@/services/mutate'
 import { showNotice } from '@/services/notice-service'
+import { getRuntimeCapabilities } from '@/services/runtime-capabilities'
 import { isValidUrl } from '@/utils/network'
 import { openExternalUrl } from '@/utils/open-external-url'
 import parseTraffic from '@/utils/parse-traffic'
@@ -70,7 +71,7 @@ const ProfileDetails = ({
   updating,
 }: {
   current: ProfileItem
-  onUpdateProfile: () => void
+  onUpdateProfile?: () => void
   updating: boolean
 }) => {
   const { t } = useTranslation()
@@ -163,7 +164,7 @@ const ProfileDetails = ({
               fontSize="small"
               color="action"
               sx={{
-                cursor: 'pointer',
+                cursor: onUpdateProfile ? 'pointer' : 'default',
                 animation: updating ? `${round} 1.5s linear infinite` : 'none',
               }}
               onClick={onUpdateProfile}
@@ -171,7 +172,7 @@ const ProfileDetails = ({
             <Typography
               variant="body2"
               color="text.secondary"
-              sx={{ cursor: 'pointer' }}
+              sx={{ cursor: onUpdateProfile ? 'pointer' : 'default' }}
               onClick={onUpdateProfile}
             >
               {t('shared.labels.updateTime')}:{' '}
@@ -270,12 +271,21 @@ export const HomeProfileCard = ({
   const { t } = useTranslation()
   const navigate = useNavigate()
   const { refreshAll } = useAppRefreshers()
+  const capabilities = getRuntimeCapabilities()
+  const canUpdateRemoteProfile = capabilities.canUpdateRemoteProfile
 
   // 更新当前订阅
   const [updating, setUpdating] = useState(false)
 
   const onUpdateProfile = useLockFn(async () => {
     if (!current?.uid) return
+    if (!canUpdateRemoteProfile) {
+      showNotice.info(
+        capabilities.remoteProfileUnavailableReason ||
+          '当前运行模式不支持更新远程订阅',
+      )
+      return
+    }
 
     setUpdating(true)
     try {
@@ -372,7 +382,9 @@ export const HomeProfileCard = ({
       {current ? (
         <ProfileDetails
           current={current}
-          onUpdateProfile={onUpdateProfile}
+          onUpdateProfile={
+            canUpdateRemoteProfile ? onUpdateProfile : undefined
+          }
           updating={updating}
         />
       ) : (

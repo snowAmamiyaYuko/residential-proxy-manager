@@ -284,10 +284,17 @@ function HomePage() {
     ? async () => {
         const next = !(tun ?? verge?.enable_tun_mode ?? false)
         if (next && !isTunModeAvailable) {
-          requestService({
-            reason: 'tunNeedsService',
-            restore: { enable_tun_mode: true },
-          })
+          if (capabilities.canManageService) {
+            requestService({
+              reason: 'tunNeedsService',
+              restore: { enable_tun_mode: true },
+            })
+          } else {
+            showNotice.info(
+              capabilities.serviceUnavailableReason ||
+                '当前版本已禁用原版系统服务安装；如需开启 TUN，请以管理员权限启动客户端',
+            )
+          }
           return
         }
         mutateVerge((prev) =>

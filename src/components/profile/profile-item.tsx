@@ -42,6 +42,7 @@ import {
 } from '@/services/cmds'
 import { mutate } from '@/services/mutate'
 import { showNotice } from '@/services/notice-service'
+import { getRuntimeCapabilities } from '@/services/runtime-capabilities'
 import {
   useProfileLoadingCache,
   useSetProfileLoading,
@@ -398,11 +399,21 @@ const ProfileItemBase = (props: ProfileItemProps) => {
     })
   })
 
+  const capabilities = getRuntimeCapabilities()
+  const canUpdateRemoteProfile = capabilities.canUpdateRemoteProfile
+
   /// 0 不使用任何代理
   /// 1 使用订阅好的代理
   /// 2 至少使用一个代理，根据订阅，如果没订阅，默认使用系统代理
   const onUpdate = useLockFn(async (type: 0 | 1 | 2): Promise<void> => {
     setAnchorEl(null)
+    if (!canUpdateRemoteProfile) {
+      showNotice.info(
+        capabilities.remoteProfileUnavailableReason ||
+          '当前运行模式不支持更新远程订阅',
+      )
+      return
+    }
     setLoading(true)
 
     const option: Partial<IProfileOption> = {}
@@ -505,14 +516,14 @@ const ProfileItemBase = (props: ProfileItemProps) => {
               handler: () => {
                 void onUpdate(0)
               },
-              disabled: false,
+              disabled: !canUpdateRemoteProfile,
             },
             {
               label: menuLabels.updateViaProxy,
               handler: () => {
                 void onUpdate(2)
               },
-              disabled: false,
+              disabled: !canUpdateRemoteProfile,
             },
             {
               label: menuLabels.delete,
@@ -743,7 +754,12 @@ const ProfileItemBase = (props: ProfileItemProps) => {
 
           {hasUrl && (
             <IconButton
-              title={t('shared.actions.refresh')}
+              title={
+                canUpdateRemoteProfile
+                  ? t('shared.actions.refresh')
+                  : capabilities.remoteProfileUnavailableReason ||
+                    '当前运行模式不支持更新远程订阅'
+              }
               sx={{
                 position: 'absolute',
                 p: '3px',
@@ -753,10 +769,10 @@ const ProfileItemBase = (props: ProfileItemProps) => {
               }}
               size="small"
               color="inherit"
-              disabled={loading}
+              disabled={loading || !canUpdateRemoteProfile}
               onClick={(e) => {
                 e.stopPropagation()
-                if (activating || loading) {
+                if (activating || loading || !canUpdateRemoteProfile) {
                   return
                 }
                 void onUpdate(1)

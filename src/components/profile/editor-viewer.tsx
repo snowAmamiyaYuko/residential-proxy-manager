@@ -21,6 +21,7 @@ import { useTranslation } from 'react-i18next'
 
 import { BaseLoadingOverlay, MonacoEditor } from '@/components/base'
 import { showNotice } from '@/services/notice-service'
+import { getRuntimeCapabilities } from '@/services/runtime-capabilities'
 import { useThemeMode } from '@/services/states'
 import type { MonacoEditorInstance, MonacoMarker } from '@/types/monaco'
 import debounce from '@/utils/debounce'
@@ -67,6 +68,7 @@ export const EditorViewer = ({
 }: EditorViewerProps) => {
   const { t } = useTranslation()
   const themeMode = useThemeMode()
+  const canControlWindow = getRuntimeCapabilities().canControlWindow
   const [isMaximized, setIsMaximized] = useState(false)
   const editorRef = useRef<MonacoEditorInstance | null>(null)
 
@@ -81,12 +83,16 @@ export const EditorViewer = ({
   }, [value])
 
   const syncMaximizedState = useCallback(async () => {
+    if (!canControlWindow) {
+      setIsMaximized(false)
+      return
+    }
     try {
       setIsMaximized(await appWindow.isMaximized())
     } catch {
       setIsMaximized(false)
     }
-  }, [])
+  }, [canControlWindow])
 
   const handleSave = useLockFn(async () => {
     try {
@@ -145,6 +151,7 @@ export const EditorViewer = ({
   })
 
   const handleToggleMaximize = useLockFn(async () => {
+    if (!canControlWindow) return
     try {
       await appWindow.toggleMaximize()
       await syncMaximizedState()
@@ -155,9 +162,9 @@ export const EditorViewer = ({
   })
 
   useEffect(() => {
-    if (!open) return
+    if (!open || !canControlWindow) return
     void syncMaximizedState()
-  }, [open, syncMaximizedState])
+  }, [canControlWindow, open, syncMaximizedState])
 
   useEffect(() => {
     if (!open || loading) return
@@ -165,7 +172,7 @@ export const EditorViewer = ({
   }, [loading, open, syncEditorValue])
 
   useEffect(() => {
-    if (!open) return
+    if (!open || !canControlWindow) return
 
     const onResized = debounce(() => {
       void syncMaximizedState()
@@ -181,7 +188,7 @@ export const EditorViewer = ({
     return () => {
       unlistenResized.then((unlisten) => unlisten?.()).catch(console.warn)
     }
-  }, [open, syncMaximizedState])
+  }, [canControlWindow, open, syncMaximizedState])
 
   useEffect(() => {
     return () => {
@@ -286,18 +293,20 @@ export const EditorViewer = ({
           >
             <FormatPaintRounded fontSize="inherit" />
           </IconButton>
-          <IconButton
-            size="medium"
-            color="inherit"
-            title={t(
-              isMaximized ? 'shared.window.minimize' : 'shared.window.maximize',
-            )}
-            onClick={() => {
-              void handleToggleMaximize()
-            }}
-          >
-            {isMaximized ? <CloseFullscreenRounded /> : <OpenInFullRounded />}
-          </IconButton>
+          {canControlWindow && (
+            <IconButton
+              size="medium"
+              color="inherit"
+              title={t(
+                isMaximized ? 'shared.window.minimize' : 'shared.window.maximize',
+              )}
+              onClick={() => {
+                void handleToggleMaximize()
+              }}
+            >
+              {isMaximized ? <CloseFullscreenRounded /> : <OpenInFullRounded />}
+            </IconButton>
+          )}
         </ButtonGroup>
       </DialogContent>
 

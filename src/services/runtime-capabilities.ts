@@ -11,6 +11,7 @@ export interface RuntimeCapabilities {
   canControlWindow: boolean
   canUseBuiltinEngine: boolean
   tunUnavailableReason?: string
+  serviceUnavailableReason?: string
   remoteProfileUnavailableReason?: string
 }
 
@@ -40,12 +41,17 @@ export function resolveRuntimeCapabilities(
       mode,
       canControlSystemProxy: true,
       canControlTun: true,
-      canManageService: true,
+      // Phase-1 isolated native build sets `ISOLATED_SIDECAR_ONLY = true` in Rust
+      // (`src-tauri/src/core/service.rs`) so upstream Clash Verge service install /
+      // uninstall operations are intentionally disabled; admin-mode TUN stays available.
+      canManageService: false,
       canImportProfileUrl: true,
       canUpdateRemoteProfile: true,
       canViewCoreLogs: true,
       canControlWindow: true,
       canUseBuiltinEngine: true,
+      serviceUnavailableReason:
+        '当前隔离版已禁用原版系统服务安装；如需开启 TUN 虚拟网卡，请以管理员权限启动客户端',
     }
   }
   if (mode === 'standalone') {
@@ -61,6 +67,8 @@ export function resolveRuntimeCapabilities(
       canUseBuiltinEngine: true,
       tunUnavailableReason:
         '独立端以普通用户 Sidecar 模式运行，不支持 TUN 虚拟网卡与系统服务安装',
+      serviceUnavailableReason:
+        '独立端以普通用户 Sidecar 模式运行，不支持系统服务安装',
       remoteProfileUnavailableReason:
         '独立端仅支持本地 YAML 导入与代理链合成，远程订阅链接导入/更新请在原生客户端使用',
     }
@@ -76,6 +84,7 @@ export function resolveRuntimeCapabilities(
     canControlWindow: false,
     canUseBuiltinEngine: false,
     tunUnavailableReason: '离线查看器为只读模式，不连接代理内核或系统服务',
+    serviceUnavailableReason: '离线查看器为只读模式，不连接系统服务',
     remoteProfileUnavailableReason: '离线查看器为只读模式，不发起网络请求',
   }
 }

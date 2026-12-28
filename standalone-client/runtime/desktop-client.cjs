@@ -1024,10 +1024,27 @@ function buildDesktopClientScript(csrfToken, sessionHeaderName) {
             : cmd.endsWith('ws_connections')
               ? 'connections'
               : 'logs';
+        let logCursor = null;
         const poll = async () => {
           try {
-            const payload = await callBridge('__live_metrics', { kind });
-            if (payload !== null) args?.onMessage?.onmessage?.(payload);
+            const payload = await callBridge(
+              '__live_metrics',
+              kind === 'logs' ? { kind, cursor: logCursor } : { kind },
+            );
+            if (kind === 'logs') {
+              if (payload && typeof payload === 'object') {
+                if (typeof payload.cursor === 'number') {
+                  logCursor = payload.cursor;
+                }
+                if (Array.isArray(payload.entries)) {
+                  for (const entry of payload.entries) {
+                    args?.onMessage?.onmessage?.(entry);
+                  }
+                }
+              }
+            } else if (payload !== null) {
+              args?.onMessage?.onmessage?.(payload);
+            }
           } catch {}
         };
         poll();
@@ -1214,6 +1231,8 @@ async function startDesktopClient(options = {}) {
     startedAt: Date.now(),
     mode: savedVerge.mode || 'rule',
     coreLogs: [],
+    coreLogSeq: 0,
+    coreLogEntries: [],
     latestTraffic: { up: 0, down: 0, upTotal: 0, downTotal: 0 },
     activeConfigObj: null,
   }
@@ -1438,11 +1457,37 @@ async function startDesktopClient(options = {}) {
     stdio: ['ignore', 'pipe', 'pipe'],
   })
 
+  const normalizeMihomoLogType = (raw) => {
+    const v = String(raw || '').trim().toLowerCase()
+    if (v === 'debug') return 'debug'
+    if (v === 'warn' || v === 'warning') return 'warning'
+    if (v === 'err' || v === 'error') return 'error'
+    return 'info'
+  }
+  const parseMihomoLogLine = (line) => {
+    const m1 = line.match(/time="(.+?)"\s+level=([a-zA-Z]+)\s+msg="(.+?)"/)
+    if (m1) {
+      return { type: normalizeMihomoLogType(m1[2]), payload: m1[3] }
+    }
+    const m2 = line.match(/^\S+\s+(debug|info|warn|warning|error)\s+(.+)$/i)
+    if (m2) {
+      return { type: normalizeMihomoLogType(m2[1]), payload: m2[2] }
+    }
+    return { type: 'info', payload: line }
+  }
   const pushLog = (line) => {
     const trimmed = String(line || '').trim()
     if (!trimmed) return
     state.coreLogs.push(trimmed)
     if (state.coreLogs.length > 300) state.coreLogs.shift()
+    const parsed = parseMihomoLogLine(trimmed)
+    state.coreLogSeq += 1
+    state.coreLogEntries.push({
+      seq: state.coreLogSeq,
+      type: parsed.type,
+      payload: parsed.payload,
+    })
+    if (state.coreLogEntries.length > 500) state.coreLogEntries.shift()
   }
   core.stdout.on('data', (chunk) => {
     chunk.toString('utf8').split(/\r?\n/).forEach(pushLog)
@@ -1976,6 +2021,14 @@ async function startDesktopClient(options = {}) {
 
   function createLocalProfileAtomic({ item = {}, fileData, composedMeta }) {
     return runConfigMutation(async () => {
+      const requestedType = String(item?.type || 'local').trim().toLowerCase()
+      const requestedUrl =
+        typeof item?.url === 'string' ? item.url.trim() : ''
+      if (requestedType === 'remote' || requestedUrl) {
+        throw new Error(
+          '独立端仅支持本地 YAML 导入与代理链合成，不支持创建远程订阅；请在原生客户端添加远程订阅链接',
+        )
+      }
       const yamlText =
         typeof fileData === 'string' && fileData.trim()
           ? fileData
@@ -1988,7 +2041,7 @@ async function startDesktopClient(options = {}) {
       fs.writeFileSync(filePath, yamlText, 'utf8')
       state.profiles.items.push({
         uid,
-        type: item.type || 'local',
+        type: 'local',
         source: 'standalone-local',
         name: item.name || '本地订阅',
         desc: item.desc || '',
@@ -2015,7 +2068,18 @@ async function startDesktopClient(options = {}) {
   async function handleIpc(cmd, args) {
     switch (cmd) {
       case '__live_metrics': {
-        if (args.kind === 'logs') return null
+        if (args.kind === 'logs') {
+          const rawCursor = args?.cursor
+          const hasCursor =
+            typeof rawCursor === 'number' && Number.isFinite(rawCursor)
+          if (!hasCursor) {
+            return { cursor: state.coreLogSeq, entries: [] }
+          }
+          const entries = state.coreLogEntries
+            .filter((entry) => entry.seq > rawCursor)
+            .map(({ type, payload }) => ({ type, payload }))
+          return { cursor: state.coreLogSeq, entries }
+        }
         const conns = await mihomoRequest(
           apiPort,
           secret,

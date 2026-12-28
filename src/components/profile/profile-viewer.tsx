@@ -19,6 +19,7 @@ import { useProfiles } from '@/hooks/use-profiles'
 import { createProfile, patchProfile } from '@/services/cmds'
 import { mutate } from '@/services/mutate'
 import { showNotice } from '@/services/notice-service'
+import { getRuntimeCapabilities } from '@/services/runtime-capabilities'
 import { version } from '@root/package.json'
 
 import { FileInput } from './file-input'
@@ -43,13 +44,18 @@ export function ProfileViewer({ onChange, ref }: ProfileViewerProps) {
   const [openType, setOpenType] = useState<'new' | 'edit'>('new')
   const [loading, setLoading] = useState(false)
   const { profiles } = useProfiles()
+  const capabilities = getRuntimeCapabilities()
+  const canCreateRemote = capabilities.canImportProfileUrl
+  const defaultCreateType: IProfileItem['type'] = canCreateRemote
+    ? 'remote'
+    : 'local'
 
   const fileDataRef = useRef<string | null>(null)
 
   const { control, watch, setValue, reset, handleSubmit, getValues } =
     useForm<IProfileItem>({
       defaultValues: {
-        type: 'remote',
+        type: defaultCreateType,
         name: '',
         desc: '',
         url: '',
@@ -66,6 +72,20 @@ export function ProfileViewer({ onChange, ref }: ProfileViewerProps) {
     ref,
     () => ({
       create: () => {
+        fileDataRef.current = null
+        reset({
+          type: getRuntimeCapabilities().canImportProfileUrl
+            ? 'remote'
+            : 'local',
+          name: '',
+          desc: '',
+          url: '',
+          option: {
+            with_proxy: false,
+            self_proxy: false,
+            allow_auto_update: true,
+          },
+        })
         setOpenType('new')
         setOpen(true)
       },
@@ -79,7 +99,7 @@ export function ProfileViewer({ onChange, ref }: ProfileViewerProps) {
         setOpen(true)
       },
     }),
-    [setValue],
+    [reset, setValue],
   )
 
   const handleOk = useLockFn(
@@ -88,6 +108,17 @@ export function ProfileViewer({ onChange, ref }: ProfileViewerProps) {
       try {
         if (!form.type) {
           throw new Error(t('profiles.modals.profileForm.errors.typeRequired'))
+        }
+        const liveCaps = getRuntimeCapabilities()
+        if (
+          openType === 'new' &&
+          form.type === 'remote' &&
+          !liveCaps.canImportProfileUrl
+        ) {
+          throw new Error(
+            liveCaps.remoteProfileUnavailableReason ||
+              '当前运行模式不支持新建远程订阅',
+          )
         }
         if (form.type === 'remote' && !form.url) {
           throw new Error(t('profiles.modals.profileForm.errors.urlRequired'))
@@ -277,8 +308,17 @@ export function ProfileViewer({ onChange, ref }: ProfileViewerProps) {
               autoFocus
               label={t('profiles.modals.profileForm.fields.type')}
             >
-              <MenuItem value="remote">
+              <MenuItem
+                value="remote"
+                disabled={openType === 'new' && !canCreateRemote}
+                title={
+                  openType === 'new' && !canCreateRemote
+                    ? capabilities.remoteProfileUnavailableReason
+                    : undefined
+                }
+              >
                 {t('profiles.modals.profileForm.types.remote')}
+                {openType === 'new' && !canCreateRemote ? '（仅原生客户端）' : ''}
               </MenuItem>
               <MenuItem value="local">
                 {t('profiles.modals.profileForm.types.local')}

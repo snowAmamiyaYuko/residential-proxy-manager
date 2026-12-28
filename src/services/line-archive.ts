@@ -18,6 +18,7 @@ export interface QualityEvidence {
 }
 
 export interface LastScreenSummary {
+  version?: number
   taskId?: string | null
   reportRound?: string | null
   lastAt: number
@@ -406,7 +407,12 @@ function parseLastScreenSummary(text: string): LastScreenSummary | undefined {
   const lastPassedKeys = Array.isArray(raw.lastPassedKeys)
     ? raw.lastPassedKeys.filter((v: unknown): v is string => typeof v === 'string')
     : undefined
+  const hasLastPassedRoundField = Object.prototype.hasOwnProperty.call(
+    raw,
+    'lastPassedRound',
+  )
   return {
+    ...(Number.isFinite(raw.version) ? { version: Number(raw.version) } : {}),
     taskId: typeof raw.taskId === 'string' ? raw.taskId : null,
     reportRound: typeof raw.reportRound === 'string' ? raw.reportRound : null,
     lastAt: Number(raw.lastAt),
@@ -429,8 +435,13 @@ function parseLastScreenSummary(text: string): LastScreenSummary | undefined {
       ? { downloadError: raw.downloadError }
       : {}),
     ...(typeof raw.error === 'string' && raw.error ? { error: raw.error } : {}),
-    ...(typeof raw.lastPassedRound === 'string' && raw.lastPassedRound
-      ? { lastPassedRound: raw.lastPassedRound }
+    ...(hasLastPassedRoundField
+      ? {
+          lastPassedRound:
+            typeof raw.lastPassedRound === 'string' && raw.lastPassedRound
+              ? raw.lastPassedRound
+              : null,
+        }
       : {}),
     ...(Number.isFinite(raw.lastPassedAt)
       ? { lastPassedAt: Number(raw.lastPassedAt) }
@@ -574,8 +585,10 @@ export async function loadArchive(
   const latestDecisive = new Map<string, Record<string, string>>()
   const latestAny = new Map<string, Record<string, string>>()
   const eventsByProfile = new Map<string, QualityEvidence[]>()
-  const latestRoundProfiles = new Set<string>()
+  const csvLatestRoundProfiles = new Set<string>()
+  let latestRoundProfiles: Set<string>
   let latestTaskPassedProfiles = new Set<string>()
+  let csvLatestRound: string | undefined
   let latestRound: string | undefined
   let latestTaskRound: string | undefined
   let latestTaskRoundUnreadable = false
@@ -638,9 +651,9 @@ export async function loadArchive(
         maxCheckedAt: roundMaxCheckedAt,
         metaMtimeMs: meta?.mtimeMs,
       })
-      if (!latestRound && roundPasses.size > 0) {
-        latestRound = roundName
-        for (const id of roundPasses.keys()) latestRoundProfiles.add(id)
+      if (!csvLatestRound && roundPasses.size > 0) {
+        csvLatestRound = roundName
+        for (const id of roundPasses.keys()) csvLatestRoundProfiles.add(id)
       }
       for (const [id, pass] of roundPasses) {
         if (isNewerReportRow(pass, latest.get(id))) latest.set(id, pass)
@@ -758,6 +771,7 @@ export async function loadArchive(
   let taskRoundSource: TaskRoundSource = 'none'
   let settledPassedIds: string[] | undefined
   let missingCurrentRoundEvidenceCount = 0
+  let summarySupersededByNewerCsv = false
 
   if (lastScreen && Array.isArray(lastScreen.passedIds)) {
     // Collect ALL other report rounds strictly newer than `lastScreen.lastAt`,
@@ -782,6 +796,7 @@ export async function loadArchive(
     const topNewerOther = resolveTopReportRound(newerOtherRounds)
 
     if (topNewerOther) {
+      summarySupersededByNewerCsv = true
       // A genuinely newer CSV exists after an older `last-screen.json`
       latestTaskRound = topNewerOther.round
       if (topNewerOther.readable) {
@@ -858,6 +873,49 @@ export async function loadArchive(
         latestTaskPassedProfiles = new Set()
       }
     }
+  }
+
+  // D3 · P2-05: Prefer v3 `lastScreen.lastPassedRound` as the authoritative
+  // default history round when `lastScreen` has not been superseded by a newer
+  // CSV, so an `all_stale` CSV with stale raw `Passed` rows cannot hijack the
+  // history pool away from the true last passed round (or fabricate history when
+  // `lastPassedRound === null`).
+  let authoritativeLastPassedKeySet: Set<string> | undefined
+  const summaryHasExplicitLastPassedRound = Boolean(
+    lastScreen &&
+      !summarySupersededByNewerCsv &&
+      (lastScreen.lastPassedRound !== undefined ||
+        (lastScreen.version !== undefined && lastScreen.version >= 3)),
+  )
+  if (summaryHasExplicitLastPassedRound && lastScreen) {
+    if (lastScreen.lastPassedRound) {
+      latestRound = lastScreen.lastPassedRound
+      const matched = parsedRounds.get(lastScreen.lastPassedRound)
+      if (matched && matched.readable && matched.passedIds.size > 0) {
+        if (
+          lastScreen.lastPassedRound === lastScreen.reportRound &&
+          settledPassedIds !== undefined
+        ) {
+          latestRoundProfiles = new Set(latestTaskPassedProfiles)
+        } else {
+          latestRoundProfiles = new Set(matched.passedIds)
+        }
+      } else if (
+        Array.isArray(lastScreen.lastPassedKeys) &&
+        lastScreen.lastPassedKeys.length > 0
+      ) {
+        authoritativeLastPassedKeySet = new Set(lastScreen.lastPassedKeys)
+        latestRoundProfiles = new Set()
+      } else {
+        latestRoundProfiles = new Set()
+      }
+    } else {
+      latestRound = undefined
+      latestRoundProfiles = new Set()
+    }
+  } else {
+    latestRound = csvLatestRound
+    latestRoundProfiles = new Set(csvLatestRoundProfiles)
   }
 
   const lines: LineRecord[] = []
@@ -940,7 +998,9 @@ export async function loadArchive(
       delay: metric(row?.DelayMs),
       measured: row?.CheckedAt || '',
       favorite: pinned,
-      inLatestRound: latestRoundProfiles.has(profile),
+      inLatestRound: authoritativeLastPassedKeySet
+        ? authoritativeLastPassedKeySet.has(key)
+        : latestRoundProfiles.has(profile),
       inLatestTaskRound: latestTaskPassedProfiles.has(profile),
       ...(latestEvidence ? { latestEvidence } : {}),
       ...(latestDecisiveEvidence ? { latestDecisiveEvidence } : {}),

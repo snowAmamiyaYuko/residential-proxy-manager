@@ -33,13 +33,33 @@ function formatRoundTimeLabel(round?: string | null, at?: number | null) {
   return ''
 }
 
+function describeDownloadFallback(
+  downloadFailed?: boolean,
+  totalTested?: number,
+  outcome?: string | null,
+): string {
+  if (!downloadFailed) return ''
+  const usedCachedCandidates =
+    typeof totalTested === 'number' &&
+    Number.isFinite(totalTested) &&
+    totalTested > 0 &&
+    outcome !== 'no_candidates'
+  return usedCachedCandidates
+    ? '（拉取失败，已复用缓存候选）'
+    : '（拉取失败，无可用缓存候选）'
+}
+
 function describeScreenOutcome(
   screen: LineEngineStatus['screen'],
 ): string {
   const when = formatRoundTimeLabel(screen.lastReportRound, screen.lastAt)
   const prefix = when ? `最近筛选 ${when}` : '最近筛选'
   const outcome = screen.lastStatus || screen.lastOutcome
-  const dlNote = screen.downloadFailed ? '（拉取失败，已复用缓存候选）' : ''
+  const dlNote = describeDownloadFallback(
+    screen.downloadFailed,
+    screen.totalTested,
+    outcome,
+  )
   if (outcome === 'cancelled') {
     return `${prefix}已取消${dlNote}`
   }
@@ -67,7 +87,7 @@ function describeScreenOutcome(
 function EnginePanel({
   onOpenRecent,
 }: {
-  onOpenRecent: (keys: string[]) => void
+  onOpenRecent: (keys?: string[]) => void
 }) {
   const bridge = getLineEngineBridge()
   const coordinator = getSharedLineEngineCoordinator()
@@ -106,15 +126,19 @@ function EnginePanel({
     setBusy(true)
     setNotice('')
     try {
-      const next = await coordinator.runAction(fn)
-      setStatus(next)
-      if (resetDraft) {
-        draftDirtyRef.current = false
-        setDraft(next.conditions)
-      } else if (!draftDirtyRef.current) {
-        setDraft(next.conditions)
+      // D1 · P1-10: Adopt only the coordinator's monotonically accepted `latest`
+      // snapshot (never overwrite panel state with a rejected late action response).
+      const outcome = await coordinator.runAction(fn)
+      if (outcome.latest) {
+        setStatus(outcome.latest)
+        if (resetDraft) {
+          draftDirtyRef.current = false
+          setDraft(outcome.latest.conditions)
+        } else if (!draftDirtyRef.current) {
+          setDraft(outcome.latest.conditions)
+        }
       }
-      if (next.cancelAccepted === false) {
+      if (outcome.response.cancelAccepted === false) {
         setNotice('已进入提交阶段，无法取消，正在等待提交完成。')
       } else if (okMsg) {
         setNotice(okMsg)
@@ -404,27 +428,39 @@ export function ArchiveTools({
   const [selected, setSelected] = useState('')
   const [sortByLatest, setSortByLatest] = useState(false)
   const [onlyUnfavorited, setOnlyUnfavorited] = useState(false)
-  const [roundKeys, setRoundKeys] = useState<string[] | null>(null)
+  const [viewMode, setViewMode] = useState<'history' | 'current_round'>(
+    'history',
+  )
   const search = query.trim().toLowerCase()
   const lines = archive?.lines ?? []
   const latestRoundLines = lines.filter((line) => line.inLatestRound)
-  const displayPool = latestRoundLines.length > 0 ? latestRoundLines : lines
+  // D3 · P2-05: Never fall back to unpassed star-only favorites when no round has passed.
+  const displayPool = latestRoundLines
   const current = lines.find((line) => line.key === selected)
   if (library) {
-    // D3 · P2-05: Strict current-round filter — when `roundKeys` is explicitly
-    // set (even if empty `[]`), NEVER fall back to showing all historical lines!
-    const hasExplicitRoundFilter = roundKeys !== null
-    const roundSet = hasExplicitRoundFilter ? new Set(roundKeys) : null
-    const sourceLines = roundSet
-      ? lines.filter((line) => roundSet.has(line.key))
-      : displayPool
+    // D3 · P2-05: Live current-round filter — recomputes strictly from the
+    // latest settled archive on every round change (8 -> 0 -> new 1) and NEVER
+    // coerces an empty current round into a historical fallback.
+    const isCurrentRoundView = viewMode === 'current_round'
     const lastScreen = archive?.lastScreen
+    const currentRoundLines = (() => {
+      if (!archive) return []
+      if (
+        archive.settledPassedIds === undefined &&
+        Array.isArray(lastScreen?.passedKeys)
+      ) {
+        const keySet = new Set(lastScreen.passedKeys)
+        return lines.filter((line) => keySet.has(line.key))
+      }
+      return lines.filter((line) => line.inLatestTaskRound)
+    })()
+    const sourceLines = isCurrentRoundView ? currentRoundLines : displayPool
     const latestTaskTime = formatRoundTimeLabel(
       archive?.latestTaskRound,
       lastScreen?.lastAt,
     )
     const displayRoundTime = formatRoundTimeLabel(
-      archive?.latestPassedRound ?? archive?.latestRound,
+      archive?.latestPassedRound,
       lastScreen?.lastPassedAt,
     )
     const latestTaskStatusLabel =
@@ -434,19 +470,25 @@ export function ArchiveTools({
           ? '执行失败'
           : lastScreen?.status === 'no_candidates'
             ? '无可测候选'
-            : `通过 ${lastScreen?.passed ?? 0} 条`
-    const dlFallbackNote = lastScreen?.downloadFailed
-      ? '（拉取失败，已复用缓存候选）'
-      : ''
-    const historyHeaderText = hasExplicitRoundFilter
-      ? `本轮通过记录（共 ${sourceLines.length} 条；不会反向混入旧历史）`
+            : `通过 ${lastScreen?.passed ?? currentRoundLines.length} 条`
+    const dlFallbackNote = describeDownloadFallback(
+      lastScreen?.downloadFailed,
+      lastScreen?.total,
+      lastScreen?.status,
+    )
+    const historyHeaderText = isCurrentRoundView
+      ? sourceLines.length > 0
+        ? `本轮通过记录${latestTaskTime ? `（${latestTaskTime}）` : ''}${dlFallbackNote}（共 ${sourceLines.length} 条；不会反向混入旧历史）`
+        : `本轮${latestTaskTime ? ` ${latestTaskTime}` : ''} ${latestTaskStatusLabel}${dlFallbackNote}（本轮共 0 条通过；不会反向混入旧历史）`
       : archive?.showingHistoricalFallback
         ? `本轮${latestTaskTime ? ` ${latestTaskTime}` : ''} ${latestTaskStatusLabel}${dlFallbackNote}，当前展示${displayRoundTime ? ` ${displayRoundTime}` : '上次'}的最近通过记录（全部 ${archive.archivedReports ?? 0} 轮历史报告已按 CSV 保存；手动模式下点地名「加入收藏」即可解冻）`
-        : archive?.archivedReports
-          ? `展示最近一轮通过记录${displayRoundTime ? `（${displayRoundTime}）` : ''}${dlFallbackNote}（全部 ${archive.archivedReports} 轮历史报告已按 CSV 文件保存；手动模式下点地名「加入收藏」即可解冻）`
+        : archive?.latestPassedRound
+          ? `展示最近一轮通过记录${displayRoundTime ? `（${displayRoundTime}）` : ''}${dlFallbackNote}（全部 ${archive.archivedReports ?? 0} 轮历史报告已按 CSV 文件保存；手动模式下点地名「加入收藏」即可解冻）`
           : lastScreen
             ? `最近任务${latestTaskTime ? ` ${latestTaskTime}` : ''}：${latestTaskStatusLabel}${dlFallbackNote}（暂无历史通过记录）`
-            : ''
+            : archive?.archivedReports
+              ? `已读取 ${archive.archivedReports} 份历史报告，暂无通过记录`
+              : ''
     const results = sourceLines
       .filter(
         (line) =>
@@ -493,8 +535,8 @@ export function ArchiveTools({
               >
                 {onlyUnfavorited ? '✓ 仅看未收藏' : '仅看未收藏'}
               </button>
-              {hasExplicitRoundFilter && (
-                <button type="button" onClick={() => setRoundKeys(null)}>
+              {isCurrentRoundView && (
+                <button type="button" onClick={() => setViewMode('history')}>
                   返回最近通过
                 </button>
               )}
@@ -603,7 +645,7 @@ export function ArchiveTools({
               onClick={() => {
                 setSelected('')
                 setQuery('')
-                setRoundKeys(null)
+                setViewMode('history')
                 openLibrary()
               }}
             >
@@ -616,11 +658,11 @@ export function ArchiveTools({
         )}
       </div>
       <EnginePanel
-        onOpenRecent={(keys) => {
+        onOpenRecent={() => {
           setSelected('')
           setQuery('')
           setSortByLatest(false)
-          setRoundKeys(keys.length ? keys : null)
+          setViewMode('current_round')
           openLibrary()
         }}
       />

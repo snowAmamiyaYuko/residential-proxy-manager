@@ -6669,6 +6669,96 @@ const yaml = require('js-yaml')
       )
     }
 
+    // =========================================================================
+    // Batch D2 (Round 28): Standalone `create_profile` rejects remote creation
+    // with ZERO file writes & ZERO registry mutations; local creation still works;
+    // `__live_metrics { kind: 'logs' }` streams incremental parsed Mihomo logs.
+    // =========================================================================
+    {
+      const profilesDirPath = path.join(fakeState, 'profiles')
+      const filesBefore = fs.readdirSync(profilesDirPath).sort()
+      const regBefore = await ipc('get_profiles')
+      const countBefore = regBefore.items.length
+
+      let remoteErr = null
+      try {
+        await ipc('create_profile', {
+          item: {
+            type: 'remote',
+            name: 'Should-Not-Create',
+            url: 'https://example.invalid/sub.yaml',
+          },
+          fileData: null,
+        })
+      } catch (err) {
+        remoteErr = err
+      }
+      assert.ok(
+        remoteErr,
+        'D2: standalone create_profile MUST reject remote profile creation',
+      )
+      assert.match(String(remoteErr.message || remoteErr), /远程订阅|本地/)
+      const filesAfterRemote = fs.readdirSync(profilesDirPath).sort()
+      assert.deepEqual(
+        filesAfterRemote,
+        filesBefore,
+        'D2: rejected remote create_profile MUST perform zero file writes',
+      )
+      const regAfterRemote = await ipc('get_profiles')
+      assert.equal(
+        regAfterRemote.items.length,
+        countBefore,
+        'D2: rejected remote create_profile MUST perform zero registry writes',
+      )
+
+      // Local YAML creation must remain intact
+      await ipc('create_profile', {
+        item: { type: 'local', name: 'D2-Local-Check', desc: 'local ok' },
+        fileData: sampleProfile,
+      })
+      const regAfterLocal = await ipc('get_profiles')
+      assert.equal(regAfterLocal.items.length, countBefore + 1)
+      const createdLocal = regAfterLocal.items.find(
+        (i) => i.name === 'D2-Local-Check',
+      )
+      assert.ok(createdLocal)
+      assert.equal(createdLocal.type, 'local')
+
+      // Incremental log cursor streaming from real Mihomo stdout
+      const rawLogs = await ipc('get_clash_logs')
+      assert.ok(Array.isArray(rawLogs) && rawLogs.length > 0)
+      const logInit = await ipc('__live_metrics', {
+        kind: 'logs',
+        cursor: null,
+      })
+      assert.equal(typeof logInit.cursor, 'number')
+      assert.ok(logInit.cursor > 0)
+      assert.deepEqual(logInit.entries, [])
+      const logFromZero = await ipc('__live_metrics', {
+        kind: 'logs',
+        cursor: 0,
+      })
+      assert.ok(
+        Array.isArray(logFromZero.entries) && logFromZero.entries.length > 0,
+        'D2: incremental log cursor must deliver parsed Mihomo entries',
+      )
+      assert.ok(
+        ['debug', 'info', 'warning', 'error'].includes(
+          logFromZero.entries[0].type,
+        ),
+      )
+      assert.equal(typeof logFromZero.entries[0].payload, 'string')
+      const logSteady = await ipc('__live_metrics', {
+        kind: 'logs',
+        cursor: logFromZero.cursor,
+      })
+      assert.deepEqual(logSteady.entries, [])
+
+      console.log(
+        '[PASS] Batch D2 (Round 28) standalone remote create_profile zero-write rejection, local YAML creation, and incremental Mihomo log cursor verified.',
+      )
+    }
+
     console.log(
       '[PASS] Round 5/6/7 regression matrix (URLTest auto<->fixed mode+node compensation, baseline GET failure 0-write abort, unfix missing-group & persistent type-change 0-compensation-write rejection, implicit GLOBAL rejection & mismatch, atomic runtime-config.yaml write-failure recovery) verified.',
     )
