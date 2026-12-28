@@ -177,9 +177,13 @@ export interface EngineActionOutcome {
   latest: LineEngineStatus | null
 }
 
+export type EngineRefreshKind = 'publish' | 'archive_only'
+
 export interface EngineSyncOutcome {
   accepted: boolean
   publishAdvanced: boolean
+  deferredToNextPoll?: boolean
+  refreshCompleted?: boolean
   status: LineEngineStatus | null
 }
 
@@ -189,8 +193,16 @@ export interface LineEngineCoordinator {
   onPublishAdvance: (
     listener: (info: { uid: string; revision: number }) => void,
   ) => () => void
+  registerRefreshHandler: (
+    handler: (kind: EngineRefreshKind) => Promise<void>,
+  ) => () => void
   pollOnce: () => Promise<LineEngineStatus | null>
   syncAfterMutation: () => Promise<EngineSyncOutcome>
+  awaitMutationSync: (options: {
+    baseUid?: string
+    baseRevision?: number
+    synced: boolean
+  }) => Promise<EngineSyncOutcome>
   runAction: (
     action: (bridge: LineEngineBridge) => Promise<LineEngineStatus>,
   ) => Promise<EngineActionOutcome>
@@ -204,7 +216,10 @@ export interface LineEngineCoordinator {
  *   query refresh immediately upon confirmed `(uid, revision)` advance).
  * - Monotonic `seq` guard prevents late-arriving status polls or slow actions from
  *   overwriting newer accepted snapshots.
- * - Fires `onPublishAdvance` AT MOST ONCE per confirmed `(uid, revision)` bump.
+ * - Single-flight `(uid, revision)` refresh promise registry: whether observed first
+ *   by periodic polling, by manual mutation sync, or during an overlapping race,
+ *   each confirmed `(uid, revision)` schedules AT MOST ONE archive read + query
+ *   revalidation batch and lets callers await that exact completion promise.
  */
 export function createLineEngineCoordinator(
   bridge: LineEngineBridge,
@@ -227,45 +242,89 @@ export function createLineEngineCoordinator(
   let timer: ReturnType<typeof setTimeout> | null = null
   let disposed = false
   const seenRevisionByUid = new Map<string, number>()
+  const revisionRefreshByKey = new Map<string, Promise<void>>()
+  let refreshHandler: ((kind: EngineRefreshKind) => Promise<void>) | null = null
+  let pendingArchiveRefreshAfterTransientFailure = false
 
   const statusListeners = new Set<(status: LineEngineStatus) => void>()
   const publishListeners = new Set<
     (info: { uid: string; revision: number }) => void
   >()
 
+  const revisionKey = (uid: string, revision: number) => `${uid}#${revision}`
+
+  const ensureRevisionRefresh = (uid: string, revision: number): Promise<void> => {
+    const key = revisionKey(uid, revision)
+    const existing = revisionRefreshByKey.get(key)
+    if (existing) return existing
+
+    for (const fn of publishListeners) {
+      try {
+        fn({ uid, revision })
+      } catch {}
+    }
+
+    const p = (async () => {
+      if (refreshHandler) {
+        await refreshHandler('publish')
+      }
+    })().catch(() => {})
+
+    revisionRefreshByKey.set(key, p)
+    if (revisionRefreshByKey.size > 32) {
+      const oldestKey = revisionRefreshByKey.keys().next().value
+      if (oldestKey !== undefined) revisionRefreshByKey.delete(oldestKey)
+    }
+    return p
+  }
+
   const applyStatus = (
     seq: number,
     next: LineEngineStatus,
-  ): { accepted: boolean; publishAdvanced: boolean } => {
+  ): {
+    accepted: boolean
+    publishAdvanced: boolean
+    refreshPromise: Promise<void> | null
+  } => {
     if (disposed || seq < appliedSeq) {
-      return { accepted: false, publishAdvanced: false }
+      return { accepted: false, publishAdvanced: false, refreshPromise: null }
     }
     appliedSeq = seq
     latest = next
     let publishAdvanced = false
+    let refreshPromise: Promise<void> | null = null
     const overlay = next.overlay
     if (overlay && overlay.uid) {
       const prevRev = seenRevisionByUid.get(overlay.uid)
       seenRevisionByUid.set(overlay.uid, overlay.revision)
       if (prevRev !== undefined && overlay.revision > prevRev) {
+        pendingArchiveRefreshAfterTransientFailure = false
         publishAdvanced = true
-        for (const fn of publishListeners) {
-          try {
-            fn({ uid: overlay.uid, revision: overlay.revision })
-          } catch {}
-        }
+        refreshPromise = ensureRevisionRefresh(overlay.uid, overlay.revision)
+      } else if (pendingArchiveRefreshAfterTransientFailure) {
+        pendingArchiveRefreshAfterTransientFailure = false
+        refreshPromise = refreshHandler
+          ? refreshHandler('archive_only').catch(() => {})
+          : null
       }
+    } else if (pendingArchiveRefreshAfterTransientFailure) {
+      pendingArchiveRefreshAfterTransientFailure = false
+      refreshPromise = refreshHandler
+        ? refreshHandler('archive_only').catch(() => {})
+        : null
     }
     for (const fn of statusListeners) {
       try {
         fn(next)
       } catch {}
     }
-    return { accepted: true, publishAdvanced }
+    return { accepted: true, publishAdvanced, refreshPromise }
   }
 
   const hasSubscribers = () =>
-    statusListeners.size > 0 || publishListeners.size > 0
+    statusListeners.size > 0 ||
+    publishListeners.size > 0 ||
+    refreshHandler !== null
 
   const scheduleNext = () => {
     if (disposed || timer || !hasSubscribers()) return
@@ -307,18 +366,148 @@ export function createLineEngineCoordinator(
     }
   }
 
-  async function syncAfterMutation(): Promise<EngineSyncOutcome> {
+  async function awaitMutationSync(options: {
+    baseUid?: string
+    baseRevision?: number
+    synced: boolean
+  }): Promise<EngineSyncOutcome> {
     if (disposed) {
-      return { accepted: false, publishAdvanced: false, status: latest }
+      return {
+        accepted: false,
+        publishAdvanced: false,
+        refreshCompleted: false,
+        status: latest,
+      }
     }
+
+    if (!options.synced) {
+      if (refreshHandler) {
+        await refreshHandler('archive_only').catch(() => {})
+      }
+      return {
+        accepted: true,
+        publishAdvanced: false,
+        refreshCompleted: Boolean(refreshHandler),
+        status: latest,
+      }
+    }
+
+    const findAdvancedRefreshPromise = (): Promise<void> | null => {
+      const cur = latest?.overlay
+      if (!cur?.uid) return null
+      if (
+        options.baseUid &&
+        cur.uid === options.baseUid &&
+        options.baseRevision !== undefined &&
+        cur.revision > options.baseRevision
+      ) {
+        return ensureRevisionRefresh(cur.uid, cur.revision)
+      }
+      if (
+        options.baseUid &&
+        cur.uid !== options.baseUid &&
+        revisionRefreshByKey.has(revisionKey(cur.uid, cur.revision))
+      ) {
+        return revisionRefreshByKey.get(revisionKey(cur.uid, cur.revision))!
+      }
+      return null
+    }
+
+    // Case 2: A periodic poll already observed the new revision before the
+    // mutation reply returned — reuse and await that exact single-flight refresh.
+    const alreadyAdvanced = findAdvancedRefreshPromise()
+    if (alreadyAdvanced) {
+      await alreadyAdvanced
+      return {
+        accepted: true,
+        publishAdvanced: true,
+        refreshCompleted: true,
+        status: latest,
+      }
+    }
+
     const seq = ++latestSeq
     try {
       const next = await bridge.status()
-      const { accepted, publishAdvanced } = applyStatus(seq, next)
-      return { accepted, publishAdvanced, status: latest }
+      const { accepted, publishAdvanced, refreshPromise } = applyStatus(
+        seq,
+        next,
+      )
+      if (publishAdvanced && refreshPromise) {
+        await refreshPromise
+        return {
+          accepted: true,
+          publishAdvanced: true,
+          refreshCompleted: true,
+          status: latest,
+        }
+      }
+      // Case 3: A newer poll raced ahead of this status read and already
+      // observed the advanced revision — reuse and await that exact refresh.
+      const racedRefresh = findAdvancedRefreshPromise()
+      if (racedRefresh) {
+        await racedRefresh
+        return {
+          accepted,
+          publishAdvanced: true,
+          refreshCompleted: true,
+          status: latest,
+        }
+      }
+      // Baseline had not been established before the mutation completed.
+      const targetOverlay = accepted ? next.overlay : latest?.overlay
+      if (options.baseRevision === undefined && targetOverlay?.uid) {
+        await ensureRevisionRefresh(targetOverlay.uid, targetOverlay.revision)
+        return {
+          accepted,
+          publishAdvanced: true,
+          refreshCompleted: true,
+          status: latest,
+        }
+      }
+      // Same revision despite `synced: true` (e.g. active-chain keep without overlay bump).
+      if (accepted && refreshHandler) {
+        await refreshHandler('archive_only').catch(() => {})
+      }
+      return {
+        accepted,
+        publishAdvanced: false,
+        refreshCompleted: Boolean(refreshHandler),
+        status: latest,
+      }
     } catch {
-      return { accepted: false, publishAdvanced: false, status: latest }
+      // Case 4: Transient status read failure right after a synced mutation.
+      // Check if a concurrent poll already observed the new revision; otherwise
+      // defer the versioned refresh to the next recovered poll instead of
+      // firing a duplicate unversioned full refresh right now.
+      const racedRefresh = findAdvancedRefreshPromise()
+      if (racedRefresh) {
+        await racedRefresh
+        return {
+          accepted: false,
+          publishAdvanced: true,
+          refreshCompleted: true,
+          status: latest,
+        }
+      }
+      pendingArchiveRefreshAfterTransientFailure = true
+      return {
+        accepted: false,
+        publishAdvanced: false,
+        deferredToNextPoll: true,
+        refreshCompleted: false,
+        status: latest,
+      }
     }
+  }
+
+  async function syncAfterMutation(): Promise<EngineSyncOutcome> {
+    const baseOverlay = latest?.overlay
+    return awaitMutationSync({
+      baseUid: baseOverlay?.uid,
+      baseRevision: baseOverlay?.revision,
+      synced: true,
+    })
   }
 
   async function runAction(
@@ -351,8 +540,20 @@ export function createLineEngineCoordinator(
         stopTimerIfIdle()
       }
     },
+    registerRefreshHandler(handler) {
+      refreshHandler = handler
+      if (!pollInFlight) void pollOnce().finally(() => scheduleNext())
+      else scheduleNext()
+      return () => {
+        if (refreshHandler === handler) {
+          refreshHandler = null
+        }
+        stopTimerIfIdle()
+      }
+    },
     pollOnce,
     syncAfterMutation,
+    awaitMutationSync,
     runAction,
     dispose() {
       disposed = true
@@ -360,8 +561,10 @@ export function createLineEngineCoordinator(
         clearTimeout(timer)
         timer = null
       }
+      refreshHandler = null
       statusListeners.clear()
       publishListeners.clear()
+      revisionRefreshByKey.clear()
     },
   }
 }

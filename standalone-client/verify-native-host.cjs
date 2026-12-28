@@ -2297,6 +2297,200 @@ async function testBatchDEngineStatusOverlayAndScreenRestart() {
     await host2.gracefulShutdown({ timeoutMs: 2000 })
 
     console.log('[PASS] Batch D (D1 + D3) overlay revision status, downloadFailed fallback flag, and failed-round restart count preservation verified.')
+
+    // 5. D3 (Round 29) v2 -> v3 upgrade compatibility:
+    // Simulate a real v2 (`620a1bb`) archive after 8 passed (R1) -> 0 passed (R2),
+    // then upgrade to the new v3 engine and run `no_candidates` -> `failed` -> `cancelled`
+    // across restarts: recovered 8-line R1 history MUST stay intact while current round stays 0!
+    {
+      const upgAppHome = path.join(tmp, 'v2-upgrade-appdata')
+      const upgEngineDir = path.join(upgAppHome, 'line-engine')
+      const upgOverlayDir = path.join(upgEngineDir, 'runtime-overlay')
+      writeSyntheticAppHome(upgAppHome, {
+        current: 'u1',
+        profiles: [{ uid: 'u1', name: 'U1', file: 'u1.yaml', yaml: baseYaml }],
+      })
+      const r1 = '2026-12-28_08-00-00_a10001'
+      const r2 = '2026-12-28_09-00-00_b20002'
+      fs.mkdirSync(path.join(upgEngineDir, 'reports', r1), { recursive: true })
+      fs.mkdirSync(path.join(upgEngineDir, 'reports', r2), { recursive: true })
+      const csvHeader =
+        '"Status","Profile","ExitIP","FraudScore","Residential","Mbps","DelayMs","Country","Region","City","CheckedAt"'
+      const labels = {}
+      const r1Rows = []
+      const r1Ids = []
+      for (let i = 1; i <= 8; i++) {
+        const id = `OVPN UDP 192.0.2.${i}:1194 AA00000${i}`
+        r1Ids.push(id)
+        labels[id] = `OVPN UDP | Tokyo${i} AA00000${i}`
+        r1Rows.push(
+          `"Passed","${id}","198.51.100.${i}","2","True","24.0","110","JP","Tokyo","Ward${i}","2026-12-28T08:00:00Z"`,
+        )
+      }
+      const r2FailRow =
+        '"Filtered","OVPN UDP 192.0.2.50:1194 FF000050","198.51.100.50","88","False","2.0","500","JP","Tokyo","Bad","2026-12-28T09:00:00Z"'
+      fs.writeFileSync(
+        path.join(upgEngineDir, 'stable-labels.json'),
+        JSON.stringify(labels),
+        'utf8',
+      )
+      fs.writeFileSync(
+        path.join(upgEngineDir, 'reports', r1, 'results.csv'),
+        `${csvHeader}\r\n${r1Rows.join('\r\n')}\r\n`,
+        'utf8',
+      )
+      fs.writeFileSync(
+        path.join(upgEngineDir, 'reports', r2, 'results.csv'),
+        `${csvHeader}\r\n${r2FailRow}\r\n`,
+        'utf8',
+      )
+      // Legacy v2 last-screen.json produced after 8 -> 0 (NO `lastPassedRound` field!)
+      fs.writeFileSync(
+        path.join(upgEngineDir, 'last-screen.json'),
+        JSON.stringify({
+          version: 2,
+          taskId: r2,
+          reportRound: r2,
+          lastAt: Date.parse('2026-12-28T09:00:05Z'),
+          status: 'completed',
+          total: 1,
+          passed: 0,
+          pruned: 0,
+          published: 0,
+          publishSkipped: null,
+          passedIds: [],
+          passedKeys: [],
+        }),
+        'utf8',
+      )
+
+      let upgMode = 'no_candidates'
+      const upgParent = createSimulatedRustParent({
+        appHome: upgAppHome,
+        overlayDir: upgOverlayDir,
+      })
+      const upgHost = await createNativeEngineHost({
+        appHome: upgAppHome,
+        engineDir: upgEngineDir,
+        mihomoBin: 'mihomo',
+        sendParentMessage: upgParent.send,
+        autoSchedule: false,
+        bindHttp: false,
+        _screenProbe: async ({ signal }) => {
+          if (upgMode === 'no_candidates') {
+            return { total: 0, rows: [], byProfileId: new Map(), downloadFailed: false }
+          }
+          if (upgMode === 'fail') {
+            throw new Error('Simulated upgraded failure')
+          }
+          // cancel
+          await new Promise((resolve) => setTimeout(resolve, 60))
+          signal?.throwIfAborted?.()
+          return { total: 0, rows: [], byProfileId: new Map(), downloadFailed: false }
+        },
+      })
+      upgParent.setHost(upgHost)
+
+      // Startup migration immediately recovered R1 (8 lines) while keeping current round 0/0!
+      const stInit = upgHost.lineEngine.getStatus()
+      assert.equal(stInit.screen.passed, 0)
+      assert.equal(stInit.screen.published, 0)
+      assert.equal(stInit.screen.lastPassedRound, r1)
+      assert.equal(stInit.screen.lastPassedCount, 8)
+
+      // Step A: Upgraded engine runs `no_candidates` -> writes v3 with `lastPassedHistoryState: 'known'` and R1!
+      await upgHost.lineEngine.startScreen({ skipDownload: true })
+      while (upgHost.lineEngine.getStatus().screen.running) {
+        await new Promise((r) => setTimeout(r, 15))
+      }
+      const savedAfterNoCand = JSON.parse(
+        fs.readFileSync(path.join(upgEngineDir, 'last-screen.json'), 'utf8'),
+      )
+      assert.equal(savedAfterNoCand.version, 3)
+      assert.equal(savedAfterNoCand.status, 'no_candidates')
+      assert.equal(savedAfterNoCand.passed, 0)
+      assert.equal(savedAfterNoCand.lastPassedHistoryState, 'known')
+      assert.equal(savedAfterNoCand.lastPassedRound, r1)
+      assert.equal(savedAfterNoCand.lastPassedCount, 8)
+      assert.equal(savedAfterNoCand.lastPassedIds.length, 8)
+
+      // Step B: Upgraded engine fails -> R1 (8 lines) STILL preserved!
+      upgMode = 'fail'
+      await upgHost.lineEngine.startScreen({ skipDownload: true })
+      while (upgHost.lineEngine.getStatus().screen.running) {
+        await new Promise((r) => setTimeout(r, 15))
+      }
+      const savedAfterFail = JSON.parse(
+        fs.readFileSync(path.join(upgEngineDir, 'last-screen.json'), 'utf8'),
+      )
+      assert.equal(savedAfterFail.status, 'failed')
+      assert.equal(savedAfterFail.passed, 0)
+      assert.equal(savedAfterFail.lastPassedHistoryState, 'known')
+      assert.equal(savedAfterFail.lastPassedRound, r1)
+      assert.equal(savedAfterFail.lastPassedCount, 8)
+      assert.equal(savedAfterFail.lastPassedIds.length, 8)
+
+      // Step C: Upgraded engine cancelled -> R1 (8 lines) STILL preserved!
+      upgMode = 'cancel'
+      const pCancel = upgHost.lineEngine.startScreen({ skipDownload: true })
+      await new Promise((r) => setTimeout(r, 10))
+      await upgHost.lineEngine.stopScreen()
+      await pCancel
+      while (upgHost.lineEngine.getStatus().screen.running) {
+        await new Promise((r) => setTimeout(r, 15))
+      }
+      const savedAfterCancel = JSON.parse(
+        fs.readFileSync(path.join(upgEngineDir, 'last-screen.json'), 'utf8'),
+      )
+      assert.equal(savedAfterCancel.status, 'cancelled')
+      assert.equal(savedAfterCancel.passed, 0)
+      assert.equal(savedAfterCancel.lastPassedHistoryState, 'known')
+      assert.equal(savedAfterCancel.lastPassedRound, r1)
+      assert.equal(savedAfterCancel.lastPassedCount, 8)
+      assert.equal(savedAfterCancel.lastPassedIds.length, 8)
+      await upgHost.gracefulShutdown({ timeoutMs: 2000 })
+
+      // Fresh empty directory control: truly never passed -> `lastPassedHistoryState === 'none'`
+      const freshAppHome = path.join(tmp, 'fresh-none-appdata')
+      const freshEngineDir = path.join(freshAppHome, 'line-engine')
+      const freshOverlayDir = path.join(freshEngineDir, 'runtime-overlay')
+      writeSyntheticAppHome(freshAppHome, {
+        current: 'u1',
+        profiles: [{ uid: 'u1', name: 'U1', file: 'u1.yaml', yaml: baseYaml }],
+      })
+      const freshParent = createSimulatedRustParent({
+        appHome: freshAppHome,
+        overlayDir: freshOverlayDir,
+      })
+      const freshHost = await createNativeEngineHost({
+        appHome: freshAppHome,
+        engineDir: freshEngineDir,
+        mihomoBin: 'mihomo',
+        sendParentMessage: freshParent.send,
+        autoSchedule: false,
+        bindHttp: false,
+        _screenProbe: async () => ({
+          total: 0,
+          rows: [],
+          byProfileId: new Map(),
+          downloadFailed: false,
+        }),
+      })
+      freshParent.setHost(freshHost)
+      await freshHost.lineEngine.startScreen({ skipDownload: true })
+      while (freshHost.lineEngine.getStatus().screen.running) {
+        await new Promise((r) => setTimeout(r, 15))
+      }
+      const savedFresh = JSON.parse(
+        fs.readFileSync(path.join(freshEngineDir, 'last-screen.json'), 'utf8'),
+      )
+      assert.equal(savedFresh.lastPassedHistoryState, 'none')
+      assert.equal(savedFresh.lastPassedRound, null)
+      assert.equal(savedFresh.lastPassedCount, 0)
+      await freshHost.gracefulShutdown({ timeoutMs: 2000 })
+
+      console.log('[PASS] Batch D3 (Round 29) v2 (8->0) to v3 upgrade migration (no_candidates/failed/cancelled preserving 8-line R1 history) and fresh-install none state verified.')
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

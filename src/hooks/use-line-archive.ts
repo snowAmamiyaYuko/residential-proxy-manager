@@ -199,25 +199,32 @@ export function useLineArchive() {
     )
   }, [mutate])
 
-  // D1 · P1-10: Subscribe to shared engine overlay publish revisions at top-level
-  // (active even while Toolbox is closed) so a background auto-publish triggers
-  // exactly ONE coordinated refresh of archive + profiles + proxyView + runtimeConfig.
+  // D1 · P1-10: Register the single refresh owner on the shared coordinator at
+  // top-level (active even while Toolbox is closed) so each confirmed `(uid, revision)`
+  // triggers AT MOST ONE archive read + query revalidation batch and manual
+  // mutations can await that exact in-flight/completed promise without duplicating work.
   useEffect(() => {
     const coordinator = getSharedLineEngineCoordinator()
     if (!coordinator) return
-    return coordinator.onPublishAdvance(() => {
+    return coordinator.registerRefreshHandler(async (kind) => {
+      const tasks: Promise<unknown>[] = []
       const mount =
         activeMountRef.current ?? getMountedArchive() ?? getTauriArchiveMount()
       if (mount) {
         const isBuiltIn =
           mount === getMountedArchive() || mount === getTauriArchiveMount()
-        void read(mount.read, mount, { allowEmpty: isBuiltIn })
+        tasks.push(read(mount.read, mount, { allowEmpty: isBuiltIn }))
       }
-      void revalidateQueries([
-        ['getProfiles'],
-        ['getProxyView'],
-        ['getRuntimeConfig'],
-      ])
+      if (kind === 'publish') {
+        tasks.push(
+          revalidateQueries([
+            ['getProfiles'],
+            ['getProxyView'],
+            ['getRuntimeConfig'],
+          ]),
+        )
+      }
+      await Promise.all(tasks)
     })
   }, [read])
 

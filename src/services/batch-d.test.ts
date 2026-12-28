@@ -256,6 +256,140 @@ describe('Batch D1: engine coordinator & favorite feedback', () => {
     coord.dispose()
   })
 
+  it('guarantees 1 archive read and 1 query batch across all 4 concurrent v0->v1 timing cases and local-only mutations', async () => {
+    const runTimingCase = async (
+      mode: 'sync_first' | 'poll_before_reply' | 'poll_races_sync' | 'transient_status_error',
+    ) => {
+      let rev = 0
+      let archiveReads = 0
+      let queryBatches = 0
+      let statusCalls = 0
+      let resolveSlowSyncStatus!: (s: LineEngineStatus) => void
+      const slowSyncStatusPromise = new Promise<LineEngineStatus>((resolve) => {
+        resolveSlowSyncStatus = resolve
+      })
+
+      const bridge: LineEngineBridge = {
+        status: vi.fn(() => {
+          statusCalls += 1
+          // Call 1: initial baseline (v0)
+          if (statusCalls === 1) {
+            return Promise.resolve(
+              makeStatus({ overlay: { uid: 'u1', revision: 0, paused: false } }),
+            )
+          }
+          if (mode === 'poll_races_sync' && statusCalls === 2) {
+            return slowSyncStatusPromise
+          }
+          if (mode === 'transient_status_error' && statusCalls === 2) {
+            return Promise.reject(new Error('transient IPC error'))
+          }
+          return Promise.resolve(
+            makeStatus({ overlay: { uid: 'u1', revision: rev, paused: false } }),
+          )
+        }),
+        startPatrol: vi.fn(async () => makeStatus()),
+        stopPatrol: vi.fn(async () => makeStatus()),
+        startScreen: vi.fn(async () => makeStatus()),
+        stopScreen: vi.fn(async () => makeStatus()),
+        updateConditions: vi.fn(async () => makeStatus()),
+        toggleFavorite: vi.fn(async () => {
+          rev = 1
+          return { ok: true, favorite: true, key: 'k', synced: true }
+        }),
+      }
+
+      const coord = createLineEngineCoordinator(bridge, {
+        fastIntervalMs: 60_000,
+        idleIntervalMs: 60_000,
+      })
+      coord.registerRefreshHandler(async (kind) => {
+        archiveReads += 1
+        if (kind === 'publish') queryBatches += 1
+      })
+
+      // Wait for initial baseline v0 poll
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(coord.getSnapshot()?.overlay?.revision).toBe(0)
+      expect(archiveReads).toBe(0)
+      expect(queryBatches).toBe(0)
+
+      const base = coord.getSnapshot()?.overlay
+      if (mode === 'sync_first') {
+        await bridge.toggleFavorite({ key: 'k', label: 'OVPN UDP | A', favorite: true })
+        const out = await coord.awaitMutationSync({
+          baseUid: base?.uid,
+          baseRevision: base?.revision,
+          synced: true,
+        })
+        expect(out.publishAdvanced).toBe(true)
+        await coord.pollOnce()
+      } else if (mode === 'poll_before_reply') {
+        // Backend committed v1 and periodic poll observed it BEFORE toggleFavorite reply returned
+        rev = 1
+        await coord.pollOnce()
+        expect(archiveReads).toBe(1)
+        expect(queryBatches).toBe(1)
+        const out = await coord.awaitMutationSync({
+          baseUid: base?.uid,
+          baseRevision: base?.revision,
+          synced: true,
+        })
+        expect(out.publishAdvanced).toBe(true)
+        expect(out.refreshCompleted).toBe(true)
+      } else if (mode === 'poll_races_sync') {
+        await bridge.toggleFavorite({ key: 'k', label: 'OVPN UDP | A', favorite: true })
+        const pSync = coord.awaitMutationSync({
+          baseUid: base?.uid,
+          baseRevision: base?.revision,
+          synced: true,
+        })
+        // Newer poll completes FIRST with v1
+        await coord.pollOnce()
+        expect(archiveReads).toBe(1)
+        expect(queryBatches).toBe(1)
+        // Older in-flight sync status returns late
+        resolveSlowSyncStatus(
+          makeStatus({ overlay: { uid: 'u1', revision: 1, paused: false } }),
+        )
+        const out = await pSync
+        expect(out.publishAdvanced).toBe(true)
+        expect(out.refreshCompleted).toBe(true)
+      } else {
+        // Transient status error right after toggleFavorite, then next poll recovers with v1
+        await bridge.toggleFavorite({ key: 'k', label: 'OVPN UDP | A', favorite: true })
+        const out = await coord.awaitMutationSync({
+          baseUid: base?.uid,
+          baseRevision: base?.revision,
+          synced: true,
+        })
+        expect(out.deferredToNextPoll).toBe(true)
+        expect(archiveReads).toBe(0)
+        expect(queryBatches).toBe(0)
+        await coord.pollOnce()
+      }
+
+      expect(archiveReads).toBe(1)
+      expect(queryBatches).toBe(1)
+
+      // Follow-up unversioned local-only mutation (`synced: false`) triggers ONLY 1 archive read, 0 query batches
+      await coord.awaitMutationSync({
+        baseUid: 'u1',
+        baseRevision: 1,
+        synced: false,
+      })
+      expect(archiveReads).toBe(2)
+      expect(queryBatches).toBe(1)
+      coord.dispose()
+    }
+
+    await runTimingCase('sync_first')
+    await runTimingCase('poll_before_reply')
+    await runTimingCase('poll_races_sync')
+    await runTimingCase('transient_status_error')
+  })
+
   it('formats all favorite & unfavorite outcomes distinctly without misreporting unfavorite failures as saved', () => {
     const addOk = formatFavoriteToggleFeedback(
       { ok: true, favorite: true, key: 'k', synced: true },
@@ -600,5 +734,154 @@ describe('Batch D3: recent task vs last passed round & historical fallback guard
 
     expect(archZeroWithFav.latestPassedRound).toBeUndefined()
     expect(archZeroWithFav.lines.filter((l) => l.inLatestRound)).toHaveLength(0)
+  })
+
+  it('intersects historical round CSV with settled lastPassedIds/lastPassedKeys so stale Passed rows in a mixed round never reappear', async () => {
+    const round1 = '2026-12-28_08-30-00_a11111'
+    const round2 = '2026-12-28_09-30-00_b22222'
+    const validId = 'OVPN UDP 192.0.2.10:1194 VALID001'
+    const staleId = 'OVPN UDP 192.0.2.11:1194 STALE002'
+    const validLabel = 'OVPN UDP | Tokyo VALID001'
+    const staleLabel = 'OVPN UDP | Osaka STALE002'
+    const digest = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(validLabel),
+    )
+    const validKey = Array.from(new Uint8Array(digest), (b) =>
+      b.toString(16).padStart(2, '0'),
+    ).join('')
+    const mixedCsv = [
+      csvHeader,
+      `"Passed","${validId}","198.51.100.10","2","True","24.5","120","JP","Tokyo","Minato","2026-12-28T08:30:00Z"`,
+      `"Passed","${staleId}","198.51.100.11","1","True","29.0","95","JP","Osaka","Chuo","2026-12-28T06:00:00Z"`,
+    ].join('\r\n')
+
+    // Case A: v3 with explicit `lastPassedIds`
+    const archWithIds = await loadArchive(
+      makeArchiveFiles({
+        'stable-labels.json': JSON.stringify({
+          [validId]: validLabel,
+          [staleId]: staleLabel,
+        }),
+        [`reports/${round1}/results.csv`]: `${mixedCsv}\r\n`,
+        [`reports/${round2}/results.csv`]: `${csvHeader}\r\n${failRow}\r\n`,
+        'last-screen.json': JSON.stringify({
+          version: 3,
+          taskId: round2,
+          reportRound: round2,
+          lastAt: Date.parse('2026-12-28T09:30:05Z'),
+          status: 'zero_passed',
+          total: 1,
+          passed: 0,
+          published: 0,
+          passedIds: [],
+          passedKeys: [],
+          lastPassedHistoryState: 'known',
+          lastPassedRound: round1,
+          lastPassedAt: Date.parse('2026-12-28T08:30:05Z'),
+          lastPassedCount: 1,
+          lastPassedIds: [validId],
+          lastPassedKeys: [validKey],
+        }),
+      }),
+    )
+    const histIds = archWithIds.lines.filter((l) => l.inLatestRound)
+    expect(histIds).toHaveLength(1)
+    expect(histIds[0]?.profileId).toBe(validId)
+
+    // Case B: older v3 having only `lastPassedKeys` (no `lastPassedIds`)
+    const archWithKeysOnly = await loadArchive(
+      makeArchiveFiles({
+        'stable-labels.json': JSON.stringify({
+          [validId]: validLabel,
+          [staleId]: staleLabel,
+        }),
+        [`reports/${round1}/results.csv`]: `${mixedCsv}\r\n`,
+        [`reports/${round2}/results.csv`]: `${csvHeader}\r\n${failRow}\r\n`,
+        'last-screen.json': JSON.stringify({
+          version: 3,
+          taskId: round2,
+          reportRound: round2,
+          lastAt: Date.parse('2026-12-28T09:30:05Z'),
+          status: 'zero_passed',
+          total: 1,
+          passed: 0,
+          published: 0,
+          passedIds: [],
+          passedKeys: [],
+          lastPassedRound: round1,
+          lastPassedAt: Date.parse('2026-12-28T08:30:05Z'),
+          lastPassedCount: 1,
+          lastPassedKeys: [validKey],
+        }),
+      }),
+    )
+    const histKeys = archWithKeysOnly.lines.filter((l) => l.inLatestRound)
+    expect(histKeys).toHaveLength(1)
+    expect(histKeys[0]?.profileId).toBe(validId)
+  })
+
+  it('distinguishes legacy_unknown vs confirmed none for v3 lastPassedRound=null so upgraded archives keep prior CSV history', async () => {
+    const round1 = '2026-12-28_08-30-00_a11111'
+    const round2 = '2026-12-28_09-30-00_b22222'
+    const labels = JSON.stringify({
+      'OVPN UDP 192.0.2.10:1194 AABBCCDD': 'OVPN UDP | Tokyo AABBCCDD',
+    })
+
+    // Legacy unknown / pre-migration v3 `null` -> recovers Round 1 from CSV
+    const archLegacyUnknown = await loadArchive(
+      makeArchiveFiles({
+        'stable-labels.json': labels,
+        [`reports/${round1}/results.csv`]: `${csvHeader}\r\n${passRow}\r\n`,
+        [`reports/${round2}/results.csv`]: `${csvHeader}\r\n${failRow}\r\n`,
+        'last-screen.json': JSON.stringify({
+          version: 3,
+          taskId: 'no-cand-1',
+          reportRound: null,
+          lastAt: Date.parse('2026-12-28T10:00:05Z'),
+          status: 'no_candidates',
+          total: 0,
+          passed: 0,
+          published: 0,
+          passedIds: [],
+          passedKeys: [],
+          lastPassedHistoryState: 'legacy_unknown',
+          lastPassedRound: null,
+          lastPassedAt: null,
+          lastPassedCount: 0,
+          lastPassedKeys: [],
+        }),
+      }),
+    )
+    expect(archLegacyUnknown.latestPassedRound).toBe(round1)
+    expect(archLegacyUnknown.lines.filter((l) => l.inLatestRound)).toHaveLength(1)
+    expect(archLegacyUnknown.lines.filter((l) => l.inLatestTaskRound)).toHaveLength(0)
+
+    // Confirmed `none` -> stays empty (never fabricates history from stale CSV)
+    const archConfirmedNone = await loadArchive(
+      makeArchiveFiles({
+        'stable-labels.json': labels,
+        [`reports/${round2}/results.csv`]: `${csvHeader}\r\n${passRow}\r\n`,
+        'last-screen.json': JSON.stringify({
+          version: 3,
+          taskId: round2,
+          reportRound: round2,
+          lastAt: Date.parse('2026-12-28T10:00:05Z'),
+          status: 'all_stale',
+          total: 1,
+          passed: 0,
+          published: 0,
+          passedIds: [],
+          passedKeys: [],
+          lastPassedHistoryState: 'none',
+          lastPassedRound: null,
+          lastPassedAt: null,
+          lastPassedCount: 0,
+          lastPassedKeys: [],
+        }),
+      }),
+    )
+    expect(archConfirmedNone.latestPassedRound).toBeUndefined()
+    expect(archConfirmedNone.lines.filter((l) => l.inLatestRound)).toHaveLength(0)
   })
 })

@@ -440,12 +440,18 @@ export function ArchiveTools({
   if (library) {
     // D3 · P2-05: Live current-round filter — recomputes strictly from the
     // latest settled archive on every round change (8 -> 0 -> new 1) and NEVER
-    // coerces an empty current round into a historical fallback.
+    // coerces an empty current round into a historical fallback. When a newer
+    // CSV supersedes an older `last-screen.json` (`report_estimate`/`unreadable`),
+    // row set, timestamp, and copy all follow the newer report rather than the stale summary.
     const isCurrentRoundView = viewMode === 'current_round'
     const lastScreen = archive?.lastScreen
+    const summaryIsStale =
+      archive?.taskRoundSource === 'report_estimate' ||
+      archive?.taskRoundSource === 'unreadable'
     const currentRoundLines = (() => {
       if (!archive) return []
       if (
+        !summaryIsStale &&
         archive.settledPassedIds === undefined &&
         Array.isArray(lastScreen?.passedKeys)
       ) {
@@ -457,34 +463,51 @@ export function ArchiveTools({
     const sourceLines = isCurrentRoundView ? currentRoundLines : displayPool
     const latestTaskTime = formatRoundTimeLabel(
       archive?.latestTaskRound,
-      lastScreen?.lastAt,
+      summaryIsStale ? null : lastScreen?.lastAt,
+    )
+    const displayRoundMatchesSummary = Boolean(
+      !summaryIsStale &&
+        archive?.latestPassedRound &&
+        archive.latestPassedRound === lastScreen?.lastPassedRound,
     )
     const displayRoundTime = formatRoundTimeLabel(
       archive?.latestPassedRound,
-      lastScreen?.lastPassedAt,
+      displayRoundMatchesSummary ? lastScreen?.lastPassedAt : null,
     )
     const latestTaskStatusLabel =
-      lastScreen?.status === 'cancelled'
-        ? '已取消'
-        : lastScreen?.status === 'failed'
-          ? '执行失败'
-          : lastScreen?.status === 'no_candidates'
-            ? '无可测候选'
-            : `通过 ${lastScreen?.passed ?? currentRoundLines.length} 条`
-    const dlFallbackNote = describeDownloadFallback(
-      lastScreen?.downloadFailed,
-      lastScreen?.total,
-      lastScreen?.status,
-    )
+      archive?.taskRoundSource === 'unreadable'
+        ? '最新报告不可读（结果未知）'
+        : archive?.taskRoundSource === 'report_estimate'
+          ? `报告估算通过 ${currentRoundLines.length} 条`
+          : lastScreen?.status === 'cancelled'
+            ? '已取消'
+            : lastScreen?.status === 'failed'
+              ? '执行失败'
+              : lastScreen?.status === 'no_candidates'
+                ? '无可测候选'
+                : `通过 ${lastScreen?.passed ?? currentRoundLines.length} 条`
+    const dlFallbackNote = summaryIsStale
+      ? ''
+      : describeDownloadFallback(
+          lastScreen?.downloadFailed,
+          lastScreen?.total,
+          lastScreen?.status,
+        )
     const historyHeaderText = isCurrentRoundView
-      ? sourceLines.length > 0
-        ? `本轮通过记录${latestTaskTime ? `（${latestTaskTime}）` : ''}${dlFallbackNote}（共 ${sourceLines.length} 条；不会反向混入旧历史）`
-        : `本轮${latestTaskTime ? ` ${latestTaskTime}` : ''} ${latestTaskStatusLabel}${dlFallbackNote}（本轮共 0 条通过；不会反向混入旧历史）`
+      ? archive?.taskRoundSource === 'unreadable'
+        ? `最新报告${latestTaskTime ? `（${latestTaskTime}）` : ''}不可读，本轮结果未知（不会反向混入旧历史）`
+        : archive?.taskRoundSource === 'report_estimate'
+          ? sourceLines.length > 0
+            ? `本轮通过记录（报告估算${latestTaskTime ? ` · ${latestTaskTime}` : ''}，共 ${sourceLines.length} 条；不会反向混入旧历史）`
+            : `本轮${latestTaskTime ? ` ${latestTaskTime}` : ''} 报告估算通过 0 条（不会反向混入旧历史）`
+          : sourceLines.length > 0
+            ? `本轮通过记录${latestTaskTime ? `（${latestTaskTime}）` : ''}${dlFallbackNote}（共 ${sourceLines.length} 条；不会反向混入旧历史）`
+            : `本轮${latestTaskTime ? ` ${latestTaskTime}` : ''} ${latestTaskStatusLabel}${dlFallbackNote}（本轮共 0 条通过；不会反向混入旧历史）`
       : archive?.showingHistoricalFallback
         ? `本轮${latestTaskTime ? ` ${latestTaskTime}` : ''} ${latestTaskStatusLabel}${dlFallbackNote}，当前展示${displayRoundTime ? ` ${displayRoundTime}` : '上次'}的最近通过记录（全部 ${archive.archivedReports ?? 0} 轮历史报告已按 CSV 保存；手动模式下点地名「加入收藏」即可解冻）`
         : archive?.latestPassedRound
           ? `展示最近一轮通过记录${displayRoundTime ? `（${displayRoundTime}）` : ''}${dlFallbackNote}（全部 ${archive.archivedReports ?? 0} 轮历史报告已按 CSV 文件保存；手动模式下点地名「加入收藏」即可解冻）`
-          : lastScreen
+          : lastScreen && !summaryIsStale
             ? `最近任务${latestTaskTime ? ` ${latestTaskTime}` : ''}：${latestTaskStatusLabel}${dlFallbackNote}（暂无历史通过记录）`
             : archive?.archivedReports
               ? `已读取 ${archive.archivedReports} 份历史报告，暂无通过记录`

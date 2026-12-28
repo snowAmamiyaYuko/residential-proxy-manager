@@ -28,12 +28,27 @@ export function LineDetails({
   const bridge = getLineEngineBridge()
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState<FavoriteFeedback | null>(null)
+  const [favoriteOverride, setFavoriteOverride] = useState<{
+    key: string
+    baseFavorite: boolean
+    favorite: boolean
+  } | null>(null)
   const opSeqRef = useRef(0)
+
+  const effectiveFavorite =
+    favoriteOverride &&
+    favoriteOverride.key === line.key &&
+    favoriteOverride.baseFavorite === line.favorite
+      ? favoriteOverride.favorite
+      : line.favorite
 
   const handleToggleFavorite = async () => {
     if (!bridge?.toggleFavorite || busy) return
-    const nextFavorite = !line.favorite
+    const baseFavorite = line.favorite
+    const nextFavorite = !effectiveFavorite
     const seq = ++opSeqRef.current
+    const coordinator = getSharedLineEngineCoordinator()
+    const baseOverlay = coordinator?.getSnapshot()?.overlay
     setBusy(true)
     setFeedback(null)
     try {
@@ -42,14 +57,34 @@ export function LineDetails({
         label: line.label,
         favorite: nextFavorite,
       })
-      // D1 · P1-10: Let the shared coordinator confirm the new `(uid, revision)`
-      // so `onPublishAdvance` schedules at most ONE coordinated archive + query
-      // refresh per confirmed revision (preventing duplicate refresh on the next poll).
-      const coordinator = getSharedLineEngineCoordinator()
-      const sync = coordinator
-        ? await coordinator.syncAfterMutation()
-        : { accepted: false, publishAdvanced: false, status: null }
-      if (!sync.publishAdvanced) {
+      if (seq === opSeqRef.current && res.ok) {
+        setFavoriteOverride({
+          key: line.key,
+          baseFavorite,
+          favorite: res.favorite,
+        })
+      }
+      // D1 · P1-10: Hand off completion signaling to the shared coordinator's
+      // single-flight per-`(uid, revision)` refresh promise so concurrent polls
+      // and manual toggles never schedule duplicate refreshes, and `busy` stays
+      // held until the archive refresh for that revision actually finishes.
+      if (coordinator) {
+        const sync = await coordinator.awaitMutationSync({
+          baseUid: baseOverlay?.uid,
+          baseRevision: baseOverlay?.revision,
+          synced: Boolean(res.synced),
+        })
+        if (!sync.refreshCompleted && !sync.deferredToNextPoll) {
+          await archiveCtx?.refresh?.()
+          if (res.synced) {
+            await revalidateQueries([
+              ['getProfiles'],
+              ['getProxyView'],
+              ['getRuntimeConfig'],
+            ])
+          }
+        }
+      } else {
         await archiveCtx?.refresh?.()
         if (res.synced) {
           await revalidateQueries([
@@ -97,7 +132,7 @@ export function LineDetails({
               disabled={busy}
               onClick={() => void handleToggleFavorite()}
             >
-              {line.favorite ? '取消收藏' : '加入收藏'}
+              {effectiveFavorite ? '取消收藏' : '加入收藏'}
             </button>
           )}
           <button type="button" onClick={close}>

@@ -69,7 +69,9 @@ vi.mock('@/services/query-client', () => ({
 }))
 
 const { ArchiveTools } = await import('./archive-tools')
+const { LineDetails } = await import('./line-details')
 const { useLineArchive } = await import('@/hooks/use-line-archive')
+const { createLineEngineCoordinator } = await import('@/services/line-engine-bridge')
 
 function walkElements(
   node: unknown,
@@ -454,5 +456,281 @@ describe('Batch D3 stateful cross-round ArchiveTools (8 -> 0 -> new 1) & D1 over
     const afterSlow = latestQueryData as { archive?: Archive }
     expect(afterSlow.archive?.latestRound).toBe(r2)
     expect(afterSlow.archive?.lines[0]?.location).toContain('FastCity')
+  })
+
+  it('uses newer CSV rows and timestamp instead of stale last-screen.json when taskRoundSource is report_estimate', async () => {
+    const roundA = '2026-12-28_08-00-00_aaaaaa'
+    const roundB = '2026-12-28_10-30-00_bbbbbb'
+    const idA = 'OVPN UDP 192.0.2.10:1194 AAAA0001'
+    const idB = 'OVPN UDP 192.0.2.20:1194 BBBB0002'
+    const labelA = 'OVPN UDP | TokyoA AAAA0001'
+    const labelB = 'OVPN UDP | OsakaB BBBB0002'
+    const digestA = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(labelA),
+    )
+    const keyA = Array.from(new Uint8Array(digestA), (b) =>
+      b.toString(16).padStart(2, '0'),
+    ).join('')
+
+    const staleSummary = JSON.stringify({
+      version: 3,
+      taskId: roundA,
+      reportRound: roundA,
+      lastAt: Date.parse('2026-12-28T08:00:05Z'),
+      status: 'completed',
+      total: 1,
+      passed: 1,
+      published: 1,
+      passedIds: [idA],
+      passedKeys: [keyA],
+      lastPassedHistoryState: 'known',
+      lastPassedRound: roundA,
+      lastPassedAt: Date.parse('2026-12-28T08:00:05Z'),
+      lastPassedCount: 1,
+      lastPassedIds: [idA],
+      lastPassedKeys: [keyA],
+    })
+    const rowA = `"Passed","${idA}","198.51.100.10","2","True","24.0","110","JP","Tokyo","CityA","2026-12-28T08:00:00Z"`
+    const rowBZero = `"Filtered","${idB}","198.51.100.20","85","False","2.0","500","JP","Osaka","CityB","2026-12-28T10:30:00Z"`
+    const rowBPass = `"Passed","${idB}","198.51.100.20","1","True","30.0","90","JP","Osaka","CityB","2026-12-28T10:30:00Z"`
+
+    const renderCurrentRound = (archive: Archive) => {
+      hookState.slots = []
+      hookState.cursor = 0
+      hookState.contextValue = {
+        archive,
+        discovered: undefined,
+        clearDiscovered: vi.fn(),
+        reading: false,
+        failed: false,
+        choose: vi.fn(),
+        importFiles: vi.fn(),
+        refresh: vi.fn(),
+        forget: vi.fn(),
+      }
+      const summaryTree = ArchiveTools({
+        text: enHome.lines,
+        library: false,
+        openLibrary: vi.fn(),
+      })
+      let onOpenRecent: ((keys?: string[]) => void) | undefined
+      walkElements(summaryTree, (el) => {
+        if (typeof el.props?.onOpenRecent === 'function') {
+          onOpenRecent = el.props.onOpenRecent as (keys?: string[]) => void
+        }
+      })
+      onOpenRecent?.()
+      hookState.cursor = 0
+      return collectText(
+        ArchiveTools({
+          text: enHome.lines,
+          library: true,
+          openLibrary: vi.fn(),
+        }),
+      )
+    }
+
+    // Subcase 1: Newer CSV Round B has 0 passed -> current round view shows 0 rows & 10:30, NOT stale A / 08:00!
+    const archZeroNew = await loadArchive(
+      makeArchiveFiles({
+        'stable-labels.json': JSON.stringify({ [idA]: labelA, [idB]: labelB }),
+        [`reports/${roundA}/results.csv`]: `${csvHeader}\r\n${rowA}\r\n`,
+        [`reports/${roundB}/results.csv`]: `${csvHeader}\r\n${rowBZero}\r\n`,
+        'last-screen.json': staleSummary,
+      }),
+    )
+    expect(archZeroNew.taskRoundSource).toBe('report_estimate')
+    const txtZero = renderCurrentRound(archZeroNew)
+    expect(txtZero).toContain('0 / 0')
+    expect(txtZero).toContain('10:30')
+    expect(txtZero).toContain('报告估算')
+    expect(txtZero).not.toContain('CityA')
+
+    // Subcase 2: Newer CSV Round B has ONLY B passed -> current round view shows ONLY B & 10:30, NOT stale A!
+    const archPassNew = await loadArchive(
+      makeArchiveFiles({
+        'stable-labels.json': JSON.stringify({ [idA]: labelA, [idB]: labelB }),
+        [`reports/${roundA}/results.csv`]: `${csvHeader}\r\n${rowA}\r\n`,
+        [`reports/${roundB}/results.csv`]: `${csvHeader}\r\n${rowBPass}\r\n`,
+        'last-screen.json': staleSummary,
+      }),
+    )
+    expect(archPassNew.taskRoundSource).toBe('report_estimate')
+    const txtPass = renderCurrentRound(archPassNew)
+    expect(txtPass).toContain('1 / 1')
+    expect(txtPass).toContain('10:30')
+    expect(txtPass).toContain('CityB')
+    expect(txtPass).not.toContain('CityA')
+  })
+
+  it('holds busy until slow archive refresh finishes and flips button label immediately in LineDetails', async () => {
+    let rev = 0
+    let archiveReads = 0
+    let queryBatches = 0
+    let resolveSlowArchive!: () => void
+    const slowArchivePromise = new Promise<void>((resolve) => {
+      resolveSlowArchive = resolve
+    })
+    const toggleCalls: Array<{ favorite: boolean }> = []
+    const bridge = {
+      status: vi.fn(async () => ({
+        overlay: { uid: 'u1', revision: rev, paused: false },
+        patrol: { running: false, stage: 'idle', done: 0, total: 0, lastAt: null, lastIssue: '' },
+        screen: {
+          running: false,
+          stage: 'idle',
+          cancellable: true,
+          done: 0,
+          total: 0,
+          passed: 0,
+          pruned: 0,
+          published: 0,
+          lastAt: null,
+          lastError: '',
+        },
+        conditions: {
+          maxFraudScore: 10,
+          requireResidential: true,
+          minMbps: 5,
+          maxDelayMs: 3000,
+          publishMode: 'combined' as const,
+          favoriteMode: 'manual' as const,
+          publishLimit: 25,
+          parallel: 3,
+          speedTestMiB: 2,
+          patrolIntervalMinutes: 60,
+          screenIntervalHours: 0,
+        },
+        counts: { favorites: 0, cachedProfiles: 1, frozenCooldowns: 0 },
+      })),
+      startPatrol: vi.fn(async () => {
+        throw new Error('unused')
+      }),
+      stopPatrol: vi.fn(async () => {
+        throw new Error('unused')
+      }),
+      startScreen: vi.fn(async () => {
+        throw new Error('unused')
+      }),
+      stopScreen: vi.fn(async () => {
+        throw new Error('unused')
+      }),
+      updateConditions: vi.fn(async () => {
+        throw new Error('unused')
+      }),
+      toggleFavorite: vi.fn(async (payload: { favorite: boolean }) => {
+        toggleCalls.push({ favorite: payload.favorite })
+        rev += 1
+        return { ok: true, favorite: payload.favorite, key: 'k1', synced: true }
+      }),
+    }
+
+    const prevWin = (globalThis as { window?: unknown }).window
+    ;(globalThis as { window?: unknown }).window = {
+      __VFC_LINE_ENGINE__: bridge,
+    }
+    const coord = createLineEngineCoordinator(bridge, {
+      fastIntervalMs: 60_000,
+      idleIntervalMs: 60_000,
+    })
+    // Also wire the shared coordinator's single refresh handler via getSharedLineEngineCoordinator
+    const { getSharedLineEngineCoordinator } = await import(
+      '@/services/line-engine-bridge'
+    )
+    const shared = getSharedLineEngineCoordinator()!
+    const unregister = shared.registerRefreshHandler(async (kind) => {
+      archiveReads += 1
+      if (kind === 'publish') queryBatches += 1
+      await slowArchivePromise
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    try {
+      hookState.slots = []
+      const baseLine = {
+        key: 'k1',
+        label: 'OVPN UDP | Tokyo',
+        location: '日本 · 东京',
+        ip: '198.51.100.1',
+        protocol: 'UDP',
+        risk: 2,
+        speed: 25,
+        delay: 90,
+        measured: '2026-12-28T08:00:00Z',
+        favorite: false,
+      }
+      const renderDetails = (favorite: boolean) => {
+        hookState.cursor = 0
+        hookState.contextValue = {
+          archive: undefined,
+          discovered: undefined,
+          clearDiscovered: vi.fn(),
+          reading: false,
+          failed: false,
+          choose: vi.fn(),
+          importFiles: vi.fn(),
+          refresh: vi.fn(async () => {
+            archiveReads += 1
+          }),
+          forget: vi.fn(),
+        }
+        const tree = LineDetails({
+          line: { ...baseLine, favorite },
+          text: enHome.lines,
+          close: vi.fn(),
+        })
+        let favBtn: ReactElement<Record<string, unknown>> | undefined
+        walkElements(tree, (el) => {
+          if (
+            el.type === 'button' &&
+            (collectText(el) === '加入收藏' || collectText(el) === '取消收藏')
+          ) {
+            favBtn = el
+          }
+        })
+        return {
+          label: favBtn ? collectText(favBtn) : '',
+          disabled: Boolean(favBtn?.props?.disabled),
+          onClick: favBtn?.props?.onClick as (() => void) | undefined,
+        }
+      }
+
+      const before = renderDetails(false)
+      expect(before.label).toBe('加入收藏')
+      expect(before.disabled).toBe(false)
+
+      // Trigger favorite toggle while archive read is still pending (slowArchivePromise)
+      const clickPromise = Promise.resolve(before.onClick?.())
+      await new Promise((r) => setTimeout(r, 15))
+
+      // Mid-flight: archive hasn't updated `line.favorite` yet, BUT button is STILL
+      // disabled (`busy === true`) AND already flipped to `取消收藏`!
+      const midFlight = renderDetails(false)
+      expect(midFlight.disabled).toBe(true)
+      expect(midFlight.label).toBe('取消收藏')
+
+      // Finish slow archive read -> busy clears, total refreshes for v0->v1 is strictly 1 / 1!
+      resolveSlowArchive()
+      await clickPromise
+      await new Promise((r) => setTimeout(r, 15))
+
+      const after = renderDetails(true)
+      expect(after.disabled).toBe(false)
+      expect(after.label).toBe('取消收藏')
+      expect(archiveReads).toBe(1)
+      expect(queryBatches).toBe(1)
+      expect(toggleCalls).toEqual([{ favorite: true }])
+    } finally {
+      unregister()
+      coord.dispose()
+      shared.dispose()
+      if (prevWin === undefined) {
+        delete (globalThis as { window?: unknown }).window
+      } else {
+        ;(globalThis as { window?: unknown }).window = prevWin
+      }
+    }
   })
 })

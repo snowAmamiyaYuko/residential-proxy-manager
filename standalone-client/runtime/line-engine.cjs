@@ -1813,6 +1813,150 @@ async function readPublicIpWithDeps(
   throw out
 }
 
+function parseCsvQuotedRows(text) {
+  const rows = []
+  let row = []
+  let offset = 0
+  const field = /"((?:""|[^"])*)"(,|\r?\n|$)/y
+  while (offset < text.length) {
+    field.lastIndex = offset
+    const match = field.exec(text)
+    if (!match) return null
+    row.push(match[1].replaceAll('""', '"'))
+    offset = field.lastIndex
+    if (match[2] !== ',') {
+      rows.push(row)
+      row = []
+    }
+  }
+  if (row.length) rows.push(row)
+  return rows
+}
+
+function recoverLegacyLastPassedFromReports(
+  engineDir,
+  labelsFile,
+  { excludeRound = null } = {},
+) {
+  const reportsRoot = path.join(engineDir, 'reports')
+  if (!fs.existsSync(reportsRoot)) {
+    return {
+      lastPassedHistoryState: 'none',
+      lastPassedRound: null,
+      lastPassedAt: null,
+      lastPassedCount: 0,
+      lastPassedIds: [],
+      lastPassedKeys: [],
+    }
+  }
+  let roundDirs = []
+  try {
+    roundDirs = fs
+      .readdirSync(reportsRoot)
+      .filter((name) => /^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_[a-f0-9]{6}$/.test(name))
+      .sort()
+      .reverse()
+      .slice(0, 100)
+  } catch {
+    return {
+      lastPassedHistoryState: 'legacy_unknown',
+      lastPassedRound: null,
+      lastPassedAt: null,
+      lastPassedCount: 0,
+      lastPassedIds: [],
+      lastPassedKeys: [],
+    }
+  }
+  if (roundDirs.length === 0) {
+    return {
+      lastPassedHistoryState: 'none',
+      lastPassedRound: null,
+      lastPassedAt: null,
+      lastPassedCount: 0,
+      lastPassedIds: [],
+      lastPassedKeys: [],
+    }
+  }
+  const labelsRaw = readJsonSafe(labelsFile, {})
+  const labelsById = new Map()
+  if (labelsRaw && typeof labelsRaw === 'object') {
+    for (const [k, v] of Object.entries(labelsRaw)) {
+      if (typeof v === 'string' && v.startsWith('OVPN ')) {
+        labelsById.set(String(k).trim().toUpperCase(), v)
+      }
+    }
+  }
+  let hadUnreadable = false
+  for (const roundName of roundDirs) {
+    if (excludeRound && roundName === excludeRound) continue
+    const csvPath = path.join(reportsRoot, roundName, 'results.csv')
+    try {
+      const stat = fs.statSync(csvPath)
+      if (!stat.isFile() || stat.size > 12 * 1024 * 1024) {
+        hadUnreadable = true
+        continue
+      }
+      const text = fs.readFileSync(csvPath, 'utf8')
+      const rows = parseCsvQuotedRows(text)
+      if (!rows || rows.length === 0) {
+        hadUnreadable = true
+        continue
+      }
+      const header = rows[0]
+      const statusIdx = header.indexOf('Status')
+      const profileIdx = header.indexOf('Profile')
+      const checkedIdx = header.indexOf('CheckedAt')
+      if (statusIdx < 0 || profileIdx < 0) {
+        hadUnreadable = true
+        continue
+      }
+      const passedIdSet = new Set()
+      let maxCheckedAt = Number.NaN
+      for (let i = 1; i < rows.length; i++) {
+        const r = rows[i]
+        if (r.length !== header.length) continue
+        if (String(r[statusIdx] || '').trim() !== 'Passed') continue
+        const id = String(r[profileIdx] || '').trim().toUpperCase()
+        if (!id) continue
+        passedIdSet.add(id)
+        if (checkedIdx >= 0) {
+          const ts = Date.parse(String(r[checkedIdx] || '').trim())
+          if (Number.isFinite(ts) && (!Number.isFinite(maxCheckedAt) || ts > maxCheckedAt)) {
+            maxCheckedAt = ts
+          }
+        }
+      }
+      if (passedIdSet.size > 0) {
+        const passedIds = [...passedIdSet]
+        const passedKeys = passedIds.map((id) => sha256(labelsById.get(id) || id))
+        const roundAt = Number.isFinite(maxCheckedAt)
+          ? maxCheckedAt
+          : Number.isFinite(stat.mtimeMs)
+            ? Math.floor(stat.mtimeMs)
+            : null
+        return {
+          lastPassedHistoryState: 'known',
+          lastPassedRound: roundName,
+          lastPassedAt: roundAt,
+          lastPassedCount: passedIds.length,
+          lastPassedIds: passedIds,
+          lastPassedKeys: passedKeys,
+        }
+      }
+    } catch {
+      hadUnreadable = true
+    }
+  }
+  return {
+    lastPassedHistoryState: hadUnreadable ? 'legacy_unknown' : 'none',
+    lastPassedRound: null,
+    lastPassedAt: null,
+    lastPassedCount: 0,
+    lastPassedIds: [],
+    lastPassedKeys: [],
+  }
+}
+
 function createLineEngine({
   mihomoBin,
   coreHome,
@@ -1905,7 +2049,13 @@ function createLineEngine({
     initScreenSched.lastOutcome === 'cancelled' ||
     savedLastScreenInit?.status === 'failed' ||
     savedLastScreenInit?.status === 'cancelled'
-  const initLastPassedRound =
+  const explicitInitHistoryState =
+    savedLastScreenInit?.lastPassedHistoryState === 'known' ||
+    savedLastScreenInit?.lastPassedHistoryState === 'none' ||
+    savedLastScreenInit?.lastPassedHistoryState === 'legacy_unknown'
+      ? savedLastScreenInit.lastPassedHistoryState
+      : null
+  const directInitLastPassedRound =
     typeof savedLastScreenInit?.lastPassedRound === 'string' &&
     savedLastScreenInit.lastPassedRound
       ? savedLastScreenInit.lastPassedRound
@@ -1914,23 +2064,65 @@ function createLineEngine({
           typeof savedLastScreenInit?.reportRound === 'string'
         ? savedLastScreenInit.reportRound
         : null
-  const initLastPassedAt = Number.isFinite(savedLastScreenInit?.lastPassedAt)
+  let initLastPassedHistoryState = explicitInitHistoryState
+  let initLastPassedRound = directInitLastPassedRound
+  let initLastPassedAt = Number.isFinite(savedLastScreenInit?.lastPassedAt)
     ? Number(savedLastScreenInit.lastPassedAt)
     : initLastPassedRound && Number.isFinite(savedLastScreenInit?.lastAt)
       ? Number(savedLastScreenInit.lastAt)
       : null
-  const initLastPassedCount = Number.isFinite(
+  let initLastPassedCount = Number.isFinite(
     savedLastScreenInit?.lastPassedCount,
   )
     ? Number(savedLastScreenInit.lastPassedCount)
     : initLastPassedRound
       ? Number(savedLastScreenInit?.passed || 0)
       : 0
-  const initLastPassedKeys = Array.isArray(savedLastScreenInit?.lastPassedKeys)
+  let initLastPassedIds = Array.isArray(savedLastScreenInit?.lastPassedIds)
+    ? savedLastScreenInit.lastPassedIds
+        .filter((v) => typeof v === 'string' && v.trim())
+        .map((v) => v.trim().toUpperCase())
+    : initLastPassedRound &&
+        savedLastScreenInit?.reportRound === initLastPassedRound &&
+        Array.isArray(savedLastScreenInit?.passedIds)
+      ? savedLastScreenInit.passedIds
+          .filter((v) => typeof v === 'string' && v.trim())
+          .map((v) => v.trim().toUpperCase())
+      : []
+  let initLastPassedKeys = Array.isArray(savedLastScreenInit?.lastPassedKeys)
     ? savedLastScreenInit.lastPassedKeys
     : initLastPassedRound && Array.isArray(savedLastScreenInit?.passedKeys)
       ? savedLastScreenInit.passedKeys
       : []
+
+  if (initLastPassedRound) {
+    initLastPassedHistoryState = 'known'
+  } else if (initLastPassedHistoryState === 'none') {
+    initLastPassedRound = null
+    initLastPassedAt = null
+    initLastPassedCount = 0
+    initLastPassedIds = []
+    initLastPassedKeys = []
+  } else {
+    // D3 v2->v3 upgrade migration: recover the most recent readable passed report
+    // instead of turning unknown legacy history into confirmed `null`.
+    const excludeZeroRound =
+      savedLastScreenInit &&
+      Number(savedLastScreenInit.passed || 0) === 0 &&
+      typeof savedLastScreenInit.reportRound === 'string' &&
+      savedLastScreenInit.reportRound
+        ? savedLastScreenInit.reportRound
+        : null
+    const recovered = recoverLegacyLastPassedFromReports(engineDir, labelsFile, {
+      excludeRound: excludeZeroRound,
+    })
+    initLastPassedHistoryState = recovered.lastPassedHistoryState
+    initLastPassedRound = recovered.lastPassedRound
+    initLastPassedAt = recovered.lastPassedAt
+    initLastPassedCount = recovered.lastPassedCount
+    initLastPassedIds = recovered.lastPassedIds
+    initLastPassedKeys = recovered.lastPassedKeys
+  }
 
   let screenState = {
     running: false,
@@ -1976,9 +2168,11 @@ function createLineEngine({
       typeof savedLastScreenInit?.downloadError === 'string'
         ? savedLastScreenInit.downloadError
         : '',
+    lastPassedHistoryState: initLastPassedHistoryState,
     lastPassedRound: initLastPassedRound,
     lastPassedAt: initLastPassedAt,
     lastPassedCount: initLastPassedCount,
+    lastPassedIds: initLastPassedIds,
     lastPassedKeys: initLastPassedKeys,
     lastError:
       typeof savedLastScreenInit?.error === 'string'
@@ -2848,10 +3042,12 @@ function createLineEngine({
         screenState.lastStatus = settled.roundOutcome
         screenState.lastReportRound = savedReport?.round || null
         if (settled.freshPassedRows.length > 0) {
+          screenState.lastPassedHistoryState = 'known'
           screenState.lastPassedRound =
             savedReport?.round || screenState.lastPassedRound
           screenState.lastPassedAt = screenState.lastAt
           screenState.lastPassedCount = settled.freshPassedRows.length
+          screenState.lastPassedIds = [...settled.passedIds]
           screenState.lastPassedKeys = [...settled.passedKeys]
         }
         atomicWrite(
@@ -2872,9 +3068,11 @@ function createLineEngine({
             passedKeys: settled.passedKeys,
             downloadFailed,
             ...(downloadError ? { downloadError } : {}),
+            lastPassedHistoryState: screenState.lastPassedHistoryState,
             lastPassedRound: screenState.lastPassedRound,
             lastPassedAt: screenState.lastPassedAt,
             lastPassedCount: screenState.lastPassedCount,
+            lastPassedIds: screenState.lastPassedIds,
             lastPassedKeys: screenState.lastPassedKeys,
           }),
         )
@@ -2951,9 +3149,11 @@ function createLineEngine({
               downloadFailed,
               ...(downloadError ? { downloadError } : {}),
               ...(screenState.lastError ? { error: screenState.lastError } : {}),
+              lastPassedHistoryState: screenState.lastPassedHistoryState,
               lastPassedRound: screenState.lastPassedRound,
               lastPassedAt: screenState.lastPassedAt,
               lastPassedCount: screenState.lastPassedCount,
+              lastPassedIds: screenState.lastPassedIds,
               lastPassedKeys: screenState.lastPassedKeys,
             }),
           )
