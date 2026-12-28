@@ -1,6 +1,7 @@
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 
+import { getRuntimeCapabilities } from '@/services/runtime-capabilities'
 import debounce from '@/utils/debounce'
 
 import { WindowContext } from './window-context'
@@ -8,22 +9,34 @@ import { WindowContext } from './window-context'
 export const WindowProvider: React.FC<{ children: React.ReactNode }> = ({
   children,
 }) => {
+  const capabilities = getRuntimeCapabilities()
+  const canControlWindow = capabilities.canControlWindow
   const currentWindow = useMemo(() => getCurrentWindow(), [])
-  const [decorated, setDecorated] = useState<boolean | null>(null)
-  const [maximized, setMaximized] = useState<boolean | null>(null)
+  const [decorated, setDecorated] = useState<boolean | null>(
+    canControlWindow ? null : true,
+  )
+  const [maximized, setMaximized] = useState<boolean | null>(
+    canControlWindow ? null : false,
+  )
 
   const close = useCallback(async () => {
+    if (!canControlWindow) {
+      window.close()
+      return
+    }
     // Delay one frame so the UI can clear :hover before the window hides.
     await new Promise((resolve) => setTimeout(resolve, 20))
     await currentWindow.close()
-  }, [currentWindow])
+  }, [canControlWindow, currentWindow])
   const minimize = useCallback(async () => {
+    if (!canControlWindow) return
     // Delay one frame so the UI can clear :hover before the window hides.
     await new Promise((resolve) => setTimeout(resolve, 10))
     await currentWindow.minimize()
-  }, [currentWindow])
+  }, [canControlWindow, currentWindow])
 
   useEffect(() => {
+    if (!canControlWindow) return
     let isUnmounted = false
     let lastWidth = -1
     let lastHeight = -1
@@ -50,9 +63,10 @@ export const WindowProvider: React.FC<{ children: React.ReactNode }> = ({
         .then((unlisten) => unlisten?.())
         .catch((err) => console.warn('[WindowProvider] 清理监听器失败:', err))
     }
-  }, [currentWindow])
+  }, [canControlWindow, currentWindow])
 
   const toggleMaximize = useCallback(async () => {
+    if (!canControlWindow) return
     if (await currentWindow.isMaximized()) {
       await currentWindow.unmaximize()
       setMaximized(false)
@@ -60,24 +74,30 @@ export const WindowProvider: React.FC<{ children: React.ReactNode }> = ({
       await currentWindow.maximize()
       setMaximized(true)
     }
-  }, [currentWindow])
+  }, [canControlWindow, currentWindow])
 
   const refreshDecorated = useCallback(async () => {
+    if (!canControlWindow) {
+      setDecorated(true)
+      return true
+    }
     const val = await currentWindow.isDecorated()
     setDecorated(val)
     return val
-  }, [currentWindow])
+  }, [canControlWindow, currentWindow])
 
   const toggleDecorations = useCallback(async () => {
+    if (!canControlWindow) return
     const currentVal = await currentWindow.isDecorated()
     await currentWindow.setDecorations(!currentVal)
     setDecorated(!currentVal)
-  }, [currentWindow])
+  }, [canControlWindow, currentWindow])
 
   useEffect(() => {
+    if (!canControlWindow) return
     refreshDecorated().catch(console.warn)
     currentWindow.setMinimizable?.(true).catch(console.warn)
-  }, [currentWindow, refreshDecorated])
+  }, [canControlWindow, currentWindow, refreshDecorated])
 
   const contextValue = useMemo(
     () => ({

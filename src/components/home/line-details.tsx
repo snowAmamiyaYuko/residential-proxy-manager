@@ -1,9 +1,13 @@
-import { use, useState } from 'react'
+import { use, useRef, useState } from 'react'
 
 import { LineArchiveContext } from '@/hooks/use-line-archive'
 import type { lines as LineStrings } from '@/locales/en/home.json'
 import type { Check, LineRecord } from '@/services/line-archive'
-import { getLineEngineBridge } from '@/services/line-engine-bridge'
+import {
+  formatFavoriteToggleFeedback,
+  getLineEngineBridge,
+  type FavoriteFeedback,
+} from '@/services/line-engine-bridge'
 import { revalidateQueries } from '@/services/query-client'
 import { timeOf } from '@/utils/line-location'
 
@@ -22,17 +26,20 @@ export function LineDetails({
   const archiveCtx = use(LineArchiveContext)
   const bridge = getLineEngineBridge()
   const [busy, setBusy] = useState(false)
-  const [errorMsg, setErrorMsg] = useState('')
+  const [feedback, setFeedback] = useState<FavoriteFeedback | null>(null)
+  const opSeqRef = useRef(0)
 
   const handleToggleFavorite = async () => {
     if (!bridge?.toggleFavorite || busy) return
+    const nextFavorite = !line.favorite
+    const seq = ++opSeqRef.current
     setBusy(true)
-    setErrorMsg('')
+    setFeedback(null)
     try {
       const res = await bridge.toggleFavorite({
         key: line.key,
         label: line.label,
-        favorite: !line.favorite,
+        favorite: nextFavorite,
       })
       await archiveCtx?.refresh?.()
       await revalidateQueries([
@@ -40,15 +47,18 @@ export function LineDetails({
         ['getProxyView'],
         ['getRuntimeConfig'],
       ])
-      if (res.synced === false) {
-        setErrorMsg(
-          `已保存到收藏，但同步到运行配置失败：${res.syncError || '请稍后重试'}`,
-        )
+      if (seq === opSeqRef.current) {
+        setFeedback(formatFavoriteToggleFeedback(res, nextFavorite))
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err))
+      if (seq === opSeqRef.current) {
+        setFeedback({
+          tone: 'error',
+          text: err instanceof Error ? err.message : String(err),
+        })
+      }
     } finally {
-      setBusy(false)
+      if (seq === opSeqRef.current) setBusy(false)
     }
   }
 
@@ -83,7 +93,11 @@ export function LineDetails({
           </button>
         </span>
       </div>
-      {errorMsg && <p role="alert">{errorMsg}</p>}
+      {feedback && (
+        <p role={feedback.tone === 'error' ? 'alert' : 'status'}>
+          {feedback.text}
+        </p>
+      )}
       <dl>
         {rows.map(([name, value]) => (
           <div key={name}>

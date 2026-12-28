@@ -1755,6 +1755,18 @@ function createProfilePublisher({
     getReferencedFavoriteKeys,
     gcRetiredFavorites,
     isAutoPublishPaused: (uid) => getPauseState(uid),
+    getPublishStatus: (uidOverride) => {
+      const uid = uidOverride || getCurrentUid() || ''
+      const entry = uid ? manifest.byProfile?.[uid] : null
+      const pause = getPauseState(uid || undefined)
+      return {
+        uid,
+        revision: Number(entry?.revision || 0),
+        updatedAt: Number(entry?.updatedAt || 0) || null,
+        paused: Boolean(pause.paused),
+        pauseReason: pause.reason || '',
+      }
+    },
     getProfileEntry: (uid) => {
       const entry = manifest.byProfile?.[uid]
       return entry ? structuredClone(entry) : null

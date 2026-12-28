@@ -18,6 +18,7 @@ import { useSystemProxyState } from '@/hooks/use-system-proxy-state'
 import { useSystemState } from '@/hooks/use-system-state'
 import { useVerge } from '@/hooks/use-verge'
 import { showNotice } from '@/services/notice-service'
+import { getRuntimeCapabilities } from '@/services/runtime-capabilities'
 import { requestService } from '@/services/service-request'
 
 interface ProxySwitchProps {
@@ -138,8 +139,11 @@ const ProxyControlSwitches = ({
   const { indicator: systemProxyIndicator, toggleSystemProxy } =
     useSystemProxyState()
   const { runState, isTunModeAvailable, isLoading } = useSystemState()
-  // Offer to uninstall only a service that is actually there and working.
-  const isServiceInstallReady = runState.serviceUsable
+  const capabilities = getRuntimeCapabilities()
+  // Offer to uninstall only when runtime supports service management AND service is actually usable.
+  const isServiceInstallReady =
+    capabilities.canManageService && runState.serviceUsable
+  const effectiveTunAvailable = capabilities.canControlTun && isTunModeAvailable
 
   const sysproxyRef = useRef<DialogRef>(null)
   const tunRef = useRef<DialogRef>(null)
@@ -156,6 +160,13 @@ const ProxyControlSwitches = ({
   }
 
   const handleTunToggle = async (value: boolean) => {
+    if (!capabilities.canControlTun) {
+      showNotice.info(
+        capabilities.tunUnavailableReason ||
+          '当前运行模式不支持 TUN 虚拟网卡',
+      )
+      return false
+    }
     if (value && !isTunModeAvailable) {
       requestService({
         reason: 'tunNeedsService',
@@ -196,19 +207,30 @@ const ProxyControlSwitches = ({
       {isTunMode && (
         <SwitchRow
           label={t('settings.sections.proxyControl.fields.tunMode')}
-          active={(enable_tun_mode && isTunModeAvailable) || false}
-          infoTitle={t('settings.sections.proxyControl.tooltips.tunMode')}
-          onInfoClick={() => tunRef.current?.open()}
+          active={(enable_tun_mode && effectiveTunAvailable) || false}
+          disabled={!capabilities.canControlTun}
+          infoTitle={
+            capabilities.canControlTun
+              ? t('settings.sections.proxyControl.tooltips.tunMode')
+              : capabilities.tunUnavailableReason ||
+                t('settings.sections.proxyControl.tooltips.tunUnavailable')
+          }
+          onInfoClick={
+            capabilities.canControlTun
+              ? () => tunRef.current?.open()
+              : undefined
+          }
           onToggle={handleTunToggle}
           onError={onError}
-          highlight={(enable_tun_mode && isTunModeAvailable) || false}
+          highlight={(enable_tun_mode && effectiveTunAvailable) || false}
           extraIcons={
             <>
-              {!isTunModeAvailable && (
+              {!effectiveTunAvailable && (
                 <TooltipIcon
-                  title={t(
-                    'settings.sections.proxyControl.tooltips.tunUnavailable',
-                  )}
+                  title={
+                    capabilities.tunUnavailableReason ||
+                    t('settings.sections.proxyControl.tooltips.tunUnavailable')
+                  }
                   icon={WarningRounded}
                   sx={{ color: 'warning.main', ml: 1 }}
                 />

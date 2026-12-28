@@ -11,8 +11,11 @@ import {
   type LineRecord,
   type MountedArchive,
 } from '@/services/line-archive'
-import { getTauriArchiveMount } from '@/services/line-engine-bridge'
-import { useQuery } from '@/services/query-client'
+import {
+  getSharedLineEngineCoordinator,
+  getTauriArchiveMount,
+} from '@/services/line-engine-bridge'
+import { revalidateQueries, useQuery } from '@/services/query-client'
 
 type Source = Parameters<typeof loadArchive>[0]
 
@@ -160,6 +163,27 @@ export function useLineArchive() {
     )
   }, [mutate])
 
+  // D1 · P1-10: Subscribe to shared engine overlay publish revisions at top-level
+  // (active even while Toolbox is closed) so a background auto-publish triggers
+  // exactly ONE coordinated refresh of archive + profiles + proxyView + runtimeConfig.
+  useEffect(() => {
+    const coordinator = getSharedLineEngineCoordinator()
+    if (!coordinator) return
+    return coordinator.onPublishAdvance(() => {
+      const mount = data?.mount ?? getMountedArchive() ?? getTauriArchiveMount()
+      if (mount) {
+        const isBuiltIn =
+          mount === getMountedArchive() || mount === getTauriArchiveMount()
+        void read(mount.read, mount, { allowEmpty: isBuiltIn })
+      }
+      void revalidateQueries([
+        ['getProfiles'],
+        ['getProxyView'],
+        ['getRuntimeConfig'],
+      ])
+    })
+  }, [data?.mount, read])
+
   const mount = data?.mount
   return {
     archive: data?.archive,
@@ -172,7 +196,9 @@ export function useLineArchive() {
     refresh: mount
       ? () =>
           read(mount.read, mount, {
-            allowEmpty: mount === getMountedArchive(),
+            allowEmpty:
+              mount === getMountedArchive() ||
+              mount === getTauriArchiveMount(),
           })
       : undefined,
     forget: () => {

@@ -49,8 +49,10 @@ import {
   useProxiesData,
 } from '@/providers/app-data-context'
 import { entry_lightweight_mode } from '@/services/cmds'
+import { findAmbiguousLegacyChainGroups } from '@/services/home-chain'
 import { mutate } from '@/services/mutate'
 import { showNotice } from '@/services/notice-service'
+import { getRuntimeCapabilities } from '@/services/runtime-capabilities'
 import { requestService } from '@/services/service-request'
 import { openExternalUrl } from '@/utils/open-external-url'
 
@@ -261,10 +263,15 @@ function HomePage() {
   const { verge, mutateVerge, patchVerge } = useVerge()
   const { currentMode, onChangeMode } = useClashModeController()
   const navigate = useNavigate()
+  const capabilities = getRuntimeCapabilities()
+  const ambiguousLegacyGroups = useMemo(
+    () => findAmbiguousLegacyChainGroups(current),
+    [current],
+  )
   const mode = currentMode ?? clashConfig?.mode?.toLowerCase()
   const running = isLoading ? undefined : runningMode !== 'NotRunning'
   const chain = useHomeChain(current, proxyView, mode, running)
-  const tun = clashConfig?.tun?.enable
+  const tun = capabilities.canControlTun ? clashConfig?.tun?.enable : false
   const onToggleProxy = async () => {
     const next = !indicator
     if (next && !isLoading && runningMode === 'NotRunning') {
@@ -273,18 +280,22 @@ function HomePage() {
     }
     await toggleSystemProxy(next).catch(showNotice.error)
   }
-  const onToggleTun = async () => {
-    const next = !(tun ?? verge?.enable_tun_mode ?? false)
-    if (next && !isTunModeAvailable) {
-      requestService({
-        reason: 'tunNeedsService',
-        restore: { enable_tun_mode: true },
-      })
-      return
-    }
-    mutateVerge((prev) => (prev ? { ...prev, enable_tun_mode: next } : prev))
-    await patchVerge({ enable_tun_mode: next }).catch(showNotice.error)
-  }
+  const onToggleTun = capabilities.canControlTun
+    ? async () => {
+        const next = !(tun ?? verge?.enable_tun_mode ?? false)
+        if (next && !isTunModeAvailable) {
+          requestService({
+            reason: 'tunNeedsService',
+            restore: { enable_tun_mode: true },
+          })
+          return
+        }
+        mutateVerge((prev) =>
+          prev ? { ...prev, enable_tun_mode: next } : prev,
+        )
+        await patchVerge({ enable_tun_mode: next }).catch(showNotice.error)
+      }
+    : undefined
   const onCycleMode = async () => {
     const order = ['rule', 'global', 'direct'] as const
     const index = order.indexOf(mode as (typeof order)[number])
@@ -296,10 +307,13 @@ function HomePage() {
       key={location.key + (current?.uid ?? '')}
       text={text}
       runtime={{
+        profileUid: current?.uid ?? undefined,
+        ambiguousLegacyGroups,
         chain,
         running,
         proxy: indicator,
         tun,
+        tunUnavailableReason: capabilities.tunUnavailableReason,
         mode:
           mode === 'rule'
             ? text.modeRule

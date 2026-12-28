@@ -41,6 +41,34 @@ export function readRoute(
   }
 }
 
+/**
+ * D2 · R-P1-03: Detects legacy saved `proxy_chains` groups that have no explicit
+ * `profile.selected` record for THAT specific group (so another group having an
+ * explicit selection never hides an ambiguous group). Returns only the ambiguous
+ * group names without auto-activating any legacy chain.
+ */
+export function findAmbiguousLegacyChainGroups(
+  profile: IProfileItem | undefined,
+): string[] {
+  const chains = profile?.proxy_chains
+  if (!chains || typeof chains !== 'object') return []
+  const selectedGroups = new Set<string>()
+  if (Array.isArray(profile.selected)) {
+    for (const sel of profile.selected) {
+      if (sel && typeof sel.name === 'string' && sel.name) {
+        selectedGroups.add(sel.name)
+      }
+    }
+  }
+  return Object.entries(chains)
+    .filter(
+      ([groupName, chain]) =>
+        Boolean(groupName && chain && typeof chain.name === 'string') &&
+        !selectedGroups.has(groupName),
+    )
+    .map(([groupName]) => groupName)
+}
+
 function findGroup(view: ProxyViewV1, name: string) {
   return view.global?.name === name
     ? view.global

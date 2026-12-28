@@ -2153,10 +2153,150 @@ async function testN3Round26SharedFavoriteGcProtection() {
         true,
         'GC must defer deletion fail-closed when any pending commit is unreadable',
       )
+      // N3 memo: valid JSON missing uid/opId (e.g. `{}`) must ALSO defer GC fail-closed!
+      fs.writeFileSync(path.join(engineDir, 'pending-commits', 'U.json'), '{}', 'utf8')
+      host.profilePublisher.gcRetiredFavorites()
+      assert.equal(
+        fs.existsSync(retiredPath),
+        true,
+        'GC must defer deletion fail-closed when pending commit is an empty/invalid JSON object',
+      )
       await host.gracefulShutdown({ timeoutMs: 2000 })
     }
 
-    console.log('[PASS] N3c (Round 26) shared-favorite GC protection across pending U / unfavorite V, active restart publish, final release GC, and corrupt-pending deferral verified.')
+    console.log('[PASS] N3c (Round 26) shared-favorite GC protection across pending U / unfavorite V, active restart publish, final release GC, and corrupt/empty-object pending deferral verified.')
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+}
+
+/**
+ * Batch D (D1 + D3) native host verification:
+ * - `getStatus().overlay` exposes confirmed `(uid, revision, paused)` for shared frontend sync.
+ * - After a passed screening round followed by a failed/cancelled round and restart,
+ *   `getStatus().screen` keeps `passed: 0, published: 0, lastOutcome: 'failed'`
+ *   while preserving `lastPassedRound` and `lastPassedCount` (C2 + D3 alignment).
+ */
+async function testBatchDEngineStatusOverlayAndScreenRestart() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-batchd-host-'))
+  try {
+    const appHome = path.join(tmp, 'appdata')
+    const engineDir = path.join(appHome, 'line-engine')
+    const overlayDir = path.join(engineDir, 'runtime-overlay')
+    const baseYaml = `proxies:\n  - name: HK-01\n    type: http\n    server: 198.51.100.1\n    port: 443\nproxy-groups:\n  - name: Proxies\n    type: select\n    proxies:\n      - HK-01\nrules:\n  - MATCH,Proxies\n`
+    writeSyntheticAppHome(appHome, {
+      current: 'u1',
+      profiles: [{ uid: 'u1', name: 'U1', file: 'u1.yaml', yaml: baseYaml }],
+    })
+    const yoko = writeSyntheticCandidate(engineDir, {
+      label: 'Yokohama',
+      server: '192.0.2.88',
+      port: 1194,
+    })
+
+    let probeMode = 'pass'
+    const parent = createSimulatedRustParent({ appHome, overlayDir })
+    const host = await createNativeEngineHost({
+      appHome,
+      engineDir,
+      mihomoBin: 'mihomo',
+      sendParentMessage: parent.send,
+      autoSchedule: false,
+      bindHttp: false,
+      _screenProbe: async () => {
+        if (probeMode === 'fail') {
+          throw new Error('Simulated screening bench failure')
+        }
+        const fullPath = path.join(engineDir, 'profiles', yoko.ovpnFile)
+        return {
+          total: 1,
+          byProfileId: new Map([
+            [yoko.profileId, { node: yoko.node, fullPath }],
+          ]),
+          rows: [
+            {
+              Profile: yoko.profileId,
+              Status: 'Passed',
+              ExitIP: '198.51.100.88',
+              FraudScore: 1,
+              Residential: true,
+              Mbps: 42.5,
+              DelayMs: 90,
+              Country: 'JP',
+              Region: 'Kanagawa',
+              City: 'Yokohama',
+              CheckedAt: new Date().toISOString(),
+            },
+          ],
+          downloadFailed: true,
+          downloadError: 'VPN Gate HTTP 503',
+          bench: { dispose: async () => {} },
+          entry: { dispose: async () => {} },
+        }
+      },
+    })
+    parent.setHost(host)
+
+    // 1. Overlay status starts at revision 0
+    assert.deepEqual(host.lineEngine.getStatus().overlay, {
+      uid: 'u1',
+      revision: 0,
+      updatedAt: null,
+      paused: false,
+      pauseReason: '',
+    })
+
+    // 2. Round 1 passes (with downloadFailed=true reusing cache) -> revision bumps to 1, lastPassedRound recorded
+    host.lineEngine.updateConditions({ favoriteMode: 'auto', publishMode: 'combined' })
+    await host.lineEngine.startScreen({ skipDownload: true })
+    while (host.lineEngine.getStatus().screen.running) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    const st1 = host.lineEngine.getStatus()
+    assert.equal(st1.overlay.uid, 'u1')
+    assert.equal(st1.overlay.revision, 1)
+    assert.equal(st1.screen.passed, 1)
+    assert.equal(st1.screen.published, 1)
+    assert.equal(st1.screen.downloadFailed, true)
+    assert.ok(st1.screen.lastPassedRound)
+    assert.equal(st1.screen.lastPassedCount, 1)
+    const savedPassedRound = st1.screen.lastPassedRound
+
+    // 3. Round 2 fails -> passed/published drop to 0, lastOutcome='failed', lastPassedRound preserved!
+    probeMode = 'fail'
+    await host.lineEngine.startScreen({ skipDownload: true })
+    while (host.lineEngine.getStatus().screen.running) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    const st2 = host.lineEngine.getStatus()
+    assert.equal(st2.screen.passed, 0)
+    assert.equal(st2.screen.published, 0)
+    assert.equal(st2.screen.lastOutcome, 'failed')
+    assert.equal(st2.screen.lastPassedRound, savedPassedRound)
+    assert.equal(st2.screen.lastPassedCount, 1)
+    await host.gracefulShutdown({ timeoutMs: 2000 })
+
+    // 4. Restart fresh host -> counts MUST stay 0/0 with lastOutcome='failed' while lastPassedRound stays intact!
+    const parent2 = createSimulatedRustParent({ appHome, overlayDir })
+    const host2 = await createNativeEngineHost({
+      appHome,
+      engineDir,
+      mihomoBin: 'mihomo',
+      sendParentMessage: parent2.send,
+      autoSchedule: false,
+      bindHttp: false,
+    })
+    parent2.setHost(host2)
+    const stRestart = host2.lineEngine.getStatus()
+    assert.equal(stRestart.overlay.revision, 1)
+    assert.equal(stRestart.screen.passed, 0)
+    assert.equal(stRestart.screen.published, 0)
+    assert.equal(stRestart.screen.lastOutcome, 'failed')
+    assert.equal(stRestart.screen.lastPassedRound, savedPassedRound)
+    assert.equal(stRestart.screen.lastPassedCount, 1)
+    await host2.gracefulShutdown({ timeoutMs: 2000 })
+
+    console.log('[PASS] Batch D (D1 + D3) overlay revision status, downloadFailed fallback flag, and failed-round restart count preservation verified.')
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
@@ -2597,6 +2737,7 @@ async function main() {
   await testN3TransactionalCommitRollbackAndProfileSwitch()
   await testN3ContinuousPostTimeoutMutationsAndCrossProfileIsolation()
   await testN3Round26SharedFavoriteGcProtection()
+  await testBatchDEngineStatusOverlayAndScreenRestart()
   await testN4OrderedBoundedShutdown()
   await testIP1MixedFallbackClassification()
   console.log('[ALL PASS] Native host N1-N4 and IP1 regression suite completed cleanly.')

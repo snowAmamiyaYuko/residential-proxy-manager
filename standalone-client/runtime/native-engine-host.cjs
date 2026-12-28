@@ -1147,7 +1147,20 @@ async function createNativeEngineHost({
     }
     for (const filePath of filesToInspect) {
       const res = readJsonStrict(filePath)
-      if (res.error || !res.data || typeof res.data !== 'object') {
+      if (res.error || !res.data || typeof res.data !== 'object' || Array.isArray(res.data)) {
+        return { deferGc: true, keys: [] }
+      }
+      // N3 memo: Match reconcileSingleProfilePending's structural validation so
+      // an externally replaced `{}` or mismatched/missing `uid`/`opId` fails
+      // closed and defers GC instead of treating it as empty references.
+      const dataUid = sanitizeUidForFilename(res.data.uid)
+      const isPerUidFile = path.dirname(filePath) === pendingCommitsDir
+      const expectedFileUid = isPerUidFile
+        ? sanitizeUidForFilename(path.basename(filePath, '.json'))
+        : dataUid
+      const hasValidOpId =
+        typeof res.data.opId === 'string' && res.data.opId.trim().length > 0
+      if (!dataUid || (isPerUidFile && dataUid !== expectedFileUid) || !hasValidOpId) {
         return { deferGc: true, keys: [] }
       }
       for (const entry of [res.data.nextEntry, res.data.prevEntry]) {
@@ -1429,6 +1442,7 @@ async function createNativeEngineHost({
       profilePublisher.verifyBaseline(baseline),
     getReferencedCandidateFiles: () =>
       profilePublisher.getReferencedCandidateFiles(),
+    getPublishStatus: () => profilePublisher.getPublishStatus(),
     onPublishExits: async ({
       baseline,
       refs,

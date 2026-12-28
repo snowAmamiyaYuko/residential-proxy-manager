@@ -23,11 +23,14 @@ const poses = [
 interface Props {
   text: Labels
   runtime?: {
+    profileUid?: string
+    ambiguousLegacyGroups?: string[]
     chain: ReturnType<typeof useHomeChain>
     running: boolean | undefined
     mode: string
     proxy: boolean
     tun: boolean | undefined
+    tunUnavailableReason?: string
     onToggleProxy?: () => Promise<void> | void
     onToggleTun?: () => Promise<void> | void
     onCycleMode?: () => Promise<void> | void
@@ -78,6 +81,34 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
   const [focusKey, setFocusKey] = useState('')
   const [preview, setPreview] = useState<number | null>(null)
   const [barBusy, setBarBusy] = useState(false)
+  const ambiguousGroups = runtime?.ambiguousLegacyGroups ?? []
+  const legacyAckKey =
+    runtime?.profileUid && ambiguousGroups.length > 0
+      ? `vfc-legacy-chain-ack:${runtime.profileUid}:${[...ambiguousGroups].sort().join(',')}`
+      : ''
+  const [ackedLegacyKeys, setAckedLegacyKeys] = useState<string[]>([])
+  const legacyDismissed = Boolean(
+    legacyAckKey &&
+      (ackedLegacyKeys.includes(legacyAckKey) ||
+        (() => {
+          if (typeof localStorage === 'undefined') return false
+          try {
+            return localStorage.getItem(legacyAckKey) === '1'
+          } catch {
+            return false
+          }
+        })()),
+  )
+  const acknowledgeLegacyChains = () => {
+    if (!legacyAckKey) return
+    setAckedLegacyKeys((prev) =>
+      prev.includes(legacyAckKey) ? prev : [...prev, legacyAckKey],
+    )
+    if (typeof localStorage === 'undefined') return
+    try {
+      localStorage.setItem(legacyAckKey, '1')
+    } catch {}
+  }
   const runBarAction = async (action?: () => Promise<void> | void) => {
     if (!action || barBusy) return
     setBarBusy(true)
@@ -352,7 +383,7 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
                   </b>
                 </button>
               ) : (
-                <span>
+                <span title={runtime.tunUnavailableReason}>
                   TUN{' '}
                   <b data-on={runtime.tun}>
                     {runtime.tun === undefined
@@ -511,6 +542,29 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
               >
                 {t.auto}
               </button>
+            )}
+            {ambiguousGroups.length > 0 && !legacyDismissed && runtime && (
+              <div className="line-speech" role="status">
+                历史代理链分组（{ambiguousGroups.join('、')}
+                ）缺少显式启用记录，已保留定义但未自动激活。{' '}
+                <button
+                  type="button"
+                  className="bar-action"
+                  onClick={() => {
+                    acknowledgeLegacyChains()
+                    runtime.onManage()
+                  }}
+                >
+                  管理代理链
+                </button>{' '}
+                <button
+                  type="button"
+                  className="bar-action"
+                  onClick={acknowledgeLegacyChains}
+                >
+                  知道了
+                </button>
+              </div>
             )}
           </div>
         </section>

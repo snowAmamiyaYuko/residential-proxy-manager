@@ -4,9 +4,11 @@ import { LineArchiveContext } from '@/hooks/use-line-archive'
 import type { lines as LineStrings } from '@/locales/en/home.json'
 import {
   getLineEngineBridge,
+  getSharedLineEngineCoordinator,
   type EngineConditions,
   type LineEngineStatus,
 } from '@/services/line-engine-bridge'
+import { timeOf } from '@/utils/line-location'
 
 import { LineDetails } from './line-details'
 
@@ -18,48 +20,100 @@ const SCREEN_STAGES: Record<string, string> = {
   committing: '提交中（已进入不可取消提交阶段）',
 }
 
+function formatRoundTimeLabel(round?: string | null, at?: number | null) {
+  if (typeof at === 'number' && Number.isFinite(at)) {
+    const d = new Date(at)
+    const pad = (n: number) => String(n).padStart(2, '0')
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  }
+  if (round) {
+    const m = /^\d{4}-\d\d-\d\d_(\d\d)-(\d\d)-/.exec(round)
+    if (m) return `${m[1]}:${m[2]}`
+  }
+  return ''
+}
+
+function describeScreenOutcome(
+  screen: LineEngineStatus['screen'],
+): string {
+  const when = formatRoundTimeLabel(screen.lastReportRound, screen.lastAt)
+  const prefix = when ? `最近筛选 ${when}` : '最近筛选'
+  const outcome = screen.lastStatus || screen.lastOutcome
+  const dlNote = screen.downloadFailed ? '（拉取失败，已复用缓存候选）' : ''
+  if (outcome === 'cancelled') {
+    return `${prefix}已取消${dlNote}`
+  }
+  if (outcome === 'failed') {
+    return `${prefix}执行失败${dlNote}${screen.lastError ? `：${screen.lastError}` : ''}`
+  }
+  if (outcome === 'no_candidates') {
+    return `${prefix}无可测候选${dlNote}`
+  }
+  const tested = Number.isFinite(screen.totalTested)
+    ? `测 ${screen.totalTested} 条、`
+    : ''
+  const skipText = screen.publishSkipped
+    ? `，已跳过自动发布：${
+        screen.publishSkipped === 'profile_switched'
+          ? '筛选期间已切换订阅'
+          : screen.publishSkipped === 'base_profile_modified'
+            ? '筛选期间基础订阅已修改'
+            : screen.publishSkipped
+      }`
+    : ''
+  return `${prefix}${dlNote}：${tested}通过 ${screen.passed}（发布 ${screen.published}，清理劣质 ${screen.pruned}${skipText}）`
+}
+
 function EnginePanel({
   onOpenRecent,
 }: {
   onOpenRecent: (keys: string[]) => void
 }) {
   const bridge = getLineEngineBridge()
-  const [status, setStatus] = useState<LineEngineStatus | null>(null)
+  const coordinator = getSharedLineEngineCoordinator()
+  const [status, setStatus] = useState<LineEngineStatus | null>(
+    () => coordinator?.getSnapshot() ?? null,
+  )
   const [showSettings, setShowSettings] = useState(false)
-  const [draft, setDraft] = useState<EngineConditions | null>(null)
+  const [draft, setDraft] = useState<EngineConditions | null>(
+    () => coordinator?.getSnapshot()?.conditions ?? null,
+  )
+  const draftDirtyRef = useRef(false)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
 
   useEffect(() => {
-    if (!bridge) return
-    let cancelled = false
-    const sync = async () => {
-      try {
-        const next = await bridge.status()
-        if (cancelled) return
-        setStatus(next)
+    if (!coordinator) return
+    return coordinator.subscribe((next) => {
+      setStatus(next)
+      if (!draftDirtyRef.current) {
         setDraft((prev) => prev ?? next.conditions)
-      } catch {
-        // Ignore transient bridge read failures while Toolbox is open.
       }
-    }
-    void sync()
-    const timer = setInterval(() => void sync(), 1500)
-    return () => {
-      cancelled = true
-      clearInterval(timer)
-    }
-  }, [bridge])
+    })
+  }, [coordinator])
 
-  if (!bridge || !status) return null
+  if (!bridge || !coordinator || !status) return null
 
-  const runAction = async (fn: () => Promise<LineEngineStatus>, okMsg = '') => {
+  const updateDraftField = (patch: Partial<EngineConditions>) => {
+    draftDirtyRef.current = true
+    setDraft((prev) => (prev ? { ...prev, ...patch } : prev))
+  }
+
+  const runAction = async (
+    fn: (b: NonNullable<typeof bridge>) => Promise<LineEngineStatus>,
+    { okMsg = '', resetDraft = false } = {},
+  ) => {
     setBusy(true)
     setNotice('')
     try {
-      const next = await fn()
+      const next = await coordinator.runAction(fn)
       setStatus(next)
-      setDraft(next.conditions)
+      if (resetDraft) {
+        draftDirtyRef.current = false
+        setDraft(next.conditions)
+      } else if (!draftDirtyRef.current) {
+        setDraft(next.conditions)
+      }
       if (next.cancelAccepted === false) {
         setNotice('已进入提交阶段，无法取消，正在等待提交完成。')
       } else if (okMsg) {
@@ -72,6 +126,9 @@ function EnginePanel({
     }
   }
 
+  const hasCurrentRoundPasses =
+    status.screen.passed > 0 && (status.screen.passedKeys?.length ?? 0) > 0
+
   return (
     <div className="tools-engine">
       <div className="tools-engine-actions">
@@ -79,10 +136,8 @@ function EnginePanel({
           type="button"
           disabled={busy}
           onClick={() =>
-            void runAction(() =>
-              status.patrol.running
-                ? bridge.stopPatrol()
-                : bridge.startPatrol(),
+            void runAction((b) =>
+              status.patrol.running ? b.stopPatrol() : b.startPatrol(),
             )
           }
         >
@@ -99,10 +154,8 @@ function EnginePanel({
                 status.screen.cancellable === false))
           }
           onClick={() =>
-            void runAction(() =>
-              status.screen.running
-                ? bridge.stopScreen()
-                : bridge.startScreen(),
+            void runAction((b) =>
+              status.screen.running ? b.stopScreen() : b.startScreen(),
             )
           }
         >
@@ -116,7 +169,9 @@ function EnginePanel({
         <button
           type="button"
           onClick={() => {
-            setDraft(status.conditions)
+            if (!showSettings && !draftDirtyRef.current) {
+              setDraft(status.conditions)
+            }
             setShowSettings((v) => !v)
           }}
         >
@@ -142,20 +197,9 @@ function EnginePanel({
         )}
         {!status.screen.running && status.screen.lastAt && (
           <>
-            {' · 上次筛选通过 '}
-            {status.screen.passed}（发布 {status.screen.published}，清理劣质{' '}
-            {status.screen.pruned}
-            {status.screen.publishSkipped
-              ? `，已跳过自动发布：${
-                  status.screen.publishSkipped === 'profile_switched'
-                    ? '筛选期间已切换订阅'
-                    : status.screen.publishSkipped === 'base_profile_modified'
-                      ? '筛选期间基础订阅已修改'
-                      : status.screen.publishSkipped
-                }`
-              : ''}
-            ）
-            {status.screen.passed > 0 && (
+            {' · '}
+            {describeScreenOutcome(status.screen)}
+            {hasCurrentRoundPasses && (
               <>
                 {' '}
                 <button
@@ -170,6 +214,13 @@ function EnginePanel({
         )}
       </p>
 
+      {status.overlay?.paused && (
+        <p role="alert" className="tools-engine-notice">
+          恢复未确认，自动发布已暂停：
+          {status.overlay.pauseReason || '请核对运行配置或重启后重试'}
+        </p>
+      )}
+
       {(notice || status.patrol.lastIssue || status.screen.lastError) && (
         <p role="status" className="tools-engine-notice">
           {notice || status.screen.lastError || status.patrol.lastIssue}
@@ -183,8 +234,7 @@ function EnginePanel({
             <select
               value={draft.favoriteMode || 'manual'}
               onChange={(e) =>
-                setDraft({
-                  ...draft,
+                updateDraftField({
                   favoriteMode: e.target.value as 'manual' | 'auto',
                 })
               }
@@ -198,8 +248,7 @@ function EnginePanel({
             <select
               value={draft.patrolIntervalMinutes}
               onChange={(e) =>
-                setDraft({
-                  ...draft,
+                updateDraftField({
                   patrolIntervalMinutes: Number(e.target.value),
                 })
               }
@@ -216,8 +265,7 @@ function EnginePanel({
             <select
               value={draft.screenIntervalHours}
               onChange={(e) =>
-                setDraft({
-                  ...draft,
+                updateDraftField({
                   screenIntervalHours: Number(e.target.value),
                 })
               }
@@ -239,8 +287,7 @@ function EnginePanel({
               max={100}
               value={draft.maxFraudScore}
               onChange={(e) =>
-                setDraft({
-                  ...draft,
+                updateDraftField({
                   maxFraudScore: Math.max(
                     0,
                     Math.min(100, Number(e.target.value) || 0),
@@ -257,8 +304,7 @@ function EnginePanel({
               max={10000}
               value={draft.minMbps}
               onChange={(e) =>
-                setDraft({
-                  ...draft,
+                updateDraftField({
                   minMbps: Math.max(0, Number(e.target.value) || 0),
                 })
               }
@@ -272,8 +318,7 @@ function EnginePanel({
               max={16000}
               value={draft.maxDelayMs}
               onChange={(e) =>
-                setDraft({
-                  ...draft,
+                updateDraftField({
                   maxDelayMs: Math.max(0, Number(e.target.value) || 0),
                 })
               }
@@ -287,8 +332,7 @@ function EnginePanel({
               max={100}
               value={draft.publishLimit}
               onChange={(e) =>
-                setDraft({
-                  ...draft,
+                updateDraftField({
                   publishLimit: Math.max(
                     1,
                     Math.min(100, Number(e.target.value) || 1),
@@ -305,8 +349,7 @@ function EnginePanel({
               max={8}
               value={draft.parallel}
               onChange={(e) =>
-                setDraft({
-                  ...draft,
+                updateDraftField({
                   parallel: Math.max(
                     1,
                     Math.min(8, Number(e.target.value) || 1),
@@ -320,7 +363,7 @@ function EnginePanel({
               type="checkbox"
               checked={draft.requireResidential}
               onChange={(e) =>
-                setDraft({ ...draft, requireResidential: e.target.checked })
+                updateDraftField({ requireResidential: e.target.checked })
               }
             />
             <span>仅保留住宅 IP</span>
@@ -330,10 +373,10 @@ function EnginePanel({
               type="button"
               disabled={busy}
               onClick={() =>
-                void runAction(
-                  () => bridge.updateConditions(draft),
-                  '引擎条件已保存',
-                )
+                void runAction((b) => b.updateConditions(draft), {
+                  okMsg: '引擎条件已保存',
+                  resetDraft: true,
+                })
               }
             >
               保存引擎设置
@@ -368,10 +411,42 @@ export function ArchiveTools({
   const displayPool = latestRoundLines.length > 0 ? latestRoundLines : lines
   const current = lines.find((line) => line.key === selected)
   if (library) {
-    const roundSet = roundKeys?.length ? new Set(roundKeys) : null
+    // D3 · P2-05: Strict current-round filter — when `roundKeys` is explicitly
+    // set (even if empty `[]`), NEVER fall back to showing all historical lines!
+    const hasExplicitRoundFilter = roundKeys !== null
+    const roundSet = hasExplicitRoundFilter ? new Set(roundKeys) : null
     const sourceLines = roundSet
       ? lines.filter((line) => roundSet.has(line.key))
       : displayPool
+    const lastScreen = archive?.lastScreen
+    const latestTaskTime = formatRoundTimeLabel(
+      archive?.latestTaskRound,
+      lastScreen?.lastAt,
+    )
+    const displayRoundTime = formatRoundTimeLabel(
+      archive?.latestPassedRound ?? archive?.latestRound,
+      lastScreen?.lastPassedAt,
+    )
+    const latestTaskStatusLabel =
+      lastScreen?.status === 'cancelled'
+        ? '已取消'
+        : lastScreen?.status === 'failed'
+          ? '执行失败'
+          : lastScreen?.status === 'no_candidates'
+            ? '无可测候选'
+            : `通过 ${lastScreen?.passed ?? 0} 条`
+    const dlFallbackNote = lastScreen?.downloadFailed
+      ? '（拉取失败，已复用缓存候选）'
+      : ''
+    const historyHeaderText = hasExplicitRoundFilter
+      ? `本轮通过记录（共 ${sourceLines.length} 条；不会反向混入旧历史）`
+      : archive?.showingHistoricalFallback
+        ? `本轮${latestTaskTime ? ` ${latestTaskTime}` : ''} ${latestTaskStatusLabel}${dlFallbackNote}，当前展示${displayRoundTime ? ` ${displayRoundTime}` : '上次'}的最近通过记录（全部 ${archive.archivedReports ?? 0} 轮历史报告已按 CSV 保存；手动模式下点地名「加入收藏」即可解冻）`
+        : archive?.archivedReports
+          ? `展示最近一轮通过记录${displayRoundTime ? `（${displayRoundTime}）` : ''}${dlFallbackNote}（全部 ${archive.archivedReports} 轮历史报告已按 CSV 文件保存；手动模式下点地名「加入收藏」即可解冻）`
+          : lastScreen
+            ? `最近任务${latestTaskTime ? ` ${latestTaskTime}` : ''}：${latestTaskStatusLabel}${dlFallbackNote}（暂无历史通过记录）`
+            : ''
     const results = sourceLines
       .filter(
         (line) =>
@@ -418,21 +493,17 @@ export function ArchiveTools({
               >
                 {onlyUnfavorited ? '✓ 仅看未收藏' : '仅看未收藏'}
               </button>
-              {roundSet && (
+              {hasExplicitRoundFilter && (
                 <button type="button" onClick={() => setRoundKeys(null)}>
-                  返回最近一轮
+                  返回最近通过
                 </button>
               )}
               <span>
                 {results.length} / {sourceLines.length}
               </span>
             </div>
-            {archive?.archivedReports ? (
-              <p className="tools-engine-meta">
-                仅显示最近一轮通过记录（全部 {archive.archivedReports}{' '}
-                轮历史报告已按 CSV
-                文件保存；手动模式下点地名「加入收藏」即可解冻）
-              </p>
+            {historyHeaderText ? (
+              <p className="tools-engine-meta">{historyHeaderText}</p>
             ) : null}
             {results.length ? (
               <div className="line-scroll">
@@ -444,6 +515,7 @@ export function ArchiveTools({
                       <th>{t.risk}</th>
                       <th>{t.speed} Mbps</th>
                       <th>{t.delay}</th>
+                      <th>{t.measured}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -464,6 +536,7 @@ export function ArchiveTools({
                         <td>
                           {line.delay === null ? '—' : line.delay + ' ms'}
                         </td>
+                        <td>{timeOf(line.measured)}</td>
                       </tr>
                     ))}
                   </tbody>

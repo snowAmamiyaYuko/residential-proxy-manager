@@ -68,6 +68,7 @@ import {
   subscribeProfileSwitch,
 } from '@/services/profiles'
 import { revalidateQuery, useQuery } from '@/services/query-client'
+import { getRuntimeCapabilities } from '@/services/runtime-capabilities'
 import { useThemeMode } from '@/services/states'
 import {
   useProfileLoadingCache,
@@ -85,6 +86,7 @@ const profilePointerSensor = PointerSensor.configure({
 
 const ProfilePage = () => {
   const { t } = useTranslation()
+  const capabilities = getRuntimeCapabilities()
   const [url, setUrl] = useState('')
   const [profileDndRevision, setProfileDndRevision] = useState(0)
   const [activatings, setActivatings] = useState<string[]>([])
@@ -578,7 +580,13 @@ const ProfilePage = () => {
               <IconButton
                 size="small"
                 color="inherit"
-                title={t('profiles.page.actions.updateAll')}
+                disabled={!capabilities.canUpdateRemoteProfile}
+                title={
+                  capabilities.canUpdateRemoteProfile
+                    ? t('profiles.page.actions.updateAll')
+                    : capabilities.remoteProfileUnavailableReason ||
+                      t('profiles.page.actions.updateAll')
+                }
                 onClick={onUpdateAll}
               >
                 <RefreshRounded />
@@ -692,23 +700,29 @@ const ProfilePage = () => {
       >
         <BaseStyledTextField
           value={url}
+          disabled={!capabilities.canImportProfileUrl}
           variant="outlined"
           onChange={(e) => setUrl(e.target.value)}
           onKeyDown={(event) => {
             if (event.key !== 'Enter' || event.nativeEvent.isComposing) {
               return
             }
-            if (!url || loading) {
+            if (!capabilities.canImportProfileUrl || !url || loading) {
               return
             }
             event.preventDefault()
             void onImport()
           }}
-          placeholder={t('profiles.page.importForm.placeholder')}
+          placeholder={
+            capabilities.canImportProfileUrl
+              ? t('profiles.page.importForm.placeholder')
+              : capabilities.remoteProfileUnavailableReason ||
+                t('profiles.page.importForm.placeholder')
+          }
           slotProps={{
             input: {
               sx: { pr: 1 },
-              endAdornment: !url ? (
+              endAdornment: !capabilities.canImportProfileUrl ? null : !url ? (
                 <IconButton
                   size="small"
                   sx={{ p: 0.5 }}
@@ -731,11 +745,16 @@ const ProfilePage = () => {
           }}
         />
         <Button
-          disabled={!url}
+          disabled={!capabilities.canImportProfileUrl || !url}
           loading={loading}
           variant="contained"
           size="small"
           sx={{ borderRadius: '6px' }}
+          title={
+            capabilities.canImportProfileUrl
+              ? undefined
+              : capabilities.remoteProfileUnavailableReason
+          }
           onClick={onImport}
         >
           {t('profiles.page.actions.import')}

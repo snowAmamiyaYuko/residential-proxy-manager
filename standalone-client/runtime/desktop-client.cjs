@@ -868,6 +868,7 @@ function buildDesktopClientScript(csrfToken, sessionHeaderName) {
     },
   };`
   return `(() => {
+  window.__VFC_STANDALONE__ = true;
   const view = { label: 'main' };
   const SESSION_HEADER = ${JSON.stringify(sessionHeaderName)};
   const SESSION_CSRF = ${JSON.stringify(csrfToken)};
@@ -1438,7 +1439,7 @@ async function startDesktopClient(options = {}) {
   })
 
   const pushLog = (line) => {
-    const trimmed = line.trim()
+    const trimmed = String(line || '').trim()
     if (!trimmed) return
     state.coreLogs.push(trimmed)
     if (state.coreLogs.length > 300) state.coreLogs.shift()
@@ -2066,11 +2067,15 @@ async function startDesktopClient(options = {}) {
       case 'get_runtime_state':
         return {
           mode: 'Sidecar',
-          service: 'running',
+          service: 'unavailable',
+          serviceUnavailableReason: 'standalone_sidecar_only',
+          pendingAction: null,
           isAdmin: false,
           sidecarAllowed: true,
-          serviceUsable: true,
+          opInFlight: false,
+          serviceUsable: false,
           tunCapable: false,
+          serviceNeedsAttention: false,
         }
       case 'get_pending_failures':
       case 'list_local_backup':
@@ -2812,6 +2817,7 @@ async function startDesktopClient(options = {}) {
       profilePublisher.verifyBaseline(baseline),
     getReferencedCandidateFiles: () =>
       profilePublisher.getReferencedCandidateFiles(),
+    getPublishStatus: () => profilePublisher.getPublishStatus(),
     onPublishExits: async ({
       baseline,
       refs,

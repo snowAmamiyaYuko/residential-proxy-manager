@@ -21,6 +21,7 @@ export interface LastScreenSummary {
   taskId?: string | null
   reportRound?: string | null
   lastAt: number
+  lastSuccessAt?: number | null
   status?: string
   total?: number
   passed: number
@@ -29,6 +30,13 @@ export interface LastScreenSummary {
   publishSkipped?: string | null
   passedIds?: string[]
   passedKeys?: string[]
+  downloadFailed?: boolean
+  downloadError?: string
+  error?: string
+  lastPassedRound?: string | null
+  lastPassedAt?: number | null
+  lastPassedCount?: number
+  lastPassedKeys?: string[]
 }
 
 export type TaskRoundSource =
@@ -88,6 +96,12 @@ export interface Archive {
   progress?: { done: number; total: number; active: string[] }
   checkedAt?: number
   latestRound?: string
+  /** Most recent report round with > 0 passed records (same as `latestRound`). */
+  latestPassedRound?: string
+  /** Which round's passed set is currently displayed in the history view. */
+  displayRound?: string
+  /** True when the latest screening task produced 0 passes / failed / cancelled and UI falls back to displaying an older passed round. */
+  showingHistoricalFallback?: boolean
   latestTaskRound?: string
   latestTaskRoundUnreadable?: boolean
   taskRoundSource?: TaskRoundSource
@@ -252,6 +266,7 @@ export function findDiscoveredLine(
   next: Archive,
 ): LineRecord | undefined {
   if (!previous) return undefined
+  if (next.showingHistoricalFallback) return undefined
   const prior = new Map(previous.lines.map((line) => [line.key, line.measured]))
   let best: LineRecord | undefined
   for (const line of next.lines) {
@@ -388,10 +403,16 @@ function parseLastScreenSummary(text: string): LastScreenSummary | undefined {
   const passedKeys = Array.isArray(raw.passedKeys)
     ? raw.passedKeys.filter((v: unknown): v is string => typeof v === 'string')
     : undefined
+  const lastPassedKeys = Array.isArray(raw.lastPassedKeys)
+    ? raw.lastPassedKeys.filter((v: unknown): v is string => typeof v === 'string')
+    : undefined
   return {
     taskId: typeof raw.taskId === 'string' ? raw.taskId : null,
     reportRound: typeof raw.reportRound === 'string' ? raw.reportRound : null,
     lastAt: Number(raw.lastAt),
+    ...(Number.isFinite(raw.lastSuccessAt)
+      ? { lastSuccessAt: Number(raw.lastSuccessAt) }
+      : {}),
     status: typeof raw.status === 'string' ? raw.status : undefined,
     total: Number.isFinite(raw.total) ? Number(raw.total) : undefined,
     passed: Number.isFinite(raw.passed) ? Number(raw.passed) : 0,
@@ -401,6 +422,23 @@ function parseLastScreenSummary(text: string): LastScreenSummary | undefined {
       typeof raw.publishSkipped === 'string' ? raw.publishSkipped : null,
     passedIds,
     passedKeys,
+    ...(typeof raw.downloadFailed === 'boolean'
+      ? { downloadFailed: raw.downloadFailed }
+      : {}),
+    ...(typeof raw.downloadError === 'string' && raw.downloadError
+      ? { downloadError: raw.downloadError }
+      : {}),
+    ...(typeof raw.error === 'string' && raw.error ? { error: raw.error } : {}),
+    ...(typeof raw.lastPassedRound === 'string' && raw.lastPassedRound
+      ? { lastPassedRound: raw.lastPassedRound }
+      : {}),
+    ...(Number.isFinite(raw.lastPassedAt)
+      ? { lastPassedAt: Number(raw.lastPassedAt) }
+      : {}),
+    ...(Number.isFinite(raw.lastPassedCount)
+      ? { lastPassedCount: Number(raw.lastPassedCount) }
+      : {}),
+    ...(lastPassedKeys ? { lastPassedKeys } : {}),
   }
 }
 
@@ -951,6 +989,21 @@ export async function loadArchive(
     (a, b) =>
       (a.risk ?? 101) - (b.risk ?? 101) || (b.speed ?? 0) - (a.speed ?? 0),
   )
+  const latestPassedRound = latestRound
+  const latestTaskHadZeroPasses = Boolean(
+    lastScreen &&
+      (lastScreen.passed === 0 ||
+        lastScreen.status === 'zero_passed' ||
+        lastScreen.status === 'no_candidates' ||
+        lastScreen.status === 'failed' ||
+        lastScreen.status === 'cancelled'),
+  )
+  const showingHistoricalFallback = Boolean(
+    latestPassedRound &&
+      ((latestTaskRound && latestTaskRound !== latestPassedRound) ||
+        latestTaskHadZeroPasses),
+  )
+  const displayRound = latestPassedRound ?? latestTaskRound
   return {
     lines,
     ...patrol,
@@ -959,6 +1012,9 @@ export async function loadArchive(
     unreadable,
     unmatched: favorites.size - matched.size,
     latestRound,
+    ...(latestPassedRound ? { latestPassedRound } : {}),
+    ...(displayRound ? { displayRound } : {}),
+    ...(showingHistoricalFallback ? { showingHistoricalFallback: true } : {}),
     latestTaskRound,
     ...(latestTaskRoundUnreadable ? { latestTaskRoundUnreadable: true } : {}),
     taskRoundSource,

@@ -1827,6 +1827,7 @@ function createLineEngine({
   capturePublishBaseline,
   verifyPublishBaseline,
   getReferencedCandidateFiles,
+  getPublishStatus,
   onPublishExits,
   onAddFavoriteAtomic,
   onEnsureExitInProfile,
@@ -1862,8 +1863,18 @@ function createLineEngine({
     scheduler.seedLastSuccess('patrol', savedHistorySeed.history[0].at)
   }
   const savedLastScreen = readJsonSafe(lastScreenFile, null)
-  if (Number.isFinite(savedLastScreen?.lastAt)) {
-    scheduler.seedLastSuccess('screen', savedLastScreen.lastAt)
+  const savedScreenWasSuccess = Boolean(
+    savedLastScreen &&
+      savedLastScreen.status !== 'failed' &&
+      savedLastScreen.status !== 'cancelled',
+  )
+  const seedScreenSuccessAt = Number.isFinite(savedLastScreen?.lastSuccessAt)
+    ? Number(savedLastScreen.lastSuccessAt)
+    : savedScreenWasSuccess && Number.isFinite(savedLastScreen?.lastAt)
+      ? Number(savedLastScreen.lastAt)
+      : null
+  if (Number.isFinite(seedScreenSuccessAt)) {
+    scheduler.seedLastSuccess('screen', seedScreenSuccessAt)
   }
   let disposed = false
 
@@ -1888,21 +1899,91 @@ function createLineEngine({
     lastIssue: '',
   }
   const savedLastScreenInit = savedLastScreen
+  const initScreenSched = scheduler.getTask('screen')
+  const initLastFailedOrCancelled =
+    initScreenSched.lastOutcome === 'failed' ||
+    initScreenSched.lastOutcome === 'cancelled' ||
+    savedLastScreenInit?.status === 'failed' ||
+    savedLastScreenInit?.status === 'cancelled'
+  const initLastPassedRound =
+    typeof savedLastScreenInit?.lastPassedRound === 'string' &&
+    savedLastScreenInit.lastPassedRound
+      ? savedLastScreenInit.lastPassedRound
+      : savedScreenWasSuccess &&
+          Number(savedLastScreenInit?.passed || 0) > 0 &&
+          typeof savedLastScreenInit?.reportRound === 'string'
+        ? savedLastScreenInit.reportRound
+        : null
+  const initLastPassedAt = Number.isFinite(savedLastScreenInit?.lastPassedAt)
+    ? Number(savedLastScreenInit.lastPassedAt)
+    : initLastPassedRound && Number.isFinite(savedLastScreenInit?.lastAt)
+      ? Number(savedLastScreenInit.lastAt)
+      : null
+  const initLastPassedCount = Number.isFinite(
+    savedLastScreenInit?.lastPassedCount,
+  )
+    ? Number(savedLastScreenInit.lastPassedCount)
+    : initLastPassedRound
+      ? Number(savedLastScreenInit?.passed || 0)
+      : 0
+  const initLastPassedKeys = Array.isArray(savedLastScreenInit?.lastPassedKeys)
+    ? savedLastScreenInit.lastPassedKeys
+    : initLastPassedRound && Array.isArray(savedLastScreenInit?.passedKeys)
+      ? savedLastScreenInit.passedKeys
+      : []
+
   let screenState = {
     running: false,
     stage: 'idle',
     cancellable: true,
     done: 0,
     total: 0,
-    passed: Number(savedLastScreenInit?.passed || 0),
-    pruned: Number(savedLastScreenInit?.pruned || 0),
-    published: Number(savedLastScreenInit?.published || 0),
-    publishSkipped: savedLastScreenInit?.publishSkipped || null,
-    passedKeys: Array.isArray(savedLastScreenInit?.passedKeys)
-      ? savedLastScreenInit.passedKeys
-      : [],
-    lastAt: savedLastScreenInit?.lastAt || null,
-    lastError: '',
+    totalTested: initLastFailedOrCancelled
+      ? Number(savedLastScreenInit?.total || 0)
+      : Number(savedLastScreenInit?.total || 0),
+    passed: initLastFailedOrCancelled
+      ? 0
+      : Number(savedLastScreenInit?.passed || 0),
+    pruned: initLastFailedOrCancelled
+      ? 0
+      : Number(savedLastScreenInit?.pruned || 0),
+    published: initLastFailedOrCancelled
+      ? 0
+      : Number(savedLastScreenInit?.published || 0),
+    publishSkipped: initLastFailedOrCancelled
+      ? null
+      : savedLastScreenInit?.publishSkipped || null,
+    passedKeys:
+      !initLastFailedOrCancelled &&
+      Array.isArray(savedLastScreenInit?.passedKeys)
+        ? savedLastScreenInit.passedKeys
+        : [],
+    lastAt:
+      initScreenSched.lastFinishedAt ??
+      savedLastScreenInit?.lastAt ??
+      null,
+    lastStatus:
+      (initLastFailedOrCancelled &&
+      (initScreenSched.lastOutcome === 'failed' ||
+        initScreenSched.lastOutcome === 'cancelled')
+        ? initScreenSched.lastOutcome
+        : savedLastScreenInit?.status) || null,
+    lastReportRound: initLastFailedOrCancelled
+      ? null
+      : savedLastScreenInit?.reportRound || null,
+    downloadFailed: Boolean(savedLastScreenInit?.downloadFailed),
+    downloadError:
+      typeof savedLastScreenInit?.downloadError === 'string'
+        ? savedLastScreenInit.downloadError
+        : '',
+    lastPassedRound: initLastPassedRound,
+    lastPassedAt: initLastPassedAt,
+    lastPassedCount: initLastPassedCount,
+    lastPassedKeys: initLastPassedKeys,
+    lastError:
+      typeof savedLastScreenInit?.error === 'string'
+        ? savedLastScreenInit.error
+        : initScreenSched.lastError || '',
   }
 
   function writePatrolStatus(stage, completed = 0, total = 0, active = []) {
@@ -2552,17 +2633,20 @@ function createLineEngine({
     conditions = cond
     scheduler.onStart('screen', nowFn())
     screenState = {
+      ...screenState,
       running: true,
       stage: 'entry',
       cancellable: true,
       done: 0,
       total: 0,
+      totalTested: 0,
       passed: 0,
       pruned: 0,
       published: 0,
       publishSkipped: null,
       passedKeys: [],
-      lastAt: screenState.lastAt,
+      downloadFailed: false,
+      downloadError: '',
       lastError: '',
     }
     writeLog('INFO', 'Built-in VPN Gate fetch & screen started.')
@@ -2570,17 +2654,35 @@ function createLineEngine({
     const screenJob = (async () => {
       let entry
       let bench
+      let downloadFailed = false
+      let downloadError = ''
       try {
         if (typeof _screenRunner === 'function') {
           const custom = await _screenRunner({ fronts, cond, signal })
           signal.throwIfAborted()
           const finishedAt = nowFn()
-          screenState.passed = Number(custom?.passed || 0)
-          screenState.published = Number(custom?.published || 0)
-          screenState.passedKeys = Array.isArray(custom?.passedKeys)
+          const cPassed = Number(custom?.passed || 0)
+          const cPublished = Number(custom?.published || 0)
+          const cKeys = Array.isArray(custom?.passedKeys)
             ? custom.passedKeys
             : []
+          screenState.passed = cPassed
+          screenState.published = cPublished
+          screenState.passedKeys = cKeys
+          screenState.totalTested = Number(custom?.total ?? cPassed)
           screenState.lastAt = finishedAt
+          screenState.lastStatus =
+            custom?.status || (cPassed > 0 ? 'passed' : 'zero_passed')
+          screenState.downloadFailed = Boolean(custom?.downloadFailed)
+          screenState.downloadError = String(custom?.downloadError || '')
+          if (cPassed > 0) {
+            screenState.lastPassedAt = finishedAt
+            screenState.lastPassedCount = cPassed
+            screenState.lastPassedKeys = cKeys
+            if (typeof custom?.reportRound === 'string') {
+              screenState.lastPassedRound = custom.reportRound
+            }
+          }
           scheduler.onSucceeded('screen', getCurrentScreenIntervalMs(), finishedAt)
           return
         }
@@ -2599,6 +2701,8 @@ function createLineEngine({
           totalTested = Number.isFinite(probed?.total)
             ? probed.total
             : rows.length
+          downloadFailed = Boolean(probed?.downloadFailed)
+          downloadError = String(probed?.downloadError || '')
         } else {
           entry = await selectLiveEntry(fronts, signal)
           const profilesDir = path.join(engineDir, 'profiles')
@@ -2620,9 +2724,13 @@ function createLineEngine({
               )
             } catch (err) {
               if (signal.aborted) throw err
+              downloadFailed = true
+              downloadError = String(err?.message || err).slice(0, 200)
+              screenState.downloadFailed = true
+              screenState.downloadError = downloadError
               writeLog(
                 'WARN',
-                `VPN Gate fetch failed (retaining cached candidates): ${err.message}`,
+                `VPN Gate fetch failed (retaining cached candidates): ${downloadError}`,
               )
             }
           }
@@ -2727,20 +2835,33 @@ function createLineEngine({
         const savedReport =
           rows.length > 0 ? saveReportRound(engineDir, rows) : null
 
+        screenState.totalTested = totalTested
         screenState.passed = settled.freshPassedRows.length
         screenState.passedKeys = settled.passedKeys
         screenState.published = settled.published
         screenState.publishSkipped = settled.publishSkipped
         screenState.pruned = settled.pruned
+        screenState.downloadFailed = downloadFailed
+        screenState.downloadError = downloadError
 
         screenState.lastAt = nowFn()
+        screenState.lastStatus = settled.roundOutcome
+        screenState.lastReportRound = savedReport?.round || null
+        if (settled.freshPassedRows.length > 0) {
+          screenState.lastPassedRound =
+            savedReport?.round || screenState.lastPassedRound
+          screenState.lastPassedAt = screenState.lastAt
+          screenState.lastPassedCount = settled.freshPassedRows.length
+          screenState.lastPassedKeys = [...settled.passedKeys]
+        }
         atomicWrite(
           lastScreenFile,
           JSON.stringify({
-            version: 2,
+            version: 3,
             taskId: savedReport?.round || `task-${screenState.lastAt}`,
             reportRound: savedReport?.round || null,
             lastAt: screenState.lastAt,
+            lastSuccessAt: screenState.lastAt,
             status: settled.roundOutcome,
             total: totalTested,
             passed: settled.freshPassedRows.length,
@@ -2749,6 +2870,12 @@ function createLineEngine({
             publishSkipped: screenState.publishSkipped,
             passedIds: settled.passedIds,
             passedKeys: settled.passedKeys,
+            downloadFailed,
+            ...(downloadError ? { downloadError } : {}),
+            lastPassedRound: screenState.lastPassedRound,
+            lastPassedAt: screenState.lastPassedAt,
+            lastPassedCount: screenState.lastPassedCount,
+            lastPassedKeys: screenState.lastPassedKeys,
           }),
         )
         scheduler.onSucceeded(
@@ -2762,19 +2889,27 @@ function createLineEngine({
         )
       } catch (err) {
         const finishedAt = nowFn()
-        if (signal.aborted && !screenCommitLocked) {
-          screenState.passed = 0
-          screenState.published = 0
-          screenState.passedKeys = []
+        const isCancelled = Boolean(signal.aborted && !screenCommitLocked)
+        screenState.totalTested = 0
+        screenState.passed = 0
+        screenState.pruned = 0
+        screenState.published = 0
+        screenState.publishSkipped = null
+        screenState.passedKeys = []
+        screenState.lastAt = finishedAt
+        screenState.lastReportRound = null
+        screenState.downloadFailed = downloadFailed
+        screenState.downloadError = downloadError
+        if (isCancelled) {
+          screenState.lastStatus = 'cancelled'
+          screenState.lastError = ''
           scheduler.onCancelled(
             'screen',
             getCurrentScreenIntervalMs(),
             finishedAt,
           )
         } else {
-          screenState.passed = 0
-          screenState.published = 0
-          screenState.passedKeys = []
+          screenState.lastStatus = 'failed'
           screenState.lastError = err?.message || String(err)
           scheduler.onFailed(
             'screen',
@@ -2784,6 +2919,45 @@ function createLineEngine({
           )
           writeLog('ERROR', `Built-in screen failed: ${screenState.lastError}`)
         }
+        // D3 + C2 memo: Persist attempt outcome (`cancelled` / `failed`) while
+        // preserving `lastPassedRound` / `lastPassedAt` / `lastPassedCount` so
+        // restart never reverts counts to an older successful round.
+        try {
+          const prevSummary = readJsonSafe(lastScreenFile, null)
+          const prevSuccessAt = Number.isFinite(prevSummary?.lastSuccessAt)
+            ? Number(prevSummary.lastSuccessAt)
+            : prevSummary &&
+                prevSummary.status !== 'failed' &&
+                prevSummary.status !== 'cancelled' &&
+                Number.isFinite(prevSummary.lastAt)
+              ? Number(prevSummary.lastAt)
+              : null
+          atomicWrite(
+            lastScreenFile,
+            JSON.stringify({
+              version: 3,
+              taskId: `${isCancelled ? 'cancelled' : 'failed'}-${finishedAt}`,
+              reportRound: null,
+              lastAt: finishedAt,
+              ...(prevSuccessAt !== null ? { lastSuccessAt: prevSuccessAt } : {}),
+              status: isCancelled ? 'cancelled' : 'failed',
+              total: 0,
+              passed: 0,
+              pruned: 0,
+              published: 0,
+              publishSkipped: null,
+              passedIds: [],
+              passedKeys: [],
+              downloadFailed,
+              ...(downloadError ? { downloadError } : {}),
+              ...(screenState.lastError ? { error: screenState.lastError } : {}),
+              lastPassedRound: screenState.lastPassedRound,
+              lastPassedAt: screenState.lastPassedAt,
+              lastPassedCount: screenState.lastPassedCount,
+              lastPassedKeys: screenState.lastPassedKeys,
+            }),
+          )
+        } catch {}
       } finally {
         try {
           await bench?.dispose()
@@ -3147,8 +3321,11 @@ function createLineEngine({
       path.join(engineDir, 'profiles'),
     ).length
     const frozenCount = readActiveCooldowns(engineDir).size
+    const overlayStatus =
+      typeof getPublishStatus === 'function' ? getPublishStatus() : null
     return {
       engineDir,
+      ...(overlayStatus ? { overlay: overlayStatus } : {}),
       patrol: {
         ...patrolState,
         lastAt: latestPatrolAt,
@@ -3161,10 +3338,10 @@ function createLineEngine({
       },
       screen: {
         ...screenState,
-        lastAttemptAt: screenSched.lastAttemptAt,
-        lastFinishedAt: screenSched.lastFinishedAt,
-        lastSuccessAt: screenSched.lastSuccessAt ?? screenState.lastAt,
-        lastOutcome: screenSched.lastOutcome,
+        lastAttemptAt: screenSched.lastAttemptAt ?? screenState.lastAt,
+        lastFinishedAt: screenSched.lastFinishedAt ?? screenState.lastAt,
+        lastSuccessAt: screenSched.lastSuccessAt ?? screenState.lastPassedAt,
+        lastOutcome: screenSched.lastOutcome ?? screenState.lastStatus,
         consecutiveFailures: screenSched.consecutiveFailures,
         nextAutoRunAt: screenSched.nextAutoRunAt,
       },
