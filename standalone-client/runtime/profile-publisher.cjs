@@ -487,6 +487,7 @@ function createProfilePublisher({
   getActiveChainNodeNames,
   getExcludedFavoriteKeys,
   getExcludedIdentities,
+  getPendingProtectedFavoriteKeys,
   resolveRefIdentity,
   reloadCoreConfig,
   beforeProfileWrite,
@@ -576,6 +577,22 @@ function createProfilePublisher({
     const retiredDir = path.join(engineDir, 'retired-favorites')
     if (!fs.existsSync(retiredDir)) return
     const referenced = getReferencedFavoriteKeys()
+    if (typeof getPendingProtectedFavoriteKeys === 'function') {
+      try {
+        const pendingGuard = getPendingProtectedFavoriteKeys()
+        if (pendingGuard?.deferGc) {
+          return
+        }
+        for (const k of pendingGuard?.keys || []) {
+          if (typeof k === 'string' && k) {
+            referenced.add(path.basename(k))
+          }
+        }
+      } catch {
+        // Fail closed: cannot reliably inspect pending commits -> defer GC.
+        return
+      }
+    }
     try {
       for (const file of fs.readdirSync(retiredDir)) {
         if (!file.endsWith('.json')) continue
@@ -1689,8 +1706,11 @@ function createProfilePublisher({
   /**
    * Re-composes and re-commits existing overlay refs against an updated base
    * profile YAML through the exact same single commit point (N2).
+   * Always runs `beforeProfileWrite(uid)` inside the serial queue FIRST so a
+   * previously committed-but-unacknowledged pending transaction is adopted
+   * before checking `existingRefs` or `isUpToDate`.
    */
-  async function reconcileStaleBaseline({ targetUid } = {}) {
+  async function reconcileStaleBaseline({ targetUid, isUpToDate } = {}) {
     return runSerialized(async () => {
       const uid = targetUid || getCurrentUid()
       if (!uid) return { ok: false, skipped: 'no_active_profile' }
@@ -1709,6 +1729,12 @@ function createProfilePublisher({
         return { ok: false, skipped: 'base_profile_missing' }
       }
       const currentFingerprint = sha256Text(currentBaseYaml)
+      if (
+        typeof isUpToDate === 'function' &&
+        isUpToDate(uid, currentFingerprint)
+      ) {
+        return { ok: true, skipped: 'up_to_date', published: existingRefs.length }
+      }
       return commitOverlayUnlocked({
         targetUid: uid,
         currentFingerprint,
@@ -1727,6 +1753,7 @@ function createProfilePublisher({
     getOverlayExitsForProfile,
     getReferencedCandidateFiles,
     getReferencedFavoriteKeys,
+    gcRetiredFavorites,
     isAutoPublishPaused: (uid) => getPauseState(uid),
     getProfileEntry: (uid) => {
       const entry = manifest.byProfile?.[uid]
@@ -1747,6 +1774,7 @@ function createProfilePublisher({
       if (clearPaused) {
         pausedByProfile.delete(uid)
       }
+      gcRetiredFavorites()
     },
     markStateUncertain,
     clearProfileUncertain,

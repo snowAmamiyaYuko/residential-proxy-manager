@@ -882,6 +882,319 @@ async function testN2ContinuousBaselineRefreshAndProviderAliases() {
   }
 }
 
+async function testN2Round26ProviderOmittedGroupsAndReactivateDrift() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-n2-r26-'))
+  try {
+    const appHome = path.join(tmp, 'appdata')
+    const engineDir = path.join(appHome, 'line-engine')
+    const overlayDir = path.join(engineDir, 'runtime-overlay')
+    fs.mkdirSync(path.join(appHome, 'providers'), { recursive: true })
+    fs.writeFileSync(
+      path.join(appHome, 'providers', 'pool.yaml'),
+      `proxies:\n  - name: HK-01\n    type: http\n    server: 198.51.100.1\n    port: 443\n`,
+      'utf8',
+    )
+
+    const providerShapes = [
+      {
+        uid: 'f_omit',
+        name: 'FileOmitGroups',
+        file: 'f_omit.yaml',
+        yaml: `proxy-providers:\n  pool:\n    type: file\n    path: providers/pool.yaml\nrules:\n  - MATCH,DIRECT\n`,
+        expectProxies: ['DIRECT', 'Tokyo'],
+      },
+      {
+        uid: 'f_empty',
+        name: 'FileEmptyGroups',
+        file: 'f_empty.yaml',
+        yaml: `proxy-providers:\n  pool:\n    type: file\n    path: providers/pool.yaml\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n`,
+        expectProxies: ['DIRECT', 'Tokyo'],
+      },
+      {
+        uid: 'i_omit',
+        name: 'InlineOmitGroups',
+        file: 'i_omit.yaml',
+        yaml: `proxy-providers:\n  pool:\n    type: inline\n    payload:\n      - name: HK-01\n        type: http\n        server: 198.51.100.1\n        port: 443\nrules:\n  - MATCH,DIRECT\n`,
+        expectProxies: ['DIRECT', 'Tokyo'],
+      },
+      {
+        uid: 'i_empty_plus_static',
+        name: 'InlineEmptyPlusStatic',
+        file: 'i_empty_plus_static.yaml',
+        yaml: `proxies:\n  - name: SG-01\n    type: http\n    server: 198.51.100.2\n    port: 443\nproxy-providers:\n  pool:\n    type: inline\n    payload:\n      - name: HK-01\n        type: http\n        server: 198.51.100.1\n        port: 443\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n`,
+        expectProxies: ['DIRECT', 'SG-01', 'Tokyo'],
+      },
+    ]
+
+    writeSyntheticAppHome(appHome, {
+      current: 'f_omit',
+      profiles: providerShapes,
+    })
+    const fav = writeSyntheticCandidate(engineDir, {
+      label: 'Tokyo',
+      server: '192.0.2.10',
+      port: 1194,
+    })
+    const parent = createSimulatedRustParent({ appHome, overlayDir })
+    const host = await createNativeEngineHost({
+      appHome,
+      engineDir,
+      mihomoBin: 'mihomo',
+      sendParentMessage: parent.send,
+      autoSchedule: false,
+      bindHttp: false,
+    })
+    parent.setHost(host)
+
+    // 1. N2-1: Omitted proxy-groups AND proxy-groups: [] across File & Inline providers
+    for (const shape of providerShapes) {
+      writeSyntheticAppHome(appHome, {
+        current: shape.uid,
+        profiles: providerShapes,
+      })
+      const res = await host.lineEngine.toggleFavorite({
+        key: fav.key,
+        label: 'Tokyo',
+        favorite: true,
+      })
+      assert.equal(res.synced, true, `Failed syncing ${shape.uid}: ${JSON.stringify(res)}`)
+      const live = JSON.parse(fs.readFileSync(path.join(overlayDir, `${shape.uid}.json`), 'utf8'))
+      assert.equal(live.createdGroups.length, 1)
+      assert.equal(live.createdGroups[0].name, 'Proxies')
+      assert.deepEqual(live.createdGroups[0].proxies, shape.expectProxies)
+      assert.deepEqual(live.createdGroups[0].use, ['pool'])
+      assert.equal(
+        live.createdGroups[0].proxies.some((m) => m.startsWith('A | ')),
+        false,
+        `${shape.uid} must not emit synthetic provider alias`,
+      )
+      assert.equal(live.catchAllRule, 'MATCH,Proxies')
+    }
+    await host.gracefulShutdown({ timeoutMs: 2000 })
+
+    // 2. N2-2a: Switch U -> V, update inactive U to Alpha, switch back to U -> recomposes U, 0 reloads for V
+    const directYaml = `proxies:\n  - name: HK-01\n    type: http\n    server: 198.51.100.1\n    port: 443\nrules:\n  - MATCH,DIRECT\n`
+    const alphaYaml = `proxies:\n  - name: HK-01\n    type: http\n    server: 198.51.100.1\n    port: 443\nproxy-groups:\n  - name: Alpha\n    type: select\n    proxies:\n      - HK-01\nrules:\n  - MATCH,Alpha\n`
+    const vYaml = `proxies:\n  - name: FrontV\n    type: http\n    server: 198.51.100.2\n    port: 443\nproxy-groups:\n  - name: Proxies\n    type: select\n    proxies:\n      - FrontV\nrules:\n  - MATCH,Proxies\n`
+
+    {
+      const home2 = path.join(tmp, 'reactivate')
+      const eng2 = path.join(home2, 'line-engine')
+      const ov2 = path.join(eng2, 'runtime-overlay')
+      writeSyntheticAppHome(home2, {
+        current: 'U',
+        profiles: [
+          { uid: 'U', name: 'U', file: 'u.yaml', yaml: directYaml },
+          { uid: 'V', name: 'V', file: 'v.yaml', yaml: vYaml },
+        ],
+      })
+      const f2 = writeSyntheticCandidate(eng2, {
+        label: 'Tokyo',
+        server: '192.0.2.10',
+        port: 1194,
+      })
+      const p2 = createSimulatedRustParent({ appHome: home2, overlayDir: ov2 })
+      const h2 = await createNativeEngineHost({
+        appHome: home2,
+        engineDir: eng2,
+        mihomoBin: 'mihomo',
+        sendParentMessage: p2.send,
+        autoSchedule: false,
+        bindHttp: false,
+      })
+      p2.setHost(h2)
+      assert.equal(
+        (await h2.lineEngine.toggleFavorite({ key: f2.key, label: 'Tokyo', favorite: true })).synced,
+        true,
+      )
+
+      // Switch to V, update inactive U.yaml to Alpha, then switch back to U and notify
+      writeSyntheticAppHome(home2, {
+        current: 'V',
+        profiles: [
+          { uid: 'U', name: 'U', file: 'u.yaml', yaml: alphaYaml },
+          { uid: 'V', name: 'V', file: 'v.yaml', yaml: vYaml },
+        ],
+      })
+      const vReloadsBefore = p2.events.filter((e) => e.type === 'reload-request' && e.uid === 'V').length
+      writeSyntheticAppHome(home2, {
+        current: 'U',
+        profiles: [
+          { uid: 'U', name: 'U', file: 'u.yaml', yaml: alphaYaml },
+          { uid: 'V', name: 'V', file: 'v.yaml', yaml: vYaml },
+        ],
+      })
+      const recRes = await h2.reconcileStaleBaseline('U')
+      assert.equal(recRes.ok, true)
+      const liveU = JSON.parse(fs.readFileSync(path.join(ov2, 'U.json'), 'utf8'))
+      assert.equal(liveU.revision, 2)
+      assert.equal(liveU.targetGroup, 'Alpha')
+      assert.equal(liveU.catchAllRule, null)
+      assert.deepEqual(liveU.groupAppends, [{ name: 'Alpha', add: ['Tokyo'] }])
+      const vReloadsAfter = p2.events.filter((e) => e.type === 'reload-request' && e.uid === 'V').length
+      assert.equal(vReloadsAfter, vReloadsBefore, 'V must not receive extra reload')
+      await h2.gracefulShutdown({ timeoutMs: 2000 })
+    }
+
+    // 3. N2-2b: Startup with pending V AND drifted active U -> baselineDriftedUid === 'U' (NOT 'V'!)
+    {
+      const home3 = path.join(tmp, 'pending-v-drifted-u')
+      const eng3 = path.join(home3, 'line-engine')
+      const ov3 = path.join(eng3, 'runtime-overlay')
+      writeSyntheticAppHome(home3, {
+        current: 'U',
+        profiles: [
+          { uid: 'U', name: 'U', file: 'u.yaml', yaml: directYaml },
+          { uid: 'V', name: 'V', file: 'v.yaml', yaml: vYaml },
+        ],
+      })
+      const f3 = writeSyntheticCandidate(eng3, {
+        label: 'Tokyo',
+        server: '192.0.2.10',
+        port: 1194,
+      })
+      let dropVOnce = true
+      const p3 = createSimulatedRustParent({
+        appHome: home3,
+        overlayDir: ov3,
+        onReload: async (msg) => {
+          if (msg.uid === 'V' && dropVOnce) {
+            dropVOnce = false
+            return 'COMMIT_THEN_DROP'
+          }
+          return null
+        },
+      })
+      const h3 = await createNativeEngineHost({
+        appHome: home3,
+        engineDir: eng3,
+        mihomoBin: 'mihomo',
+        sendParentMessage: p3.send,
+        autoSchedule: false,
+        bindHttp: false,
+        reloadTimeoutMs: 180,
+      })
+      p3.setHost(h3)
+      assert.equal(
+        (await h3.lineEngine.toggleFavorite({ key: f3.key, label: 'Tokyo', favorite: true })).synced,
+        true,
+      )
+      // Switch to V and create pending-commits/V.json via COMMIT_THEN_DROP
+      writeSyntheticAppHome(home3, {
+        current: 'V',
+        profiles: [
+          { uid: 'U', name: 'U', file: 'u.yaml', yaml: directYaml },
+          { uid: 'V', name: 'V', file: 'v.yaml', yaml: vYaml },
+        ],
+      })
+      assert.equal(
+        (await h3.lineEngine.toggleFavorite({ key: f3.key, label: 'Tokyo', favorite: true })).synced,
+        false,
+      )
+      await h3.gracefulShutdown({ timeoutMs: 2000 })
+
+      // Now switch active back to U AND update U.yaml to Alpha before restart
+      writeSyntheticAppHome(home3, {
+        current: 'U',
+        profiles: [
+          { uid: 'U', name: 'U', file: 'u.yaml', yaml: alphaYaml },
+          { uid: 'V', name: 'V', file: 'v.yaml', yaml: vYaml },
+        ],
+      })
+      const p3b = createSimulatedRustParent({ appHome: home3, overlayDir: ov3 })
+      const h3b = await createNativeEngineHost({
+        appHome: home3,
+        engineDir: eng3,
+        mihomoBin: 'mihomo',
+        sendParentMessage: p3b.send,
+        autoSchedule: false,
+        bindHttp: false,
+      })
+      p3b.setHost(h3b)
+      assert.equal(h3b.startupReconciliation.action, 'adopted_committed')
+      assert.equal(h3b.startupReconciliation.uid, 'V')
+      assert.equal(h3b.startupReconciliation.baselineDrifted, true)
+      assert.equal(h3b.startupReconciliation.baselineDriftedUid, 'U')
+
+      const uRec = await h3b.reconcileStaleBaseline(h3b.startupReconciliation.baselineDriftedUid)
+      assert.equal(uRec.ok, true)
+      const liveU3 = JSON.parse(fs.readFileSync(path.join(ov3, 'U.json'), 'utf8'))
+      assert.equal(liveU3.targetGroup, 'Alpha')
+      assert.equal(liveU3.catchAllRule, null)
+      assert.equal(
+        p3b.events.some((e) => e.type === 'reload-request' && e.uid === 'V'),
+        false,
+        'V must not receive extra reload when recomposing drifted U',
+      )
+      await h3b.gracefulShutdown({ timeoutMs: 2000 })
+    }
+
+    // 4. N2-2c: First add Tokyo on U -> COMMIT_THEN_DROP (manifest still empty!), then update U to Alpha
+    //    and invoke reconcileStaleBaseline('U') -> MUST adopt v1 first and recompose v2 Alpha!
+    {
+      const home4 = path.join(tmp, 'first-add-drop-then-update')
+      const eng4 = path.join(home4, 'line-engine')
+      const ov4 = path.join(eng4, 'runtime-overlay')
+      writeSyntheticAppHome(home4, {
+        current: 'U',
+        profiles: [{ uid: 'U', name: 'U', file: 'u.yaml', yaml: directYaml }],
+      })
+      const f4 = writeSyntheticCandidate(eng4, {
+        label: 'Tokyo',
+        server: '192.0.2.10',
+        port: 1194,
+      })
+      let dropFirst = true
+      const p4 = createSimulatedRustParent({
+        appHome: home4,
+        overlayDir: ov4,
+        onReload: async () => {
+          if (dropFirst) {
+            dropFirst = false
+            return 'COMMIT_THEN_DROP'
+          }
+          return null
+        },
+      })
+      const h4 = await createNativeEngineHost({
+        appHome: home4,
+        engineDir: eng4,
+        mihomoBin: 'mihomo',
+        sendParentMessage: p4.send,
+        autoSchedule: false,
+        bindHttp: false,
+        reloadTimeoutMs: 180,
+      })
+      p4.setHost(h4)
+      assert.equal(
+        (await h4.lineEngine.toggleFavorite({ key: f4.key, label: 'Tokyo', favorite: true })).synced,
+        false,
+      )
+      assert.equal(h4.profilePublisher.getRefsForProfile('U').length, 0)
+
+      // Immediately update U.yaml to Alpha and trigger profile-updated / reconcileStaleBaseline
+      fs.writeFileSync(path.join(home4, 'profiles', 'u.yaml'), alphaYaml, 'utf8')
+      const rec4 = await h4.reconcileStaleBaseline('U')
+      assert.equal(rec4.ok, true)
+      assert.equal(rec4.skipped, null)
+      assert.deepEqual(
+        h4.profilePublisher.getRefsForProfile('U').map((r) => r.name),
+        ['Tokyo'],
+      )
+      const liveU4 = JSON.parse(fs.readFileSync(path.join(ov4, 'U.json'), 'utf8'))
+      assert.equal(liveU4.revision, 2)
+      assert.equal(liveU4.targetGroup, 'Alpha')
+      assert.equal(liveU4.baseFingerprint, sha256(alphaYaml))
+      assert.equal(liveU4.catchAllRule, null)
+      await h4.gracefulShutdown({ timeoutMs: 2000 })
+    }
+
+    console.log('[PASS] N2d (Round 26) omitted proxy-groups File/Inline providers, reactivate drift, pending-V/drifted-U split, and post-drop immediate update verified.')
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+}
+
 async function testN3TransactionalCommitRollbackAndProfileSwitch() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-n3-'))
   try {
@@ -1652,6 +1965,203 @@ async function testN3ContinuousPostTimeoutMutationsAndCrossProfileIsolation() {
   }
 }
 
+/**
+ * N3c (Round 26): Shared favorite GC protection across profiles when U has an
+ * unacknowledged COMMIT_THEN_DROP pending commit and V unfavorites the SAME global favorite.
+ * Verifies BOTH normal-ack control and dropped-ack treatment via real loopback HTTP,
+ * plus fail-closed GC deferral on corrupt pending log and cleanup after final release.
+ */
+async function testN3Round26SharedFavoriteGcProtection() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-n3-r26-gc-'))
+  try {
+    const yamlU = `proxies:\n  - name: FrontU\n    type: http\n    server: 198.51.100.1\n    port: 443\nproxy-groups:\n  - name: Proxies\n    type: select\n    proxies:\n      - FrontU\nrules:\n  - MATCH,Proxies\n`
+    const yamlV = `proxies:\n  - name: FrontV\n    type: http\n    server: 198.51.100.2\n    port: 443\nproxy-groups:\n  - name: Proxies\n    type: select\n    proxies:\n      - FrontV\nrules:\n  - MATCH,Proxies\n`
+    const postFav = async (host, body) => {
+      const res = await fetch(`http://127.0.0.1:${host.port}/api/line-engine/favorite`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${host.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      })
+      assert.equal(res.status, 200)
+      return res.json()
+    }
+
+    for (const dropAck of [false, true]) {
+      const appHome = path.join(tmp, dropAck ? 'dropped-ack' : 'normal-ack')
+      const engineDir = path.join(appHome, 'line-engine')
+      const overlayDir = path.join(engineDir, 'runtime-overlay')
+      writeSyntheticAppHome(appHome, {
+        current: 'U',
+        profiles: [
+          { uid: 'U', name: 'ProfileU', file: 'u.yaml', yaml: yamlU },
+          { uid: 'V', name: 'ProfileV', file: 'v.yaml', yaml: yamlV },
+        ],
+      })
+      const tokyo = writeSyntheticCandidate(engineDir, {
+        label: 'Tokyo',
+        server: '192.0.2.10',
+        port: 1194,
+      })
+      const kyoto = writeSyntheticCandidate(engineDir, {
+        label: 'Kyoto',
+        server: '192.0.2.11',
+        port: 1194,
+      })
+      let dropOnce = dropAck
+      const parent = createSimulatedRustParent({
+        appHome,
+        overlayDir,
+        onReload: async (msg) => {
+          if (msg.uid === 'U' && dropOnce) {
+            dropOnce = false
+            return 'COMMIT_THEN_DROP'
+          }
+          return null
+        },
+      })
+      const host = await createNativeEngineHost({
+        appHome,
+        engineDir,
+        mihomoBin: 'mihomo',
+        sendParentMessage: parent.send,
+        autoSchedule: false,
+        bindHttp: true,
+        reloadTimeoutMs: 180,
+      })
+      parent.setHost(host)
+
+      // 1. Add Tokyo on U
+      const rU = await postFav(host, { key: tokyo.key, label: 'Tokyo', favorite: true })
+      assert.equal(rU.synced, !dropAck)
+
+      // 2. Switch to V and unfavorite the SAME global Tokyo
+      writeSyntheticAppHome(appHome, {
+        current: 'V',
+        profiles: [
+          { uid: 'U', name: 'ProfileU', file: 'u.yaml', yaml: yamlU },
+          { uid: 'V', name: 'ProfileV', file: 'v.yaml', yaml: yamlV },
+        ],
+      })
+      const rV = await postFav(host, { key: tokyo.key, label: 'Tokyo', favorite: false })
+      assert.equal(rV.ok, true)
+      assert.equal(
+        fs.existsSync(path.join(engineDir, 'favorites', `${tokyo.key}.json`)),
+        false,
+        'Global favorite flag must be removed on user unfavorite',
+      )
+      const retiredPath = path.join(engineDir, 'retired-favorites', `${tokyo.key}.json`)
+      assert.equal(
+        fs.existsSync(retiredPath),
+        true,
+        `retired-favorites backing file must survive V unfavorite (dropAck=${dropAck})`,
+      )
+      await host.gracefulShutdown({ timeoutMs: 2000 })
+
+      // 3. Switch back to U and restart, reporting Tokyo as active in Mihomo!
+      writeSyntheticAppHome(appHome, {
+        current: 'U',
+        profiles: [
+          { uid: 'U', name: 'ProfileU', file: 'u.yaml', yaml: yamlU },
+          { uid: 'V', name: 'ProfileV', file: 'v.yaml', yaml: yamlV },
+        ],
+      })
+      const parentRec = createSimulatedRustParent({ appHome, overlayDir })
+      parentRec.setActiveNames(['FrontU', 'Tokyo'])
+      const hostRec = await createNativeEngineHost({
+        appHome,
+        engineDir,
+        mihomoBin: 'mihomo',
+        sendParentMessage: parentRec.send,
+        autoSchedule: false,
+        bindHttp: true,
+      })
+      parentRec.setHost(hostRec)
+      assert.equal(
+        hostRec.startupReconciliation.action,
+        dropAck ? 'adopted_committed' : 'clean',
+      )
+      assert.deepEqual(
+        hostRec.profilePublisher.getRefsForProfile('U').map((r) => r.name),
+        ['Tokyo'],
+      )
+      assert.equal(
+        hostRec.profilePublisher.getOverlayExitsForProfile('U').some((n) => n.name === 'Tokyo'),
+        true,
+        'Tokyo backing node must remain resolvable after restart',
+      )
+
+      // 4. Adding Kyoto while Tokyo is protected active must succeed (v2 with both Tokyo & Kyoto)
+      const rKyoto = await postFav(hostRec, { key: kyoto.key, label: 'Kyoto', favorite: true })
+      assert.equal(rKyoto.synced, true)
+      assert.deepEqual(
+        hostRec.profilePublisher.getRefsForProfile('U').map((r) => r.name),
+        ['Tokyo', 'Kyoto'],
+      )
+      assert.equal(
+        JSON.parse(fs.readFileSync(path.join(overlayDir, 'U.json'), 'utf8')).revision,
+        2,
+      )
+
+      // 5. Once Tokyo is no longer active and retired cleanup runs, retired backing file IS freed!
+      parentRec.setActiveNames(['FrontU'])
+      const cleaned = await hostRec.profilePublisher.cleanupRetiredUnlocked('U')
+      assert.equal(cleaned.cleaned, 1)
+      assert.equal(
+        fs.existsSync(retiredPath),
+        false,
+        'retired-favorites file should be GCd once all manifest & pending refs are released',
+      )
+      await hostRec.gracefulShutdown({ timeoutMs: 2000 })
+    }
+
+    // 6. Corrupt pending commit -> GC fails closed (defers deletion instead of deleting retired files)
+    {
+      const appHome = path.join(tmp, 'corrupt-pending-defer-gc')
+      const engineDir = path.join(appHome, 'line-engine')
+      const overlayDir = path.join(engineDir, 'runtime-overlay')
+      writeSyntheticAppHome(appHome, {
+        current: 'V',
+        profiles: [{ uid: 'V', name: 'ProfileV', file: 'v.yaml', yaml: yamlV }],
+      })
+      const tokyo = writeSyntheticCandidate(engineDir, {
+        label: 'Tokyo',
+        server: '192.0.2.10',
+        port: 1194,
+      })
+      fs.mkdirSync(path.join(engineDir, 'retired-favorites'), { recursive: true })
+      const retiredPath = path.join(engineDir, 'retired-favorites', `${tokyo.key}.json`)
+      fs.writeFileSync(retiredPath, JSON.stringify(tokyo.node), 'utf8')
+      fs.mkdirSync(path.join(engineDir, 'pending-commits'), { recursive: true })
+      fs.writeFileSync(path.join(engineDir, 'pending-commits', 'U.json'), '{broken', 'utf8')
+
+      const parent = createSimulatedRustParent({ appHome, overlayDir })
+      const host = await createNativeEngineHost({
+        appHome,
+        engineDir,
+        mihomoBin: 'mihomo',
+        sendParentMessage: parent.send,
+        autoSchedule: false,
+        bindHttp: false,
+      })
+      parent.setHost(host)
+      host.profilePublisher.gcRetiredFavorites()
+      assert.equal(
+        fs.existsSync(retiredPath),
+        true,
+        'GC must defer deletion fail-closed when any pending commit is unreadable',
+      )
+      await host.gracefulShutdown({ timeoutMs: 2000 })
+    }
+
+    console.log('[PASS] N3c (Round 26) shared-favorite GC protection across pending U / unfavorite V, active restart publish, final release GC, and corrupt-pending deferral verified.')
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+}
+
 async function testN4OrderedBoundedShutdown() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-n4-'))
   try {
@@ -2083,8 +2593,10 @@ async function main() {
   await testN2RealSharedModulesAndProviders()
   await testN2FourSubscriptionShapesDeltaMatrix()
   await testN2ContinuousBaselineRefreshAndProviderAliases()
+  await testN2Round26ProviderOmittedGroupsAndReactivateDrift()
   await testN3TransactionalCommitRollbackAndProfileSwitch()
   await testN3ContinuousPostTimeoutMutationsAndCrossProfileIsolation()
+  await testN3Round26SharedFavoriteGcProtection()
   await testN4OrderedBoundedShutdown()
   await testIP1MixedFallbackClassification()
   console.log('[ALL PASS] Native host N1-N4 and IP1 regression suite completed cleanly.')

@@ -570,11 +570,8 @@ async function createNativeEngineHost({
       })
       providerNodes = loaded.providerNodes
       parsed = composerLib.expandProviderFrontNodes(parsed, providerNodes)
-      if (
-        Array.isArray(parsed['proxy-groups']) &&
-        Array.isArray(parsed.proxies)
-      ) {
-        const aliasesByProvider = new Map()
+      const aliasesByProvider = new Map()
+      if (Array.isArray(parsed.proxies)) {
         for (const proxy of parsed.proxies) {
           const m = /^A \| ([^|]+) \| /.exec(String(proxy?.name || ''))
           if (!m) continue
@@ -586,6 +583,8 @@ async function createNativeEngineHost({
           list.push(proxy.name)
           aliasesByProvider.set(provName, list)
         }
+      }
+      if (Array.isArray(parsed['proxy-groups'])) {
         for (const grp of parsed['proxy-groups']) {
           if (grp?.type !== 'select' || !Array.isArray(grp.use)) continue
           const additions = []
@@ -1064,6 +1063,7 @@ async function createNativeEngineHost({
           clearPendingCommit(safeUid, pending.opId)
           clearUncertainState(safeUid)
           profilePublisher?.clearProfileUncertain(safeUid)
+          profilePublisher?.gcRetiredFavorites()
         }
         logToParent(
           'INFO',
@@ -1119,11 +1119,54 @@ async function createNativeEngineHost({
     }
   }
 
+  /**
+   * N3 GC guard: protects every favorite `refKey` referenced in ANY profile's
+   * pending commit (`nextEntry` OR `prevEntry`) so deleting a shared favorite
+   * on profile V can never garbage-collect a `retired-favorites/` backing file
+   * still needed to reconcile profile U. Fails closed (`deferGc: true`) if any
+   * pending journal cannot be read cleanly.
+   */
+  function getPendingProtectedFavoriteKeys() {
+    const keys = new Set()
+    const filesToInspect = []
+    if (fs.existsSync(legacyPendingCommitPath)) {
+      filesToInspect.push(legacyPendingCommitPath)
+    }
+    try {
+      if (fs.existsSync(pendingCommitsDir)) {
+        for (const entry of fs.readdirSync(pendingCommitsDir, {
+          withFileTypes: true,
+        })) {
+          if (entry.isFile() && entry.name.endsWith('.json')) {
+            filesToInspect.push(path.join(pendingCommitsDir, entry.name))
+          }
+        }
+      }
+    } catch {
+      return { deferGc: true, keys: [] }
+    }
+    for (const filePath of filesToInspect) {
+      const res = readJsonStrict(filePath)
+      if (res.error || !res.data || typeof res.data !== 'object') {
+        return { deferGc: true, keys: [] }
+      }
+      for (const entry of [res.data.nextEntry, res.data.prevEntry]) {
+        for (const ref of entry?.refs || []) {
+          if (ref?.sourceKind === 'favorite' && typeof ref.refKey === 'string' && ref.refKey) {
+            keys.add(path.basename(ref.refKey))
+          }
+        }
+      }
+    }
+    return { deferGc: false, keys: [...keys] }
+  }
+
   profilePublisher = createProfilePublisher({
     engineDir: resolvedEngineDir,
     composerLib,
     getCurrentUid,
     readBaseProfileYaml,
+    getPendingProtectedFavoriteKeys,
     beforeProfileWrite: beforeProfileWriteGuard,
     writeManifestJson: (filePath, data, meta = {}) => {
       atomicWriteJson(filePath, data)
@@ -1312,8 +1355,14 @@ async function createNativeEngineHost({
       }
     }
 
+    const baselineDriftedUid = baselineDrifted ? currentUid : ''
     if (primaryResult && primaryResult.action !== 'clean') {
-      return { ...primaryResult, byProfile, baselineDrifted }
+      return {
+        ...primaryResult,
+        byProfile,
+        baselineDrifted,
+        baselineDriftedUid,
+      }
     }
     if (baselineDrifted) {
       return {
@@ -1321,37 +1370,35 @@ async function createNativeEngineHost({
         uid: currentUid,
         byProfile,
         baselineDrifted: true,
+        baselineDriftedUid,
       }
     }
-    return { action: 'clean', byProfile, baselineDrifted: false }
+    return {
+      action: 'clean',
+      byProfile,
+      baselineDrifted: false,
+      baselineDriftedUid: '',
+    }
   }
 
   async function reconcileStaleBaseline(uidOverride) {
     const targetUid = sanitizeUidForFilename(uidOverride || getCurrentUid())
     if (!targetUid) return { ok: false, skipped: 'no_active_profile' }
-    if (getCurrentUid() !== targetUid) {
-      return { ok: false, skipped: 'profile_switched' }
-    }
-    const entry = profilePublisher.getProfileEntry(targetUid)
-    if (!entry || !Array.isArray(entry.refs) || entry.refs.length === 0) {
-      return { ok: true, skipped: 'empty_refs' }
-    }
-    const rawBase = readBaseProfileYaml(targetUid)
-    if (!rawBase) return { ok: false, skipped: 'base_profile_missing' }
-    const actualFp = sha256Text(rawBase)
-    const livePath = path.join(overlayDir, `${targetUid}.json`)
-    const liveRes = readJsonStrict(livePath)
-    if (
-      liveRes.exists &&
-      !liveRes.error &&
-      liveRes.data &&
-      !liveRes.data.removed &&
-      liveRes.data.baseFingerprint === actualFp
-    ) {
-      return { ok: true, skipped: 'up_to_date' }
-    }
     try {
-      return await profilePublisher.reconcileStaleBaseline({ targetUid })
+      return await profilePublisher.reconcileStaleBaseline({
+        targetUid,
+        isUpToDate: (uid, actualFp) => {
+          const livePath = path.join(overlayDir, `${uid}.json`)
+          const liveRes = readJsonStrict(livePath)
+          return Boolean(
+            liveRes.exists &&
+              !liveRes.error &&
+              liveRes.data &&
+              !liveRes.data.removed &&
+              liveRes.data.baseFingerprint === actualFp,
+          )
+        },
+      })
     } catch (err) {
       logToParent(
         'WARN',
@@ -1722,8 +1769,10 @@ async function main() {
   process.stdout.write(
     JSON.stringify({ type: 'ready', port: host.port, token: host.token }) + '\n',
   )
-  if (host.startupReconciliation?.baselineDrifted) {
-    void host.reconcileStaleBaseline(host.startupReconciliation.uid)
+  if (host.startupReconciliation?.baselineDriftedUid) {
+    void host.reconcileStaleBaseline(
+      host.startupReconciliation.baselineDriftedUid,
+    )
   }
 }
 

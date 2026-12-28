@@ -246,14 +246,21 @@ async fn handle_success(current_value: Option<&String>) -> CmdResult<ValidationO
     // Runtime refresh and tray rebuilding happen after saved node selections are restored.
     profiles::activate_selected_nodes();
 
-    if let Err(e) = save_committed_profiles().await {
-        logging!(warn, Type::Cmd, "异步保存配置文件失败: {e:#}");
-    }
+    let save_ok = match save_committed_profiles().await {
+        Ok(()) => true,
+        Err(e) => {
+            logging!(warn, Type::Cmd, "异步保存配置文件失败: {e:#}");
+            false
+        }
+    };
 
-    if let Some(current) = current_value
-        && WindowManager::get_main_window().is_some()
-    {
-        handle::Handle::notify_profile_changed(current);
+    if let Some(current) = current_value {
+        if WindowManager::get_main_window().is_some() {
+            handle::Handle::notify_profile_changed(current);
+        }
+        if save_ok {
+            crate::feat::line_engine::notify_profile_updated(current.as_str()).await;
+        }
     }
 
     Ok(ValidationOutcome::Valid)
