@@ -637,6 +637,23 @@ pub(crate) async fn call(action: &str, payload: Option<Value>) -> Result<Value> 
     Ok(body)
 }
 
+pub(crate) async fn notify_profile_updated(uid: &str) {
+    if !is_safe_single_segment(uid) {
+        return;
+    }
+    let stdin = {
+        let guard = ENGINE.lock().await;
+        guard.as_ref().map(|proc| Arc::clone(&proc.stdin))
+    };
+    if let Some(stdin) = stdin {
+        write_stdin_json(
+            &stdin,
+            &json!({ "type": "profile-updated", "uid": uid }),
+        )
+        .await;
+    }
+}
+
 pub(crate) async fn shutdown() {
     let proc = ENGINE.lock().await.take();
     let Some(mut proc) = proc else {

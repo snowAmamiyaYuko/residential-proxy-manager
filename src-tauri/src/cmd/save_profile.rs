@@ -163,6 +163,10 @@ async fn handle_saved_profile_file(
     match CoreManager::global().update_config_forced().await {
         Ok(outcome) if outcome.is_valid() => {
             handle::Handle::refresh_clash();
+            let current_uid = Config::profiles().await.latest_arc().current.clone();
+            if let Some(uid) = current_uid.as_deref() {
+                crate::feat::line_engine::notify_profile_updated(uid).await;
+            }
             Ok(ValidationOutcome::Valid)
         }
         Ok(outcome) => {

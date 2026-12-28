@@ -17,6 +17,7 @@ use clash_verge_config_render::{
 };
 use parking_lot::Mutex;
 use serde_yaml_ng::Mapping;
+use sha2::{Digest as _, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::fs;
@@ -258,6 +259,8 @@ struct OverlayGroupAppend {
 struct RuntimeOverlayFile {
     #[serde(default)]
     removed: bool,
+    base_fingerprint: Option<std::string::String>,
+    expected_base_catch_all: Option<std::string::String>,
     target_group: Option<std::string::String>,
     #[serde(default)]
     proxies: Vec<serde_json::Value>,
@@ -266,6 +269,177 @@ struct RuntimeOverlayFile {
     #[serde(default)]
     group_appends: Vec<OverlayGroupAppend>,
     catch_all_rule: Option<std::string::String>,
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> std::string::String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = std::string::String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn compute_profile_base_fingerprint(
+    profiles: &IProfiles,
+    profile_uid: &str,
+) -> Option<std::string::String> {
+    if profile_uid.is_empty() {
+        return None;
+    }
+    let item = profiles.get_item(profile_uid).ok()?;
+    let file_name = item.file.as_deref().filter(|s| !s.is_empty())?;
+    let profiles_dir = dirs::app_profiles_dir().ok()?;
+    let raw_bytes = std::fs::read(profiles_dir.join(file_name)).ok()?;
+    Some(sha256_hex_bytes(&raw_bytes))
+}
+
+fn find_catch_all_rule_in_config(config: &Mapping) -> Option<std::string::String> {
+    let rules = config.get("rules")?.as_sequence()?;
+    rules.iter().find_map(|entry| {
+        entry
+            .as_str()
+            .filter(|rule| rule.trim_start().to_ascii_uppercase().starts_with("MATCH,"))
+            .map(|rule| rule.trim().to_owned())
+    })
+}
+
+fn collect_known_targets(config: &Mapping) -> HashSet<std::string::String> {
+    let mut known: HashSet<std::string::String> = [
+        "DIRECT",
+        "REJECT",
+        "REJECT-DROP",
+        "PASS",
+        "COMPATIBLE",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect();
+    if let Some(proxies) = config.get("proxies").and_then(serde_yaml_ng::Value::as_sequence) {
+        for node in proxies {
+            if let Some(name) = node.get("name").and_then(serde_yaml_ng::Value::as_str)
+                && !name.is_empty()
+            {
+                known.insert(name.to_owned());
+            }
+        }
+    }
+    if let Some(groups) = config
+        .get("proxy-groups")
+        .and_then(serde_yaml_ng::Value::as_sequence)
+    {
+        for grp in groups {
+            if let Some(name) = grp.get("name").and_then(serde_yaml_ng::Value::as_str)
+                && !name.is_empty()
+            {
+                known.insert(name.to_owned());
+            }
+        }
+    }
+    known
+}
+
+fn collect_known_providers(config: &Mapping) -> HashSet<std::string::String> {
+    let mut known = HashSet::new();
+    if let Some(providers) = config
+        .get("proxy-providers")
+        .and_then(serde_yaml_ng::Value::as_mapping)
+    {
+        for (k, _) in providers {
+            if let Some(name) = k.as_str()
+                && !name.is_empty()
+            {
+                known.insert(name.to_owned());
+            }
+        }
+    }
+    known
+}
+
+fn validate_created_group_members(
+    yaml_grp: &serde_yaml_ng::Value,
+    known_targets: &HashSet<std::string::String>,
+    known_providers: &HashSet<std::string::String>,
+) -> Result<()> {
+    let grp_name = yaml_grp
+        .get("name")
+        .and_then(serde_yaml_ng::Value::as_str)
+        .unwrap_or("<unnamed>");
+    if let Some(members) = yaml_grp
+        .get("proxies")
+        .and_then(serde_yaml_ng::Value::as_sequence)
+    {
+        for member in members {
+            let Some(m) = member.as_str() else {
+                continue;
+            };
+            if !known_targets.contains(m) {
+                anyhow::bail!(
+                    "overlay createdGroup \"{grp_name}\" references undefined member \"{m}\""
+                );
+            }
+        }
+    }
+    if let Some(uses) = yaml_grp
+        .get("use")
+        .and_then(serde_yaml_ng::Value::as_sequence)
+    {
+        for prov in uses {
+            let Some(p) = prov.as_str() else {
+                continue;
+            };
+            if !known_providers.contains(p) {
+                anyhow::bail!(
+                    "overlay createdGroup \"{grp_name}\" references undefined proxy-provider \"{p}\""
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_overlay_references(
+    config: &Mapping,
+    created_names: &HashSet<std::string::String>,
+    group_appends: &[OverlayGroupAppend],
+    catch_all_rule: Option<&str>,
+) -> Result<()> {
+    let known_targets = collect_known_targets(config);
+    let known_providers = collect_known_providers(config);
+    if !created_names.is_empty()
+        && let Some(groups) = config
+            .get("proxy-groups")
+            .and_then(serde_yaml_ng::Value::as_sequence)
+    {
+        for grp in groups {
+            if let Some(name) = grp.get("name").and_then(serde_yaml_ng::Value::as_str)
+                && created_names.contains(name)
+            {
+                validate_created_group_members(grp, &known_targets, &known_providers)?;
+            }
+        }
+    }
+    for append in group_appends {
+        for member in &append.add {
+            if !member.is_empty() && !known_targets.contains(member) {
+                anyhow::bail!(
+                    "overlay groupAppend \"{}\" references undefined member \"{member}\"",
+                    append.name
+                );
+            }
+        }
+    }
+    if let Some(rule) = catch_all_rule.filter(|s| !s.is_empty())
+        && let Some(policy) = rule.split(',').nth(1).map(str::trim)
+        && !policy.is_empty()
+        && !known_targets.contains(policy)
+    {
+        anyhow::bail!("overlay catchAllRule references undefined target \"{policy}\"");
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -434,7 +608,7 @@ fn apply_overlay_groups(
     created_groups: Vec<serde_json::Value>,
     group_appends: &[OverlayGroupAppend],
     added_names: &[std::string::String],
-) -> Result<()> {
+) -> Result<HashSet<std::string::String>> {
     let groups_seq = config
         .entry(serde_yaml_ng::Value::String("proxy-groups".to_owned()))
         .or_insert_with(|| serde_yaml_ng::Value::Sequence(Vec::new()));
@@ -479,20 +653,64 @@ fn apply_overlay_groups(
     {
         anyhow::bail!("overlay targetGroup \"{target_name}\" missing after apply");
     }
+    Ok(created_names)
+}
+
+fn verify_overlay_baseline_preconditions(
+    config: &Mapping,
+    overlay: &RuntimeOverlayFile,
+    actual_base_fp: Option<&str>,
+) -> Result<()> {
+    if let Some(wanted_fp) = overlay
+        .base_fingerprint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let actual_fp = actual_base_fp
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("missing current base profile fingerprint for overlay"))?;
+        if !actual_fp.eq_ignore_ascii_case(wanted_fp) {
+            anyhow::bail!(
+                "stale overlay baseFingerprint mismatch (overlay={wanted_fp}, actual={actual_fp})"
+            );
+        }
+    }
+    if let Some(expected_match) = overlay.expected_base_catch_all.as_deref() {
+        let current_match = find_catch_all_rule_in_config(config).unwrap_or_default();
+        if current_match != expected_match.trim() {
+            anyhow::bail!(
+                "stale overlay expectedBaseCatchAll mismatch (overlay=\"{}\", actual=\"{current_match}\")",
+                expected_match.trim()
+            );
+        }
+    }
     Ok(())
 }
 
-fn apply_overlay_delta_strict(config: &mut Mapping, overlay: RuntimeOverlayFile) -> Result<()> {
+fn apply_overlay_delta_strict(
+    config: &mut Mapping,
+    overlay: RuntimeOverlayFile,
+    actual_base_fp: Option<&str>,
+) -> Result<()> {
+    verify_overlay_baseline_preconditions(config, &overlay, actual_base_fp)?;
     let added_names = apply_overlay_proxies(config, overlay.proxies)?;
     if added_names.is_empty() {
         return Ok(());
     }
-    apply_overlay_groups(
+    let created_names = apply_overlay_groups(
         config,
         overlay.target_group.as_deref(),
         overlay.created_groups,
         &overlay.group_appends,
         &added_names,
+    )?;
+    validate_overlay_references(
+        config,
+        &created_names,
+        &overlay.group_appends,
+        overlay.catch_all_rule.as_deref(),
     )?;
     if let Some(rule) = overlay.catch_all_rule.as_deref().filter(|s| !s.is_empty()) {
         apply_overlay_rules_delta(config, rule)?;
@@ -500,12 +718,16 @@ fn apply_overlay_delta_strict(config: &mut Mapping, overlay: RuntimeOverlayFile)
     Ok(())
 }
 
-fn apply_line_engine_overlay(config: &mut Mapping, profile_uid: &str) -> Result<()> {
+fn apply_line_engine_overlay(
+    config: &mut Mapping,
+    profile_uid: &str,
+    actual_base_fp: Option<&str>,
+) -> Result<()> {
     let (Some(overlay), is_pending) = load_line_engine_overlay(profile_uid) else {
         return Ok(());
     };
     let mut staged = config.clone();
-    match apply_overlay_delta_strict(&mut staged, overlay) {
+    match apply_overlay_delta_strict(&mut staged, overlay, actual_base_fp) {
         Ok(()) => {
             *config = staged;
             Ok(())
@@ -515,7 +737,7 @@ fn apply_line_engine_overlay(config: &mut Mapping, profile_uid: &str) -> Result<
             clash_verge_logging::logging!(
                 warn,
                 clash_verge_logging::Type::Config,
-                "Skipped incompatible persisted line-engine overlay for {profile_uid}: {err:#}"
+                "Skipped stale/incompatible persisted line-engine overlay for {profile_uid}: {err:#}"
             );
             Ok(())
         }
@@ -527,6 +749,7 @@ pub async fn render_runtime_config(
     profiles: &IProfiles,
 ) -> Result<(Mapping, HashSet<String>, HashMap<String, ResultLog>, DnsOverrideState)> {
     let profile_uid = profiles.current.as_deref().unwrap_or_default();
+    let actual_base_fp = compute_profile_base_fingerprint(profiles, profile_uid);
     let settings = get_config_values(profile_uid).await;
     let profile = collect_profile_items(profiles).await?;
     let dns_override = DnsOverrideState::new(
@@ -548,7 +771,7 @@ pub async fn render_runtime_config(
         clash_verge_profile_script::execute,
     )
     .await;
-    apply_line_engine_overlay(&mut config, profile_uid)?;
+    apply_line_engine_overlay(&mut config, profile_uid, actual_base_fp.as_deref())?;
     if let Ok(item) = profiles.get_item(profile_uid) {
         proxy_chain::apply(&mut config, item);
     }
@@ -567,6 +790,8 @@ mod overlay_tests {
             &cand_alpha,
             r#"{
               "version": 1,
+              "baseFingerprint": "fp-alpha",
+              "expectedBaseCatchAll": "MATCH,Alpha",
               "targetGroup": "Alpha",
               "proxies": [
                 { "name": "HK-01", "type": "http", "server": "198.51.100.1", "port": 443 },
@@ -597,7 +822,7 @@ rules:
                 "u1".to_owned(),
                 PendingOverlayAction::Candidate(cand_alpha),
             );
-            apply_line_engine_overlay(&mut cfg_alpha, "u1")?;
+            apply_line_engine_overlay(&mut cfg_alpha, "u1", Some("fp-alpha"))?;
         }
         assert!(PENDING_OVERLAY.lock().is_none());
         let proxies = cfg_alpha
@@ -630,6 +855,8 @@ rules:
             &cand_direct,
             r#"{
               "version": 1,
+              "baseFingerprint": "fp-direct",
+              "expectedBaseCatchAll": "MATCH,DIRECT",
               "targetGroup": "Proxies",
               "proxies": [{ "name": "Tokyo", "type": "openvpn", "server": "192.0.2.10", "port": 1194, "proto": "udp" }],
               "createdGroups": [{ "name": "Proxies", "type": "select", "proxies": ["DIRECT", "HK-01", "Tokyo"] }],
@@ -653,7 +880,7 @@ rules:
                 "u2".to_owned(),
                 PendingOverlayAction::Candidate(cand_direct),
             );
-            apply_line_engine_overlay(&mut cfg_direct, "u2")?;
+            apply_line_engine_overlay(&mut cfg_direct, "u2", Some("fp-direct"))?;
         }
         let g2 = cfg_direct
             .get("proxy-groups")
@@ -672,12 +899,82 @@ rules:
         Ok(())
     }
 
+    fn assert_auto_url_test_create_group_case(tmp: &std::path::Path) -> Result<()> {
+        let cand_auto = tmp.join("u_auto.candidate.auto.json");
+        std::fs::write(
+            &cand_auto,
+            r#"{
+              "version": 1,
+              "baseFingerprint": "fp-auto",
+              "expectedBaseCatchAll": "MATCH,Auto",
+              "targetGroup": "Proxies",
+              "proxies": [{ "name": "Tokyo", "type": "openvpn", "server": "192.0.2.10", "port": 1194, "proto": "udp" }],
+              "createdGroups": [{ "name": "Proxies", "type": "select", "proxies": ["Auto", "HK-01", "Tokyo"] }],
+              "groupAppends": [],
+              "catchAllRule": "MATCH,Proxies"
+            }"#,
+        )?;
+        let mut cfg_auto: Mapping = serde_yaml_ng::from_str(
+            r"
+proxies:
+  - name: HK-01
+    type: http
+    server: 198.51.100.1
+    port: 443
+proxy-groups:
+  - name: Auto
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies: [HK-01]
+rules:
+  - MATCH,Auto
+",
+        )?;
+        {
+            let _guard = install_pending_overlay(
+                "u_auto".to_owned(),
+                PendingOverlayAction::Candidate(cand_auto),
+            );
+            apply_line_engine_overlay(&mut cfg_auto, "u_auto", Some("fp-auto"))?;
+        }
+        let groups = cfg_auto
+            .get("proxy-groups")
+            .and_then(serde_yaml_ng::Value::as_sequence)
+            .context("auto groups")?;
+        assert_eq!(groups.len(), 2);
+        let auto_members: Vec<&str> = groups[0]
+            .get("proxies")
+            .and_then(serde_yaml_ng::Value::as_sequence)
+            .context("auto members")?
+            .iter()
+            .filter_map(serde_yaml_ng::Value::as_str)
+            .collect();
+        assert_eq!(auto_members, vec!["HK-01"]);
+        let proxies_members: Vec<&str> = groups[1]
+            .get("proxies")
+            .and_then(serde_yaml_ng::Value::as_sequence)
+            .context("proxies members")?
+            .iter()
+            .filter_map(serde_yaml_ng::Value::as_str)
+            .collect();
+        assert_eq!(proxies_members, vec!["Auto", "HK-01", "Tokyo"]);
+        let rules = cfg_auto
+            .get("rules")
+            .and_then(serde_yaml_ng::Value::as_sequence)
+            .context("auto rules")?;
+        assert_eq!(rules[0].as_str(), Some("MATCH,Proxies"));
+        Ok(())
+    }
+
     fn assert_japan_fail_closed_and_tombstone_cases(tmp: &std::path::Path) -> Result<()> {
         let cand_japan = tmp.join("u3.candidate.japan.json");
         std::fs::write(
             &cand_japan,
             r#"{
               "version": 1,
+              "baseFingerprint": "fp-japan",
+              "expectedBaseCatchAll": "MATCH,DIRECT",
               "targetGroup": "Proxies",
               "proxies": [{ "name": "Tokyo", "type": "openvpn", "server": "192.0.2.10", "port": 1194, "proto": "udp" }],
               "createdGroups": [{ "name": "Proxies", "type": "select", "proxies": ["DIRECT", "HK-01", "Tokyo"] }],
@@ -705,7 +1002,7 @@ rules:
                 "u3".to_owned(),
                 PendingOverlayAction::Candidate(cand_japan),
             );
-            apply_line_engine_overlay(&mut cfg_japan, "u3")?;
+            apply_line_engine_overlay(&mut cfg_japan, "u3", Some("fp-japan"))?;
         }
         let g3 = cfg_japan
             .get("proxy-groups")
@@ -727,6 +1024,7 @@ rules:
             &cand_missing,
             r#"{
               "version": 1,
+              "baseFingerprint": "fp-japan",
               "targetGroup": "NonExistent",
               "proxies": [{ "name": "Osaka", "type": "openvpn", "server": "192.0.2.11", "port": 1194, "proto": "udp" }],
               "createdGroups": [],
@@ -740,7 +1038,7 @@ rules:
                 "u3".to_owned(),
                 PendingOverlayAction::Candidate(cand_missing),
             );
-            assert!(apply_line_engine_overlay(&mut cfg_fail, "u3").is_err());
+            assert!(apply_line_engine_overlay(&mut cfg_fail, "u3", Some("fp-japan")).is_err());
         }
         assert_eq!(cfg_fail, cfg_japan);
 
@@ -760,6 +1058,120 @@ rules:
         Ok(())
     }
 
+    fn assert_stale_baseline_and_provider_resolvability_cases(tmp: &std::path::Path) -> Result<()> {
+        // 1. Stale overlay (from old MATCH,DIRECT) vs updated subscription (Alpha + MATCH,Alpha):
+        //    - strict apply fails with mismatch;
+        //    - pending apply propagates error;
+        //    - passive load skips stale overlay without touching Alpha or MATCH,Alpha!
+        let stale_overlay: RuntimeOverlayFile = serde_json::from_str(
+            r#"{
+              "version": 1,
+              "baseFingerprint": "fp-old-direct",
+              "expectedBaseCatchAll": "MATCH,DIRECT",
+              "targetGroup": "Proxies",
+              "proxies": [{ "name": "Tokyo", "type": "openvpn", "server": "192.0.2.10", "port": 1194, "proto": "udp" }],
+              "createdGroups": [{ "name": "Proxies", "type": "select", "proxies": ["DIRECT", "HK-01", "Tokyo"] }],
+              "groupAppends": [],
+              "catchAllRule": "MATCH,Proxies"
+            }"#,
+        )?;
+        let mut cfg_updated: Mapping = serde_yaml_ng::from_str(
+            r"
+proxies:
+  - name: HK-01
+    type: http
+    server: 198.51.100.1
+    port: 443
+proxy-groups:
+  - name: Alpha
+    type: select
+    proxies: [HK-01]
+rules:
+  - MATCH,Alpha
+",
+        )?;
+        let snapshot_before = cfg_updated.clone();
+        assert!(apply_overlay_delta_strict(&mut cfg_updated, stale_overlay, Some("fp-new-alpha")).is_err());
+        assert_eq!(cfg_updated, snapshot_before);
+
+        // 2. Undefined provider alias (e.g. `A | pool | HK-01`) inside createdGroups -> rejected!
+        let bad_alias_cand = tmp.join("u_prov.candidate.bad.json");
+        std::fs::write(
+            &bad_alias_cand,
+            r#"{
+              "version": 1,
+              "baseFingerprint": "fp-prov",
+              "expectedBaseCatchAll": "MATCH,DIRECT",
+              "targetGroup": "Proxies",
+              "proxies": [{ "name": "Tokyo", "type": "openvpn", "server": "192.0.2.10", "port": 1194, "proto": "udp" }],
+              "createdGroups": [{ "name": "Proxies", "type": "select", "proxies": ["DIRECT", "A | pool | HK-01", "Tokyo"] }],
+              "groupAppends": [],
+              "catchAllRule": "MATCH,Proxies"
+            }"#,
+        )?;
+        let mut cfg_prov: Mapping = serde_yaml_ng::from_str(
+            r"
+proxy-providers:
+  pool:
+    type: file
+    path: providers/pool.yaml
+proxy-groups:
+  - name: Alpha
+    type: select
+    use: [pool]
+rules:
+  - MATCH,DIRECT
+",
+        )?;
+        let prov_before = cfg_prov.clone();
+        {
+            let _guard = install_pending_overlay(
+                "u_prov".to_owned(),
+                PendingOverlayAction::Candidate(bad_alias_cand),
+            );
+            assert!(apply_line_engine_overlay(&mut cfg_prov, "u_prov", Some("fp-prov")).is_err());
+        }
+        assert_eq!(cfg_prov, prov_before);
+
+        // 3. Valid provider-backed createdGroup using `use: [pool]` and concrete members -> succeeds!
+        let good_prov_cand = tmp.join("u_prov.candidate.good.json");
+        std::fs::write(
+            &good_prov_cand,
+            r#"{
+              "version": 1,
+              "baseFingerprint": "fp-prov",
+              "expectedBaseCatchAll": "MATCH,DIRECT",
+              "targetGroup": "Proxies",
+              "proxies": [{ "name": "Tokyo", "type": "openvpn", "server": "192.0.2.10", "port": 1194, "proto": "udp" }],
+              "createdGroups": [{ "name": "Proxies", "type": "select", "proxies": ["DIRECT", "Tokyo"], "use": ["pool"] }],
+              "groupAppends": [],
+              "catchAllRule": "MATCH,Proxies"
+            }"#,
+        )?;
+        {
+            let _guard = install_pending_overlay(
+                "u_prov".to_owned(),
+                PendingOverlayAction::Candidate(good_prov_cand),
+            );
+            apply_line_engine_overlay(&mut cfg_prov, "u_prov", Some("fp-prov"))?;
+        }
+        let groups = cfg_prov
+            .get("proxy-groups")
+            .and_then(serde_yaml_ng::Value::as_sequence)
+            .context("prov groups")?;
+        assert_eq!(groups.len(), 2);
+        assert_eq!(
+            groups[1].get("name").and_then(serde_yaml_ng::Value::as_str),
+            Some("Proxies")
+        );
+        let rules = cfg_prov
+            .get("rules")
+            .and_then(serde_yaml_ng::Value::as_sequence)
+            .context("prov rules")?;
+        assert_eq!(rules[0].as_str(), Some("MATCH,Proxies"));
+        Ok(())
+    }
+
     #[test]
     fn pending_overlay_handles_alpha_direct_auto_japan_and_missing_group_fail_closed() -> Result<()> {
         let tmp = std::env::temp_dir().join(format!("vfc-enhance-test-{}", nanoid::nanoid!()));
@@ -767,7 +1179,9 @@ rules:
         let res = (|| -> Result<()> {
             assert_alpha_dedup_case(&tmp)?;
             assert_direct_create_group_case(&tmp)?;
+            assert_auto_url_test_create_group_case(&tmp)?;
             assert_japan_fail_closed_and_tombstone_cases(&tmp)?;
+            assert_stale_baseline_and_provider_resolvability_cases(&tmp)?;
             Ok(())
         })();
         let _ = std::fs::remove_dir_all(&tmp);

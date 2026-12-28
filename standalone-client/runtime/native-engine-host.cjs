@@ -331,9 +331,19 @@ async function createNativeEngineHost({
   fs.mkdirSync(resolvedEngineDir, { recursive: true })
   const profilesDir = path.join(resolvedAppHome, 'profiles')
   const overlayDir = path.join(resolvedEngineDir, 'runtime-overlay')
-  const pendingCommitPath = path.join(resolvedEngineDir, 'pending-commit.json')
-  const uncertainStatePath = path.join(resolvedEngineDir, 'uncertain-state.json')
+  const pendingCommitsDir = path.join(resolvedEngineDir, 'pending-commits')
+  const uncertainStatesDir = path.join(resolvedEngineDir, 'uncertain-states')
+  const legacyPendingCommitPath = path.join(
+    resolvedEngineDir,
+    'pending-commit.json',
+  )
+  const legacyUncertainStatePath = path.join(
+    resolvedEngineDir,
+    'uncertain-state.json',
+  )
   fs.mkdirSync(overlayDir, { recursive: true })
+  fs.mkdirSync(pendingCommitsDir, { recursive: true })
+  fs.mkdirSync(uncertainStatesDir, { recursive: true })
   sweepStaleOverlayCandidates(overlayDir)
 
   const logToParent = (level, message) => {
@@ -375,10 +385,27 @@ async function createNativeEngineHost({
   const token = crypto.randomBytes(32).toString('hex')
   const expectedAuth = `Bearer ${token}`
 
-  function persistUncertainState(reason, extra = {}) {
+  function pendingCommitPathFor(uid) {
+    const safeUid = sanitizeUidForFilename(uid)
+    if (!safeUid) return ''
+    return path.join(pendingCommitsDir, `${safeUid}.json`)
+  }
+
+  function uncertainStatePathFor(uid) {
+    const safeUid = sanitizeUidForFilename(uid)
+    if (!safeUid) return ''
+    return path.join(uncertainStatesDir, `${safeUid}.json`)
+  }
+
+  function persistUncertainState(uid, reason, extra = {}) {
+    const safeUid = sanitizeUidForFilename(uid)
+    const targetPath = safeUid
+      ? uncertainStatePathFor(safeUid)
+      : legacyUncertainStatePath
     try {
-      atomicWriteJson(uncertainStatePath, {
+      atomicWriteJson(targetPath, {
         version: 1,
+        uid: safeUid || undefined,
         paused: true,
         reason: String(reason || '状态未确认'),
         at: nowFn(),
@@ -387,20 +414,34 @@ async function createNativeEngineHost({
     } catch {}
   }
 
-  function clearUncertainState() {
+  function clearUncertainState(uid) {
+    const safeUid = sanitizeUidForFilename(uid)
+    if (!safeUid) return
+    const targetPath = uncertainStatePathFor(safeUid)
     try {
-      if (fs.existsSync(uncertainStatePath)) {
-        fs.rmSync(uncertainStatePath, { force: true })
+      if (targetPath && fs.existsSync(targetPath)) {
+        fs.rmSync(targetPath, { force: true })
       }
     } catch {}
   }
 
-  function clearPendingCommit() {
-    try {
-      if (fs.existsSync(pendingCommitPath)) {
-        fs.rmSync(pendingCommitPath, { force: true })
+  function clearPendingCommit(uid, expectedOpId) {
+    const safeUid = sanitizeUidForFilename(uid)
+    if (!safeUid) return false
+    const targetPath = pendingCommitPathFor(safeUid)
+    if (!targetPath || !fs.existsSync(targetPath)) return false
+    if (expectedOpId) {
+      const existing = readJsonStrict(targetPath)
+      if (existing.error || existing.data?.opId !== expectedOpId) {
+        return false
       }
-    } catch {}
+    }
+    try {
+      fs.rmSync(targetPath, { force: true })
+      return true
+    } catch {
+      return false
+    }
   }
 
   function requestParent(type, payload = {}, timeoutMs = 25000) {
@@ -412,7 +453,15 @@ async function createNativeEngineHost({
         err.code = 'PARENT_IPC_TIMEOUT'
         reject(err)
       }, timeoutMs)
-      pendingParentRequests.set(id, { resolve, reject, timer, type })
+      pendingParentRequests.set(id, {
+        resolve,
+        reject,
+        timer,
+        type,
+        uid: payload?.uid || '',
+        opId: payload?.opId || '',
+        revision: Number(payload?.revision || 0),
+      })
       sendParentMessage({ type, id, ...payload })
     })
   }
@@ -499,8 +548,20 @@ async function createNativeEngineHost({
   function loadParsedBaseWithProviders(uid) {
     const raw = readBaseProfileYaml(uid)
     if (!raw) return null
-    let parsed = composerLib.parseProfileYaml(raw)
+    const rawParsedBase = composerLib.parseProfileYaml(raw)
+    const rawInlineNames = new Set(
+      (Array.isArray(rawParsedBase.proxies) ? rawParsedBase.proxies : [])
+        .map((p) => p?.name)
+        .filter((n) => typeof n === 'string' && n),
+    )
+    const rawProviderNames =
+      rawParsedBase['proxy-providers'] &&
+      typeof rawParsedBase['proxy-providers'] === 'object'
+        ? Object.keys(rawParsedBase['proxy-providers']).filter(Boolean)
+        : []
+    let parsed = structuredClone(rawParsedBase)
     let providerNodes
+    const syntheticAliasNames = new Set()
     if (parsed['proxy-providers']) {
       const loaded = loadTrustedFileProviders({
         parsedProfile: parsed,
@@ -517,6 +578,9 @@ async function createNativeEngineHost({
         for (const proxy of parsed.proxies) {
           const m = /^A \| ([^|]+) \| /.exec(String(proxy?.name || ''))
           if (!m) continue
+          if (!rawInlineNames.has(proxy.name)) {
+            syntheticAliasNames.add(proxy.name)
+          }
           const provName = m[1]
           const list = aliasesByProvider.get(provName) || []
           list.push(proxy.name)
@@ -537,7 +601,13 @@ async function createNativeEngineHost({
         }
       }
     }
-    return { parsedBase: parsed, providerNodes }
+    return {
+      parsedBase: parsed,
+      rawParsedBase,
+      providerNodes,
+      syntheticAliasNames,
+      rawProviderNames,
+    }
   }
 
   let profilePublisher = null
@@ -579,6 +649,7 @@ async function createNativeEngineHost({
       return {
         uid: safeUid,
         removeOverlay: true,
+        expectedBaseCatchAll: '',
         targetGroup: '',
         proxies: [],
         createdGroups: [],
@@ -590,7 +661,13 @@ async function createNativeEngineHost({
     if (!loaded) {
       throw new Error(`Base profile YAML not found for UID "${safeUid}"`)
     }
-    const { parsedBase, providerNodes } = loaded
+    const {
+      parsedBase,
+      rawParsedBase,
+      providerNodes,
+      syntheticAliasNames,
+      rawProviderNames,
+    } = loaded
     const baseProxyByName = new Map(
       (Array.isArray(parsedBase.proxies) ? parsedBase.proxies : [])
         .filter((p) => p?.name)
@@ -606,6 +683,7 @@ async function createNativeEngineHost({
       return {
         uid: safeUid,
         removeOverlay: true,
+        expectedBaseCatchAll: findCatchAllRule(rawParsedBase.rules) || '',
         targetGroup: '',
         proxies: [],
         createdGroups: [],
@@ -615,8 +693,8 @@ async function createNativeEngineHost({
     }
 
     const baseGroupsBefore = new Map()
-    for (const grp of Array.isArray(parsedBase['proxy-groups'])
-      ? parsedBase['proxy-groups']
+    for (const grp of Array.isArray(rawParsedBase['proxy-groups'])
+      ? rawParsedBase['proxy-groups']
       : []) {
       if (grp && typeof grp.name === 'string' && grp.name) {
         baseGroupsBefore.set(
@@ -625,7 +703,7 @@ async function createNativeEngineHost({
         )
       }
     }
-    const baseCatchAll = findCatchAllRule(parsedBase.rules)
+    const baseCatchAll = findCatchAllRule(rawParsedBase.rules)
 
     const composed = composerLib.composeChainProfile(
       parsedBase,
@@ -654,10 +732,41 @@ async function createNativeEngineHost({
       if (!grp || typeof grp.name !== 'string' || !grp.name) continue
       const prevMembers = baseGroupsBefore.get(grp.name)
       if (!prevMembers) {
-        createdGroups.push(structuredClone(grp))
+        const cleanGrp = structuredClone(grp)
+        if (Array.isArray(cleanGrp.proxies)) {
+          let strippedProviderAlias = false
+          const usedProvidersFromAliases = new Set()
+          cleanGrp.proxies = cleanGrp.proxies.filter((m) => {
+            if (typeof m !== 'string' || !m) return false
+            if (syntheticAliasNames.has(m)) {
+              strippedProviderAlias = true
+              const pm = /^A \| ([^|]+) \| /.exec(m)
+              if (pm && rawProviderNames.includes(pm[1])) {
+                usedProvidersFromAliases.add(pm[1])
+              }
+              return false
+            }
+            return true
+          })
+          if (strippedProviderAlias) {
+            const providersToUse =
+              usedProvidersFromAliases.size > 0
+                ? [...usedProvidersFromAliases]
+                : rawProviderNames
+            if (providersToUse.length > 0) {
+              const existingUse = Array.isArray(cleanGrp.use) ? cleanGrp.use : []
+              cleanGrp.use = [...new Set([...existingUse, ...providersToUse])]
+            }
+          }
+        }
+        createdGroups.push(cleanGrp)
       } else {
         const added = (Array.isArray(grp.proxies) ? grp.proxies : []).filter(
-          (m) => typeof m === 'string' && m && !prevMembers.has(m),
+          (m) =>
+            typeof m === 'string' &&
+            m &&
+            !prevMembers.has(m) &&
+            !syntheticAliasNames.has(m),
         )
         if (added.length > 0) {
           groupAppends.push({ name: grp.name, add: added })
@@ -679,6 +788,7 @@ async function createNativeEngineHost({
     return {
       uid: safeUid,
       removeOverlay: overlayProxies.length === 0,
+      expectedBaseCatchAll: baseCatchAll || '',
       targetGroup,
       proxies: overlayProxies,
       createdGroups,
@@ -752,6 +862,7 @@ async function createNativeEngineHost({
           revision: Number(revision || 0),
           opId,
           baseFingerprint: effectiveFp,
+          expectedBaseCatchAll: payload.expectedBaseCatchAll,
           removed: true,
           targetGroup: '',
           proxies: [],
@@ -765,6 +876,7 @@ async function createNativeEngineHost({
           revision: Number(revision || 0),
           opId,
           baseFingerprint: effectiveFp,
+          expectedBaseCatchAll: payload.expectedBaseCatchAll,
           removed: false,
           targetGroup: payload.targetGroup,
           proxies: payload.proxies,
@@ -773,8 +885,17 @@ async function createNativeEngineHost({
           catchAllRule: payload.catchAllRule,
         }
 
+    const uidPendingPath = pendingCommitPathFor(uid)
+    if (uidPendingPath && fs.existsSync(uidPendingPath)) {
+      const err = new Error(
+        `订阅 "${uid}" 仍有未确认的覆盖层提交，已拒绝覆盖原待决日志`,
+      )
+      err.code = 'PENDING_COMMIT_UNRESOLVED'
+      throw err
+    }
+
     atomicWriteJson(candidateAbs, candidateBody)
-    atomicWriteJson(pendingCommitPath, {
+    atomicWriteJson(uidPendingPath, {
       version: 1,
       uid,
       opId,
@@ -788,7 +909,7 @@ async function createNativeEngineHost({
     })
 
     try {
-      await requestParent(
+      const reply = await requestParent(
         'reload-request',
         {
           uid,
@@ -801,6 +922,11 @@ async function createNativeEngineHost({
         },
         reloadTimeoutMs,
       )
+      return {
+        ok: true,
+        committedOpId: reply?.committedOpId || opId,
+        committedRevision: Number(reply?.committedRevision ?? revision),
+      }
     } catch (err) {
       try {
         if (fs.existsSync(candidateAbs)) {
@@ -815,16 +941,180 @@ async function createNativeEngineHost({
       if (uncertain) {
         err.rollbackFailed = true
         const reason = `reload-request uncertain (${uid}, opId=${opId}): ${err?.message || err}`
-        persistUncertainState(reason, {
-          uid,
+        persistUncertainState(uid, reason, {
           opId,
           revision: Number(revision || 0),
         })
-        profilePublisher?.markStateUncertain(reason)
+        profilePublisher?.markStateUncertain(reason, uid)
       } else {
-        // Explicit synchronous rejection from Rust before commit -> safe to clear journal.
-        clearPendingCommit()
+        // Explicit synchronous rejection from Rust before commit -> safe to clear ONLY this (uid, opId).
+        clearPendingCommit(uid, opId)
       }
+      throw err
+    }
+  }
+
+  /**
+   * Reconciles a single profile's pending transaction against Rust's single commit
+   * point (`runtime-overlay/<uid>.json`).
+   * - `allowRevertUncommitted: true` is ONLY used on startup (after previous Rust exited).
+   * - In-process (`allowRevertUncommitted: false`, before any new write):
+   *   - If Rust ALREADY committed `pending.opId`, adopts `nextEntry` and clears this UID's journal.
+   *   - Otherwise preserves `pending-commits/<uid>.json` untouched and blocks overwriting it.
+   */
+  function reconcileSingleProfilePending(
+    uid,
+    { allowRevertUncommitted = false } = {},
+  ) {
+    const safeUid = sanitizeUidForFilename(uid)
+    if (!safeUid) {
+      return { status: 'clean', action: 'clean' }
+    }
+    const uidPendingPath = pendingCommitPathFor(safeUid)
+    const uidUncertainPath = uncertainStatePathFor(safeUid)
+    const pendingRes = readJsonStrict(uidPendingPath)
+    const uncertainRes = readJsonStrict(uidUncertainPath)
+
+    if (pendingRes.exists) {
+      if (
+        pendingRes.error ||
+        !pendingRes.data ||
+        sanitizeUidForFilename(pendingRes.data.uid) !== safeUid
+      ) {
+        const reason = `订阅 ${safeUid} 的待决提交日志损坏，已保持自动发布暂停等待人工核对`
+        persistUncertainState(safeUid, reason)
+        profilePublisher?.markStateUncertain(reason, safeUid)
+        return {
+          status: 'unresolved',
+          action: 'paused_corrupt_pending',
+          uid: safeUid,
+          reason,
+        }
+      }
+      const pending = pendingRes.data
+      const livePath = path.join(overlayDir, `${safeUid}.json`)
+      const liveRes = readJsonStrict(livePath)
+      if (liveRes.error) {
+        const reason = `运行覆盖层 ${safeUid}.json 损坏，无法对账，已暂停自动发布`
+        persistUncertainState(safeUid, reason, { opId: pending.opId })
+        profilePublisher?.markStateUncertain(reason, safeUid)
+        return {
+          status: 'unresolved',
+          action: 'paused_corrupt_overlay',
+          uid: safeUid,
+          reason,
+        }
+      }
+
+      const committed = liveRes.data
+      const committedMatchedNew =
+        Boolean(committed) &&
+        committed.opId === pending.opId &&
+        Number(committed.revision) === Number(pending.revision)
+
+      if (committedMatchedNew) {
+        profilePublisher?.reconcileProfileEntry(safeUid, pending.nextEntry, {
+          clearPaused: true,
+          opId: pending.opId,
+        })
+        clearPendingCommit(safeUid, pending.opId)
+        clearUncertainState(safeUid)
+        logToParent(
+          'INFO',
+          `Reconciled committed overlay opId=${pending.opId} (uid=${safeUid}, rev=${pending.revision}, removed=${Boolean(pending.removeOverlay)}).`,
+        )
+        return {
+          status: 'resolved',
+          action: 'adopted_committed',
+          uid: safeUid,
+          revision: pending.revision,
+        }
+      }
+
+      if (!allowRevertUncommitted) {
+        const reason = `订阅 ${safeUid} 存在未确认的在途覆盖层提交（opId=${pending.opId}），已保留本地变更待重启或状态确认后同步`
+        persistUncertainState(safeUid, reason, {
+          opId: pending.opId,
+          revision: Number(pending.revision || 0),
+        })
+        profilePublisher?.markStateUncertain(reason, safeUid)
+        return {
+          status: 'unresolved',
+          action: 'pending_in_flight',
+          uid: safeUid,
+          reason,
+        }
+      }
+
+      const expectedPrevRev = Number(pending.expectedPrevRevision || 0)
+      const committedMatchesPrev =
+        (!committed && expectedPrevRev === 0) ||
+        (Boolean(committed) &&
+          Number(committed.revision || 0) === expectedPrevRev &&
+          committed.opId !== pending.opId)
+
+      if (committedMatchesPrev) {
+        const currentEntry = profilePublisher?.getProfileEntry(safeUid)
+        if (Number(currentEntry?.revision || 0) !== expectedPrevRev) {
+          profilePublisher?.reconcileProfileEntry(safeUid, pending.prevEntry, {
+            clearPaused: true,
+            opId: pending.opId,
+          })
+        } else {
+          clearPendingCommit(safeUid, pending.opId)
+          clearUncertainState(safeUid)
+          profilePublisher?.clearProfileUncertain(safeUid)
+        }
+        logToParent(
+          'INFO',
+          `Reconciled uncommitted overlay opId=${pending.opId} (uid=${safeUid}, kept prev rev=${expectedPrevRev}).`,
+        )
+        return {
+          status: 'resolved',
+          action: 'kept_previous',
+          uid: safeUid,
+          revision: expectedPrevRev,
+        }
+      }
+
+      const reason = `覆盖层对账版本冲突（uid=${safeUid}, pendingRev=${pending.revision}, liveRev=${committed?.revision ?? 'none'}），已暂停自动发布`
+      persistUncertainState(safeUid, reason, { opId: pending.opId })
+      profilePublisher?.markStateUncertain(reason, safeUid)
+      return {
+        status: 'unresolved',
+        action: 'paused_conflict',
+        uid: safeUid,
+        reason,
+      }
+    }
+
+    if (uncertainRes.exists) {
+      const reason =
+        uncertainRes.data?.reason ||
+        `订阅 ${safeUid} 上次提交状态未确认，已保持自动发布暂停`
+      profilePublisher?.markStateUncertain(reason, safeUid)
+      return {
+        status: 'unresolved',
+        action: 'kept_paused',
+        uid: safeUid,
+        reason,
+      }
+    }
+
+    return { status: 'clean', action: 'clean', uid: safeUid }
+  }
+
+  async function beforeProfileWriteGuard(uid) {
+    const safeUid = sanitizeUidForFilename(uid)
+    if (!safeUid) return
+    const res = reconcileSingleProfilePending(safeUid, {
+      allowRevertUncommitted: false,
+    })
+    if (res.status === 'unresolved') {
+      const err = new Error(
+        res.reason || `订阅 "${safeUid}" 存在未确认的覆盖层提交`,
+      )
+      err.code = 'PENDING_COMMIT_UNRESOLVED'
       throw err
     }
   }
@@ -834,10 +1124,13 @@ async function createNativeEngineHost({
     composerLib,
     getCurrentUid,
     readBaseProfileYaml,
-    writeManifestJson: (filePath, data) => {
+    beforeProfileWrite: beforeProfileWriteGuard,
+    writeManifestJson: (filePath, data, meta = {}) => {
       atomicWriteJson(filePath, data)
-      clearPendingCommit()
-      clearUncertainState()
+      if (meta?.uid) {
+        clearPendingCommit(meta.uid, meta.opId)
+        clearUncertainState(meta.uid)
+      }
     },
     getProtectedActiveNodeNames: async (uid) => {
       const names = new Set()
@@ -898,133 +1191,178 @@ async function createNativeEngineHost({
   })
 
   /**
-   * N3 deterministic startup reconciliation against Rust's single commit point
-   * (`runtime-overlay/<uid>.json`). Runs BEFORE scheduler / auto-publish starts.
+   * N3 deterministic per-UID startup reconciliation against Rust's single commit
+   * point (`runtime-overlay/<uid>.json`) + N2 baseline fingerprint drift detection.
+   * Runs BEFORE scheduler / auto-publish starts.
    */
   function reconcilePendingStateOnStartup() {
-    const pendingRes = readJsonStrict(pendingCommitPath)
-    const uncertainRes = readJsonStrict(uncertainStatePath)
-
-    if (pendingRes.exists) {
-      if (pendingRes.error || !pendingRes.data || !pendingRes.data.uid) {
+    // 1. Migrate or pause on legacy root-level pending-commit.json / uncertain-state.json
+    const legacyPendingRes = readJsonStrict(legacyPendingCommitPath)
+    if (legacyPendingRes.exists) {
+      const legacyUid = sanitizeUidForFilename(legacyPendingRes.data?.uid)
+      if (legacyPendingRes.error || !legacyUid) {
         const reason = '待决提交日志损坏，已保持自动发布暂停等待人工核对'
-        persistUncertainState(reason)
+        persistUncertainState('', reason)
         profilePublisher.markStateUncertain(reason)
         return { action: 'paused_corrupt_pending' }
       }
-      const pending = pendingRes.data
-      const safeUid = sanitizeUidForFilename(pending.uid)
-      if (!safeUid) {
-        const reason = '待决提交日志包含非法订阅 UID，已暂停自动发布'
-        persistUncertainState(reason)
-        profilePublisher.markStateUncertain(reason)
-        return { action: 'paused_invalid_pending_uid' }
+      const migratedPath = pendingCommitPathFor(legacyUid)
+      if (migratedPath && !fs.existsSync(migratedPath)) {
+        fs.renameSync(legacyPendingCommitPath, migratedPath)
+      } else {
+        try {
+          fs.rmSync(legacyPendingCommitPath, { force: true })
+        } catch {}
       }
-      const livePath = path.join(overlayDir, `${safeUid}.json`)
-      const liveRes = readJsonStrict(livePath)
-      if (liveRes.error) {
-        const reason = `运行覆盖层 ${safeUid}.json 损坏，无法对账，已暂停自动发布`
-        persistUncertainState(reason, { uid: safeUid, opId: pending.opId })
-        profilePublisher.markStateUncertain(reason)
-        return { action: 'paused_corrupt_overlay' }
-      }
+    }
 
-      const committed = liveRes.data
-      const committedMatchedNew =
-        Boolean(committed) &&
-        committed.opId === pending.opId &&
-        Number(committed.revision) === Number(pending.revision)
-
-      if (committedMatchedNew) {
-        // Rust DID commit this opId -> adopt nextEntry into manifest cleanly!
-        profilePublisher.reconcileProfileEntry(safeUid, pending.nextEntry, {
-          clearPaused: true,
-        })
-        clearPendingCommit()
-        clearUncertainState()
-        logToParent(
-          'INFO',
-          `Reconciled committed overlay opId=${pending.opId} (uid=${safeUid}, rev=${pending.revision}, removed=${Boolean(pending.removeOverlay)}).`,
-        )
-        return { action: 'adopted_committed', uid: safeUid, revision: pending.revision }
-      }
-
-      const expectedPrevRev = Number(pending.expectedPrevRevision || 0)
-      const committedMatchesPrev =
-        (!committed && expectedPrevRev === 0) ||
-        (Boolean(committed) &&
-          Number(committed.revision || 0) === expectedPrevRev &&
-          committed.opId !== pending.opId)
-
-      if (committedMatchesPrev) {
-        // Rust did NOT commit -> manifest stays at prevEntry, clear pending & unpause.
-        const currentEntry = profilePublisher.getProfileEntry(safeUid)
-        if (Number(currentEntry?.revision || 0) !== expectedPrevRev) {
-          profilePublisher.reconcileProfileEntry(safeUid, pending.prevEntry, {
-            clearPaused: true,
-          })
+    const legacyUncertainRes = readJsonStrict(legacyUncertainStatePath)
+    if (legacyUncertainRes.exists) {
+      const legacyUid = sanitizeUidForFilename(legacyUncertainRes.data?.uid)
+      if (legacyUid) {
+        const migratedPath = uncertainStatePathFor(legacyUid)
+        if (migratedPath && !fs.existsSync(migratedPath)) {
+          fs.renameSync(legacyUncertainStatePath, migratedPath)
         } else {
-          clearPendingCommit()
-          clearUncertainState()
+          try {
+            fs.rmSync(legacyUncertainStatePath, { force: true })
+          } catch {}
         }
-        logToParent(
-          'INFO',
-          `Reconciled uncommitted overlay opId=${pending.opId} (uid=${safeUid}, kept prev rev=${expectedPrevRev}).`,
-        )
-        return { action: 'kept_previous', uid: safeUid, revision: expectedPrevRev }
+      } else {
+        const reason =
+          legacyUncertainRes.data?.reason || '上次提交状态未确认，已保持自动发布暂停'
+        profilePublisher.markStateUncertain(reason)
       }
-
-      const reason = `覆盖层对账版本冲突（uid=${safeUid}, pendingRev=${pending.revision}, liveRev=${committed?.revision ?? 'none'}），已暂停自动发布`
-      persistUncertainState(reason, { uid: safeUid, opId: pending.opId })
-      profilePublisher.markStateUncertain(reason)
-      return { action: 'paused_conflict', uid: safeUid }
     }
 
-    if (uncertainRes.exists) {
-      const reason =
-        uncertainRes.data?.reason || '上次提交状态未确认，已保持自动发布暂停'
-      profilePublisher.markStateUncertain(reason)
-      return { action: 'kept_paused' }
+    // 2. Reconcile ALL per-UID pending-commits and uncertain-states
+    const trackedUids = new Set()
+    for (const dir of [pendingCommitsDir, uncertainStatesDir]) {
+      try {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+          const uid = sanitizeUidForFilename(entry.name.slice(0, -5))
+          if (uid) trackedUids.add(uid)
+        }
+      } catch {}
     }
 
-    // First-time migration helper: only materialize if live file does not exist at all
-    // (never overwrite an existing `removed: true` tombstone or newer committed overlay!).
-    try {
-      const initialUid = sanitizeUidForFilename(getCurrentUid())
-      if (initialUid) {
-        const livePath = path.join(overlayDir, `${initialUid}.json`)
-        const entry = profilePublisher.getProfileEntry(initialUid)
-        if (
-          entry &&
-          Array.isArray(entry.refs) &&
-          entry.refs.length > 0 &&
-          !fs.existsSync(livePath)
-        ) {
-          const payload = buildOverlayPayloadForProfile(initialUid)
-          if (!payload.removeOverlay) {
-            atomicWriteJson(livePath, {
-              version: 1,
-              uid: initialUid,
-              revision: Number(entry.revision || 0),
-              opId: 'startup-materialize',
-              baseFingerprint: String(entry.baseFingerprint || ''),
-              removed: false,
-              targetGroup: payload.targetGroup,
-              proxies: payload.proxies,
-              createdGroups: payload.createdGroups,
-              groupAppends: payload.groupAppends,
-              catchAllRule: payload.catchAllRule,
-            })
+    const byProfile = {}
+    let primaryResult = null
+    const currentUid = sanitizeUidForFilename(getCurrentUid())
+    for (const uid of trackedUids) {
+      const res = reconcileSingleProfilePending(uid, {
+        allowRevertUncommitted: true,
+      })
+      byProfile[uid] = res
+      if (uid === currentUid || !primaryResult) {
+        primaryResult = res
+      }
+    }
+
+    // 3. First-time migration helper & N2 baseline drift check for active profile
+    let baselineDrifted = false
+    if (currentUid && (!byProfile[currentUid] || byProfile[currentUid].status !== 'unresolved')) {
+      try {
+        const livePath = path.join(overlayDir, `${currentUid}.json`)
+        const entry = profilePublisher.getProfileEntry(currentUid)
+        const rawBase = readBaseProfileYaml(currentUid)
+        const actualFp = rawBase ? sha256Text(rawBase) : ''
+        if (entry && Array.isArray(entry.refs) && entry.refs.length > 0) {
+          if (!fs.existsSync(livePath)) {
+            const payload = buildOverlayPayloadForProfile(currentUid)
+            if (!payload.removeOverlay) {
+              atomicWriteJson(livePath, {
+                version: 1,
+                uid: currentUid,
+                revision: Number(entry.revision || 0),
+                opId: 'startup-materialize',
+                baseFingerprint: actualFp || String(entry.baseFingerprint || ''),
+                expectedBaseCatchAll: payload.expectedBaseCatchAll,
+                removed: false,
+                targetGroup: payload.targetGroup,
+                proxies: payload.proxies,
+                createdGroups: payload.createdGroups,
+                groupAppends: payload.groupAppends,
+                catchAllRule: payload.catchAllRule,
+              })
+            }
+          } else if (actualFp) {
+            const liveRes = readJsonStrict(livePath)
+            const liveData = liveRes.data
+            if (
+              liveData &&
+              !liveData.removed &&
+              liveData.baseFingerprint &&
+              liveData.baseFingerprint !== actualFp
+            ) {
+              baselineDrifted = true
+              logToParent(
+                'WARN',
+                `Detected base profile fingerprint drift on startup for uid=${currentUid} (overlayFp=${String(liveData.baseFingerprint).slice(0, 12)}, actualFp=${actualFp.slice(0, 12)}); recomposition required.`,
+              )
+            }
           }
         }
+      } catch (err) {
+        logToParent(
+          'WARN',
+          `Initial runtime overlay check skipped: ${err?.message || err}`,
+        )
       }
+    }
+
+    if (primaryResult && primaryResult.action !== 'clean') {
+      return { ...primaryResult, byProfile, baselineDrifted }
+    }
+    if (baselineDrifted) {
+      return {
+        action: 'baseline_drifted',
+        uid: currentUid,
+        byProfile,
+        baselineDrifted: true,
+      }
+    }
+    return { action: 'clean', byProfile, baselineDrifted: false }
+  }
+
+  async function reconcileStaleBaseline(uidOverride) {
+    const targetUid = sanitizeUidForFilename(uidOverride || getCurrentUid())
+    if (!targetUid) return { ok: false, skipped: 'no_active_profile' }
+    if (getCurrentUid() !== targetUid) {
+      return { ok: false, skipped: 'profile_switched' }
+    }
+    const entry = profilePublisher.getProfileEntry(targetUid)
+    if (!entry || !Array.isArray(entry.refs) || entry.refs.length === 0) {
+      return { ok: true, skipped: 'empty_refs' }
+    }
+    const rawBase = readBaseProfileYaml(targetUid)
+    if (!rawBase) return { ok: false, skipped: 'base_profile_missing' }
+    const actualFp = sha256Text(rawBase)
+    const livePath = path.join(overlayDir, `${targetUid}.json`)
+    const liveRes = readJsonStrict(livePath)
+    if (
+      liveRes.exists &&
+      !liveRes.error &&
+      liveRes.data &&
+      !liveRes.data.removed &&
+      liveRes.data.baseFingerprint === actualFp
+    ) {
+      return { ok: true, skipped: 'up_to_date' }
+    }
+    try {
+      return await profilePublisher.reconcileStaleBaseline({ targetUid })
     } catch (err) {
       logToParent(
         'WARN',
-        `Initial runtime overlay check skipped: ${err?.message || err}`,
+        `Stale baseline recomposition failed for ${targetUid} (preserving updated subscription route): ${err?.message || err}`,
       )
+      return {
+        ok: false,
+        error: err?.message || String(err),
+        code: err?.code,
+      }
     }
-    return { action: 'clean' }
   }
 
   const startupReconciliation = reconcilePendingStateOnStartup()
@@ -1233,6 +1571,14 @@ async function createNativeEngineHost({
         clearTimeout(pending.timer)
         if (pending.type === 'reload-request') {
           hadDanglingReload = true
+          persistUncertainState(
+            pending.uid || '',
+            '关停超时时仍有在途重载请求，重启后将按覆盖层版本对账',
+            {
+              opId: pending.opId || undefined,
+              revision: pending.revision || undefined,
+            },
+          )
         }
         const err = new Error('Engine shutdown deadline reached')
         err.code = 'SHUTDOWN_TIMEOUT'
@@ -1241,7 +1587,6 @@ async function createNativeEngineHost({
       }
       if (hadDanglingReload) {
         mutationSettled = false
-        persistUncertainState('关停超时时仍有在途重载请求，重启后将按覆盖层版本对账')
         // Yield a microtask turn so the unwinding catch block finishes cleanly.
         await new Promise((resolve) => setTimeout(resolve, 15))
       }
@@ -1249,13 +1594,28 @@ async function createNativeEngineHost({
       if (server) {
         await Promise.race([
           new Promise((resolve) => {
+            let forceTimer = null
+            const done = () => {
+              if (forceTimer) clearTimeout(forceTimer)
+              resolve()
+            }
             try {
-              server.close(() => resolve())
+              server.close(done)
               if (typeof server.closeAllConnections === 'function') {
-                server.closeAllConnections()
+                if (hadDanglingReload) {
+                  server.closeAllConnections()
+                } else {
+                  // Allow already-completed HTTP responses a brief grace window to flush.
+                  forceTimer = setTimeout(() => {
+                    try {
+                      server.closeAllConnections()
+                    } catch {}
+                  }, 150)
+                  if (typeof forceTimer.unref === 'function') forceTimer.unref()
+                }
               }
             } catch {
-              resolve()
+              done()
             }
           }),
           new Promise((resolve) => setTimeout(resolve, 250)),
@@ -1286,8 +1646,10 @@ async function createNativeEngineHost({
     token,
     engineDir: resolvedEngineDir,
     overlayDir,
-    pendingCommitPath,
-    uncertainStatePath,
+    pendingCommitsDir,
+    uncertainStatesDir,
+    pendingCommitPathFor,
+    uncertainStatePathFor,
     startupReconciliation,
     lineEngine,
     profilePublisher,
@@ -1297,6 +1659,7 @@ async function createNativeEngineHost({
     resolveRoleSetsForProfile,
     buildOverlayPayloadForProfile,
     getActiveConfig,
+    reconcileStaleBaseline,
     handleParentReply,
     gracefulShutdown,
   }
@@ -1341,6 +1704,12 @@ async function main() {
       void runShutdownAndExit(Number(msg.timeoutMs) || 6000)
       return
     }
+    if (msg?.type === 'profile-updated') {
+      void host.reconcileStaleBaseline(
+        typeof msg.uid === 'string' ? msg.uid : undefined,
+      )
+      return
+    }
     host.handleParentReply(msg)
   })
   rl.on('close', () => {
@@ -1353,6 +1722,9 @@ async function main() {
   process.stdout.write(
     JSON.stringify({ type: 'ready', port: host.port, token: host.token }) + '\n',
   )
+  if (host.startupReconciliation?.baselineDrifted) {
+    void host.reconcileStaleBaseline(host.startupReconciliation.uid)
+  }
 }
 
 if (require.main === module) {

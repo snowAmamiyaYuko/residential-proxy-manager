@@ -489,6 +489,7 @@ function createProfilePublisher({
   getExcludedIdentities,
   resolveRefIdentity,
   reloadCoreConfig,
+  beforeProfileWrite,
   runSerialized = (fn) => fn(),
   writeManifestJson = atomicWriteJson,
   writeLog,
@@ -499,8 +500,28 @@ function createProfilePublisher({
     manifest = { version: 1, byProfile: {} }
   }
   let stagedByProfile = null
-  let autoPublishPaused = false
-  let autoPublishPauseReason = ''
+  const pausedByProfile = new Map()
+  let globalPauseReason = ''
+
+  function getPauseState(uid) {
+    if (uid) {
+      if (pausedByProfile.has(uid)) {
+        return { paused: true, reason: pausedByProfile.get(uid) || '' }
+      }
+      if (globalPauseReason) {
+        return { paused: true, reason: globalPauseReason }
+      }
+      return { paused: false, reason: '' }
+    }
+    if (globalPauseReason) {
+      return { paused: true, reason: globalPauseReason }
+    }
+    if (pausedByProfile.size > 0) {
+      const firstReason = pausedByProfile.values().next().value || ''
+      return { paused: true, reason: firstReason }
+    }
+    return { paused: false, reason: '' }
+  }
 
   async function collectProtectedNodeNames(uid) {
     const names = new Set()
@@ -678,15 +699,28 @@ function createProfilePublisher({
     return { valid: true, reason: null }
   }
 
-  function markStateUncertain(reason) {
-    autoPublishPaused = true
-    autoPublishPauseReason = String(
+  function markStateUncertain(reason, uid) {
+    const text = String(
       reason || '运行时配置恢复失败，状态不确定，已暂停自动发布',
     )
+    if (typeof uid === 'string' && uid.trim()) {
+      pausedByProfile.set(uid.trim(), text)
+    } else {
+      globalPauseReason = text
+    }
     writeLog?.(
       'ERROR',
-      `CRITICAL: Runtime state marked uncertain; pausing auto-publish: ${autoPublishPauseReason}`,
+      `CRITICAL: Runtime state marked uncertain${uid ? ` (${uid})` : ''}; pausing auto-publish: ${text}`,
     )
+  }
+
+  function clearProfileUncertain(uid) {
+    if (typeof uid === 'string' && uid.trim()) {
+      pausedByProfile.delete(uid.trim())
+    } else {
+      globalPauseReason = ''
+      pausedByProfile.clear()
+    }
   }
 
   async function commitOverlayUnlocked({
@@ -699,9 +733,10 @@ function createProfilePublisher({
     precomputedProtectedNodes = null,
     signal,
   }) {
-    if (isAutoPublish && autoPublishPaused) {
+    const pauseState = getPauseState(targetUid)
+    if (isAutoPublish && pauseState.paused) {
       throw new Error(
-        `自动发布已暂停（上次恢复失败）：${autoPublishPauseReason || '请检查运行配置后重试'}`,
+        `自动发布已暂停（上次恢复失败）：${pauseState.reason || '请检查运行配置后重试'}`,
       )
     }
 
@@ -877,7 +912,7 @@ function createProfilePublisher({
     const nextRevision = nextManifest.byProfile[targetUid].revision
     let coreReloaded = false
     try {
-      await reloadCoreConfig({
+      const reloadRes = await reloadCoreConfig({
         strictExistingSelections: true,
         targetUid,
         revision: nextRevision,
@@ -887,11 +922,13 @@ function createProfilePublisher({
         prevEntry: prevEntry ? structuredClone(prevEntry) : null,
       })
       coreReloaded = true
-      writeManifestJson(manifestPath, nextManifest)
+      writeManifestJson(manifestPath, nextManifest, {
+        uid: targetUid,
+        opId: reloadRes?.committedOpId,
+      })
       manifest = nextManifest
       stagedByProfile = null
-      autoPublishPaused = false
-      autoPublishPauseReason = ''
+      pausedByProfile.delete(targetUid)
       gcRetiredFavorites()
       writeLog?.(
         'INFO',
@@ -909,12 +946,7 @@ function createProfilePublisher({
       manifest = prevManifest
       if (err?.rollbackFailed) {
         // Inner reloadCoreConfig already tried to roll back Mihomo and failed (R-P0-03)
-        autoPublishPaused = true
-        autoPublishPauseReason = err.rollbackError || err.message || String(err)
-        writeLog?.(
-          'ERROR',
-          `CRITICAL: Inner core rollback failed; pausing auto-publish: ${autoPublishPauseReason}`,
-        )
+        markStateUncertain(err.rollbackError || err.message || String(err), targetUid)
         throw err
       }
       if (coreReloaded) {
@@ -933,11 +965,9 @@ function createProfilePublisher({
             `Rolled back Mihomo to previous overlay after manifest commit error: ${err?.message || err}`,
           )
         } catch (rollbackErr) {
-          autoPublishPaused = true
-          autoPublishPauseReason = rollbackErr?.message || String(rollbackErr)
-          writeLog?.(
-            'ERROR',
-            `CRITICAL: Overlay rollback failed; pausing auto-publish: ${autoPublishPauseReason}`,
+          markStateUncertain(
+            rollbackErr?.message || String(rollbackErr),
+            targetUid,
           )
         }
       }
@@ -1062,6 +1092,9 @@ function createProfilePublisher({
       const targetUid = baseline?.uid || getCurrentUid()
       if (!targetUid) {
         return { ok: false, skipped: 'no_active_profile', published: 0 }
+      }
+      if (typeof beforeProfileWrite === 'function') {
+        await beforeProfileWrite(targetUid)
       }
 
       const check = verifyBaseline(baseline)
@@ -1373,6 +1406,17 @@ function createProfilePublisher({
         )
         return { ok: true, synced: false, skipped: 'profile_switched' }
       }
+      if (typeof beforeProfileWrite === 'function') {
+        try {
+          await beforeProfileWrite(uid)
+        } catch (err) {
+          return {
+            ok: true,
+            synced: false,
+            syncError: err?.message || String(err),
+          }
+        }
+      }
       const existingRefs = getRefsForProfile(uid)
       const excludedFavKeySet = await collectExcludedFavoriteKeys()
       const excludedIdSet = await collectExcludedIdentities()
@@ -1487,6 +1531,9 @@ function createProfilePublisher({
       if (targetUid && uid !== targetUid) {
         return { ok: false, skipped: 'profile_switched' }
       }
+      if (typeof beforeProfileWrite === 'function') {
+        await beforeProfileWrite(uid)
+      }
       const existingRefs = getRefsForProfile(uid)
       const excludedFavKeySet = await collectExcludedFavoriteKeys()
       const excludedIdSet = await collectExcludedIdentities()
@@ -1547,6 +1594,9 @@ function createProfilePublisher({
           skipped: 'profile_switched',
         }
       }
+      if (typeof beforeProfileWrite === 'function') {
+        await beforeProfileWrite(uid)
+      }
 
       const existingRefs = getRefsForProfile(uid)
       const currentBaseYaml = readBaseProfileYaml(uid)
@@ -1598,6 +1648,9 @@ function createProfilePublisher({
   async function cleanupRetiredUnlocked(uid) {
     const targetUid = uid || getCurrentUid()
     if (!targetUid) return { cleaned: 0 }
+    if (typeof beforeProfileWrite === 'function') {
+      await beforeProfileWrite(targetUid)
+    }
     const existingRefs = getRefsForProfile(targetUid)
     if (existingRefs.length === 0) {
       gcRetiredFavorites()
@@ -1633,6 +1686,39 @@ function createProfilePublisher({
     return { cleaned: removedCount }
   }
 
+  /**
+   * Re-composes and re-commits existing overlay refs against an updated base
+   * profile YAML through the exact same single commit point (N2).
+   */
+  async function reconcileStaleBaseline({ targetUid } = {}) {
+    return runSerialized(async () => {
+      const uid = targetUid || getCurrentUid()
+      if (!uid) return { ok: false, skipped: 'no_active_profile' }
+      if (getCurrentUid() !== uid) {
+        return { ok: false, skipped: 'profile_switched' }
+      }
+      if (typeof beforeProfileWrite === 'function') {
+        await beforeProfileWrite(uid)
+      }
+      const existingRefs = getRefsForProfile(uid)
+      if (existingRefs.length === 0) {
+        return { ok: true, skipped: 'empty_refs', published: 0 }
+      }
+      const currentBaseYaml = readBaseProfileYaml(uid)
+      if (!currentBaseYaml) {
+        return { ok: false, skipped: 'base_profile_missing' }
+      }
+      const currentFingerprint = sha256Text(currentBaseYaml)
+      return commitOverlayUnlocked({
+        targetUid: uid,
+        currentFingerprint,
+        nextRefs: existingRefs,
+        isAutoPublish: false,
+        allowEmptyReplace: false,
+      })
+    })
+  }
+
   return {
     sha256Text,
     captureBaseline,
@@ -1641,15 +1727,12 @@ function createProfilePublisher({
     getOverlayExitsForProfile,
     getReferencedCandidateFiles,
     getReferencedFavoriteKeys,
-    isAutoPublishPaused: () => ({
-      paused: autoPublishPaused,
-      reason: autoPublishPauseReason,
-    }),
+    isAutoPublishPaused: (uid) => getPauseState(uid),
     getProfileEntry: (uid) => {
       const entry = manifest.byProfile?.[uid]
       return entry ? structuredClone(entry) : null
     },
-    reconcileProfileEntry: (uid, entry, { clearPaused = true } = {}) => {
+    reconcileProfileEntry: (uid, entry, { clearPaused = true, opId } = {}) => {
       if (!uid) return
       const nextByProfile = { ...(manifest.byProfile || {}) }
       if (entry && typeof entry === 'object') {
@@ -1658,21 +1741,22 @@ function createProfilePublisher({
         delete nextByProfile[uid]
       }
       const nextManifest = { version: 1, byProfile: nextByProfile }
-      writeManifestJson(manifestPath, nextManifest)
+      writeManifestJson(manifestPath, nextManifest, { uid, opId })
       manifest = nextManifest
       stagedByProfile = null
       if (clearPaused) {
-        autoPublishPaused = false
-        autoPublishPauseReason = ''
+        pausedByProfile.delete(uid)
       }
     },
     markStateUncertain,
+    clearProfileUncertain,
     applyOverlayToParsedBase,
     publishOverlay,
     addFavoriteAtomic,
     ensureFavoriteInOverlay,
     retireFavoriteFromOverlay,
     cleanupRetiredUnlocked,
+    reconcileStaleBaseline,
   }
 }
 
