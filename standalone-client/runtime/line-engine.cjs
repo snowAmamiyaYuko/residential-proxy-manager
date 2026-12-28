@@ -1747,7 +1747,14 @@ async function readPublicIpWithDeps(
       maxBytes: 32768,
       signal,
     })
-    const parsed = JSON.parse(text)
+    let parsed
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      const err = new Error('Invalid IP lookup JSON')
+      err.code = 'INVALID_IP_REPLY'
+      throw err
+    }
     const ip =
       parsed?.status === 'success' && typeof parsed?.query === 'string'
         ? parsed.query.trim()
@@ -1772,7 +1779,14 @@ async function readPublicIpWithDeps(
       maxBytes: 65536,
       signal,
     })
-    const parsed = JSON.parse(text)
+    let parsed
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      const err = new Error('Invalid IPPure JSON')
+      err.code = 'INVALID_IP_REPLY'
+      throw err
+    }
     const ip = typeof parsed?.ip === 'string' ? parsed.ip.trim() : ''
     if (net.isIP(ip)) return ip
     const err = new Error('Missing exit IP')

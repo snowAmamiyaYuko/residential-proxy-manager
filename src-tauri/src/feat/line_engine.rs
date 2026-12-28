@@ -7,6 +7,7 @@ use crate::{
 use anyhow::{Context as _, Result, anyhow, bail};
 use clash_verge_logging::{Type, logging};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -37,6 +38,29 @@ const KILL_WAIT: Duration = Duration::from_millis(1000);
 
 fn is_safe_single_segment(name: &str) -> bool {
     !name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.contains("..")
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn read_committed_overlay_revision(live_path: &Path) -> Result<Option<u64>> {
+    if !live_path.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(live_path)
+        .with_context(|| format!("读取已提交覆盖层失败: {}", live_path.display()))?;
+    let val: Value = serde_json::from_str(&raw)
+        .with_context(|| format!("解析已提交覆盖层失败: {}", live_path.display()))?;
+    Ok(val.get("revision").and_then(Value::as_u64))
 }
 
 fn find_host_script() -> Result<PathBuf> {
@@ -110,6 +134,19 @@ fn commit_live_overlay_file(
     candidate_path: Option<&Path>,
     remove_overlay: bool,
 ) -> Result<()> {
+    if let Some(candidate) = candidate_path {
+        if let Some(parent) = live_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(candidate, live_path).with_context(|| {
+            format!(
+                "提交运行时覆盖层失败: {} -> {}",
+                candidate.display(),
+                live_path.display()
+            )
+        })?;
+        return Ok(());
+    }
     if remove_overlay {
         if live_path.exists() {
             std::fs::remove_file(live_path).with_context(|| {
@@ -121,24 +158,15 @@ fn commit_live_overlay_file(
         }
         return Ok(());
     }
-    let Some(candidate) = candidate_path else {
-        bail!("Missing staged candidate overlay path");
-    };
-    if let Some(parent) = live_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::rename(candidate, live_path).with_context(|| {
-        format!(
-            "提交运行时覆盖层失败: {} -> {}",
-            candidate.display(),
-            live_path.display()
-        )
-    })?;
-    Ok(())
+    bail!("Missing staged candidate overlay path");
 }
 
 struct ReloadTarget {
     uid: String,
+    op_id: String,
+    revision: u64,
+    expected_prev_revision: Option<u64>,
+    base_fingerprint: Option<String>,
     live_path: PathBuf,
     candidate_path: Option<PathBuf>,
     remove_overlay: bool,
@@ -149,6 +177,20 @@ fn resolve_reload_target(msg: &Value) -> std::result::Result<ReloadTarget, (&'st
     if !is_safe_single_segment(uid) {
         return Err(("INVALID_UID", "无效的订阅 UID".to_owned()));
     }
+    let op_id = msg
+        .get("opId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let revision = msg.get("revision").and_then(Value::as_u64).unwrap_or(0);
+    let expected_prev_revision = msg.get("expectedPrevRevision").and_then(Value::as_u64);
+    let base_fingerprint = msg
+        .get("baseFingerprint")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
     let remove_overlay = msg
         .get("removeOverlay")
         .and_then(Value::as_bool)
@@ -157,36 +199,95 @@ fn resolve_reload_target(msg: &Value) -> std::result::Result<ReloadTarget, (&'st
     let overlay_dir = app_home.join("line-engine").join("runtime-overlay");
     let live_path = overlay_dir.join(format!("{uid}.json"));
 
-    if remove_overlay {
-        return Ok(ReloadTarget {
-            uid: uid.to_owned(),
-            live_path,
-            candidate_path: None,
-            remove_overlay: true,
-        });
-    }
-
-    let Some(name) = msg
+    let candidate_name = msg
         .get("candidateFile")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+        .filter(|s| !s.is_empty());
+
+    let candidate_path = if let Some(name) = candidate_name {
+        if !is_safe_single_segment(name) || !name.starts_with(&format!("{uid}.candidate.")) {
+            return Err(("", "非法候选覆盖层文件名".to_owned()));
+        }
+        let path = overlay_dir.join(name);
+        if !path.is_file() {
+            return Err(("", "候选覆盖层文件不存在".to_owned()));
+        }
+        Some(path)
+    } else if remove_overlay {
+        None
+    } else {
         return Err(("", "缺少候选覆盖层文件名".to_owned()));
     };
-    if !is_safe_single_segment(name) || !name.starts_with(&format!("{uid}.candidate.")) {
-        return Err(("", "非法候选覆盖层文件名".to_owned()));
-    }
-    let path = overlay_dir.join(name);
-    if !path.is_file() {
-        return Err(("", "候选覆盖层文件不存在".to_owned()));
-    }
+
     Ok(ReloadTarget {
         uid: uid.to_owned(),
+        op_id,
+        revision,
+        expected_prev_revision,
+        base_fingerprint,
         live_path,
-        candidate_path: Some(path),
-        remove_overlay: false,
+        candidate_path,
+        remove_overlay,
     })
+}
+
+async fn verify_active_profile_and_fingerprint(
+    uid: &str,
+    expected_fp: Option<&str>,
+) -> std::result::Result<(), (&'static str, String)> {
+    let profiles = Config::profiles().await.data_arc();
+    let active_uid = profiles.current.as_deref();
+    if active_uid != Some(uid) {
+        return Err((
+            "PROFILE_CHANGED",
+            format!(
+                "当前激活订阅已切换（目标={uid}，当前={}），已跳过本次覆盖层重载",
+                active_uid.unwrap_or("none")
+            ),
+        ));
+    }
+    if let Some(wanted_fp) = expected_fp {
+        let item = profiles
+            .get_item(uid)
+            .map_err(|_| ("PROFILE_CHANGED", format!("未找到目标订阅 {uid}")))?;
+        let file_name = item
+            .file
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ("BASE_PROFILE_CHANGED", "目标订阅缺少配置文件路径".to_owned()))?;
+        let profiles_dir = dirs::app_profiles_dir()
+            .map_err(|_| ("BASE_PROFILE_CHANGED", "无法定位订阅目录".to_owned()))?;
+        let raw_bytes = std::fs::read(profiles_dir.join(file_name))
+            .map_err(|_| ("BASE_PROFILE_CHANGED", "无法读取基础订阅文件以校验指纹".to_owned()))?;
+        let actual_fp = sha256_hex_bytes(&raw_bytes);
+        if actual_fp != wanted_fp {
+            return Err((
+                "BASE_PROFILE_CHANGED",
+                format!("基础订阅 {uid} 已在提交期间发生变更，已拒绝过期覆盖层提交"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_expected_revision(target: &ReloadTarget) -> std::result::Result<(), (&'static str, String)> {
+    let Some(expected_prev) = target.expected_prev_revision else {
+        return Ok(());
+    };
+    match read_committed_overlay_revision(&target.live_path) {
+        Ok(Some(actual_rev)) if actual_rev != expected_prev => Err((
+            "REVISION_CONFLICT",
+            format!(
+                "覆盖层版本冲突（预期前置版本={expected_prev}，实际已提交版本={actual_rev}）"
+            ),
+        )),
+        Ok(None) if expected_prev > 0 && target.live_path.exists() => {
+            Err(("REVISION_CONFLICT", "已提交覆盖层缺少版本号".to_owned()))
+        }
+        Err(err) => Err(("REVISION_CONFLICT", format!("{err:#}"))),
+        _ => Ok(()),
+    }
 }
 
 async fn handle_reload_request(msg: &Value, id: &str) -> Value {
@@ -203,25 +304,28 @@ async fn handle_reload_request(msg: &Value, id: &str) -> Value {
         }
     };
 
-    // N3: Verify target UID matches active profile BEFORE validating/reloading.
-    let active_uid = Config::profiles()
-        .await
-        .data_arc()
-        .current
-        .as_deref()
-        .map(ToOwned::to_owned);
-    if active_uid.as_deref() != Some(target.uid.as_str()) {
+    // N3: Verify active UID + actual base YAML SHA-256 + expected previous revision BEFORE reload.
+    if let Err((code, error)) =
+        verify_active_profile_and_fingerprint(&target.uid, target.base_fingerprint.as_deref()).await
+    {
         cleanup_candidate_file(target.candidate_path.as_deref());
         return json!({
             "type": "reload-response",
             "id": id,
             "ok": false,
-            "code": "PROFILE_CHANGED",
-            "error": format!(
-                "当前激活订阅已切换（目标={}，当前={}），已跳过本次覆盖层重载",
-                target.uid,
-                active_uid.as_deref().unwrap_or("none")
-            )
+            "code": code,
+            "error": error
+        });
+    }
+
+    if let Err((code, error)) = verify_expected_revision(&target) {
+        cleanup_candidate_file(target.candidate_path.as_deref());
+        return json!({
+            "type": "reload-response",
+            "id": id,
+            "ok": false,
+            "code": code,
+            "error": error
         });
     }
 
@@ -235,20 +339,20 @@ async fn handle_reload_request(msg: &Value, id: &str) -> Value {
 
     match update_res {
         Ok(outcome) if outcome.is_valid() => {
-            let still_active = Config::profiles()
-                .await
-                .data_arc()
-                .current
-                .as_deref()
-                == Some(target.uid.as_str());
-            if !still_active {
+            if let Err((code, error)) = verify_active_profile_and_fingerprint(
+                &target.uid,
+                target.base_fingerprint.as_deref(),
+            )
+            .await
+            {
                 cleanup_candidate_file(target.candidate_path.as_deref());
+                let _ = CoreManager::global().update_config_forced().await;
                 return json!({
                     "type": "reload-response",
                     "id": id,
                     "ok": false,
-                    "code": "PROFILE_CHANGED",
-                    "error": "重载期间当前激活订阅已切换，已取消覆盖层提交"
+                    "code": code,
+                    "error": error
                 });
             }
             if let Err(commit_err) = commit_live_overlay_file(
@@ -271,7 +375,13 @@ async fn handle_reload_request(msg: &Value, id: &str) -> Value {
                 });
             }
             handle::Handle::refresh_clash();
-            json!({ "type": "reload-response", "id": id, "ok": true })
+            json!({
+                "type": "reload-response",
+                "id": id,
+                "ok": true,
+                "committedOpId": target.op_id,
+                "committedRevision": target.revision
+            })
         }
         Ok(outcome) => {
             cleanup_candidate_file(target.candidate_path.as_deref());
@@ -340,7 +450,12 @@ async fn handle_parent_message(msg: Value, stdin: Arc<Mutex<ChildStdin>>) {
         }
         "shutdown-ack" => {
             let settled = msg.get("settled").and_then(Value::as_bool).unwrap_or(false);
-            logging!(info, Type::Core, "[line-engine] shutdown-ack settled={settled}");
+            let timed_out = msg.get("timedOut").and_then(Value::as_bool).unwrap_or(false);
+            logging!(
+                info,
+                Type::Core,
+                "[line-engine] shutdown-ack settled={settled} timed_out={timed_out}"
+            );
         }
         "log" => {
             let level = msg.get("level").and_then(Value::as_str).unwrap_or("INFO");
@@ -543,31 +658,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_single_segment_and_commits_candidate_atomically() -> Result<()> {
+    fn validates_single_segment_sha256_revision_and_tombstone_commit() -> Result<()> {
         assert!(is_safe_single_segment("RDzGHY6OpfmS"));
         assert!(!is_safe_single_segment(""));
         assert!(!is_safe_single_segment("../escape"));
         assert!(!is_safe_single_segment("a/b"));
         assert!(!is_safe_single_segment(r"a\b"));
+        assert_eq!(
+            sha256_hex_bytes(b"hello"),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
 
         let tmp = std::env::temp_dir().join(format!("vfc-overlay-test-{}", nanoid::nanoid!()));
         std::fs::create_dir_all(&tmp)?;
         let live = tmp.join("u1.json");
         let cand1 = tmp.join("u1.candidate.1.json");
-        let cand2 = tmp.join("u1.candidate.2.json");
+        let cand_tombstone = tmp.join("u1.candidate.2.json");
 
-        std::fs::write(&cand1, r#"{"version":1,"proxies":[{"name":"Exit1"}]}"#)?;
+        assert_eq!(read_committed_overlay_revision(&live)?, None);
+
+        std::fs::write(&cand1, r#"{"version":1,"revision":1,"opId":"op-1","proxies":[{"name":"Exit1"}]}"#)?;
         commit_live_overlay_file(&live, Some(&cand1), false)?;
         assert!(!cand1.exists());
-        assert!(std::fs::read_to_string(&live)?.contains("Exit1"));
+        assert_eq!(read_committed_overlay_revision(&live)?, Some(1));
 
-        std::fs::write(&cand2, r#"{"version":1,"proxies":[{"name":"Exit2"}]}"#)?;
-        commit_live_overlay_file(&live, Some(&cand2), false)?;
-        assert!(!cand2.exists());
-        assert!(std::fs::read_to_string(&live)?.contains("Exit2"));
-
-        commit_live_overlay_file(&live, None, true)?;
-        assert!(!live.exists());
+        // Tombstone commit keeps verifiable revision & opId on disk after removing last exit.
+        std::fs::write(
+            &cand_tombstone,
+            r#"{"version":1,"revision":2,"opId":"op-2","removed":true,"proxies":[]}"#,
+        )?;
+        commit_live_overlay_file(&live, Some(&cand_tombstone), true)?;
+        assert!(!cand_tombstone.exists());
+        assert_eq!(read_committed_overlay_revision(&live)?, Some(2));
+        assert!(std::fs::read_to_string(&live)?.contains("\"removed\":true"));
 
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())

@@ -717,6 +717,17 @@ function createProfilePublisher({
     if (!precomputedProtectedNodes && signal?.aborted) {
       throw signal.reason || new Error('Publish cancelled')
     }
+    // N3: Re-verify same-UID base YAML did not mutate while awaiting protected nodes.
+    if (currentFingerprint) {
+      const latestFingerprint = sha256Text(readBaseProfileYaml(targetUid))
+      if (latestFingerprint !== currentFingerprint) {
+        const err = new Error(
+          `基础订阅 "${targetUid}" 在提交前已变更，已中止本次覆盖层发布`,
+        )
+        err.code = 'BASE_PROFILE_CHANGED'
+        throw err
+      }
+    }
     const protectedPrevByName = new Map()
     const mergedRequired = new Set(requiredRefNames)
     for (const prevRef of prevEntry?.refs || []) {
@@ -862,13 +873,18 @@ function createProfilePublisher({
     }
 
     stagedByProfile = nextManifest.byProfile
+    const prevRevision = Number(prevEntry?.revision || 0)
+    const nextRevision = nextManifest.byProfile[targetUid].revision
     let coreReloaded = false
     try {
       await reloadCoreConfig({
         strictExistingSelections: true,
         targetUid,
-        revision: nextManifest.byProfile[targetUid].revision,
+        revision: nextRevision,
+        prevRevision,
         baseFingerprint: currentFingerprint,
+        nextEntry: structuredClone(nextManifest.byProfile[targetUid]),
+        prevEntry: prevEntry ? structuredClone(prevEntry) : null,
       })
       coreReloaded = true
       writeManifestJson(manifestPath, nextManifest)
@@ -906,8 +922,11 @@ function createProfilePublisher({
           await reloadCoreConfig({
             strictExistingSelections: true,
             targetUid,
-            revision: Number(prevEntry?.revision || 0),
+            revision: prevRevision,
+            prevRevision: nextRevision,
             baseFingerprint: currentFingerprint,
+            nextEntry: prevEntry ? structuredClone(prevEntry) : null,
+            prevEntry: structuredClone(nextManifest.byProfile[targetUid]),
           })
           writeLog?.(
             'WARN',
@@ -1530,6 +1549,8 @@ function createProfilePublisher({
       }
 
       const existingRefs = getRefsForProfile(uid)
+      const currentBaseYaml = readBaseProfileYaml(uid)
+      const currentFingerprint = sha256Text(currentBaseYaml)
       const protectedNodes = await collectProtectedNodeNames(uid)
       const matchingRefs = existingRefs.filter(
         (r) => r?.sourceKind === 'favorite' && r.refKey === safeKey,
@@ -1552,14 +1573,13 @@ function createProfilePublisher({
       const nextRefs = existingRefs.filter(
         (r) => !(r?.sourceKind === 'favorite' && r.refKey === safeKey),
       )
-      const currentBaseYaml = readBaseProfileYaml(uid)
-      const currentFingerprint = sha256Text(currentBaseYaml)
       await commitOverlayUnlocked({
         targetUid: uid,
         currentFingerprint,
         nextRefs,
         isAutoPublish: false,
         allowEmptyReplace: true,
+        precomputedProtectedNodes: protectedNodes,
       })
       return {
         ok: true,
@@ -1583,6 +1603,8 @@ function createProfilePublisher({
       gcRetiredFavorites()
       return { cleaned: 0 }
     }
+    const currentBaseYaml = readBaseProfileYaml(targetUid)
+    const currentFingerprint = sha256Text(currentBaseYaml)
     const protectedNodes = await collectProtectedNodeNames(targetUid)
     const excludedFavKeySet = await collectExcludedFavoriteKeys()
     const excludedIdSet = await collectExcludedIdentities()
@@ -1600,14 +1622,13 @@ function createProfilePublisher({
       gcRetiredFavorites()
       return { cleaned: 0 }
     }
-    const currentBaseYaml = readBaseProfileYaml(targetUid)
-    const currentFingerprint = sha256Text(currentBaseYaml)
     await commitOverlayUnlocked({
       targetUid,
       currentFingerprint,
       nextRefs,
       isAutoPublish: false,
       allowEmptyReplace: true,
+      precomputedProtectedNodes: protectedNodes,
     })
     return { cleaned: removedCount }
   }
@@ -1624,6 +1645,27 @@ function createProfilePublisher({
       paused: autoPublishPaused,
       reason: autoPublishPauseReason,
     }),
+    getProfileEntry: (uid) => {
+      const entry = manifest.byProfile?.[uid]
+      return entry ? structuredClone(entry) : null
+    },
+    reconcileProfileEntry: (uid, entry, { clearPaused = true } = {}) => {
+      if (!uid) return
+      const nextByProfile = { ...(manifest.byProfile || {}) }
+      if (entry && typeof entry === 'object') {
+        nextByProfile[uid] = structuredClone(entry)
+      } else {
+        delete nextByProfile[uid]
+      }
+      const nextManifest = { version: 1, byProfile: nextByProfile }
+      writeManifestJson(manifestPath, nextManifest)
+      manifest = nextManifest
+      stagedByProfile = null
+      if (clearPaused) {
+        autoPublishPaused = false
+        autoPublishPauseReason = ''
+      }
+    },
     markStateUncertain,
     applyOverlayToParsedBase,
     publishOverlay,

@@ -33,6 +33,13 @@ function stripWinVerbatim(p) {
   return s
 }
 
+function sha256Text(text) {
+  return crypto
+    .createHash('sha256')
+    .update(String(text || ''), 'utf8')
+    .digest('hex')
+}
+
 function resolveModuleCandidate(bundledName, repoRelPath) {
   const baseDir = stripWinVerbatim(__dirname)
   const bundled = path.join(baseDir, bundledName)
@@ -46,6 +53,23 @@ function atomicWriteFile(filePath, content) {
   const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
   fs.writeFileSync(tmp, content, 'utf8')
   fs.renameSync(tmp, filePath)
+}
+
+function atomicWriteJson(filePath, data) {
+  atomicWriteFile(filePath, JSON.stringify(data, null, 2))
+}
+
+function readJsonStrict(filePath) {
+  if (!fs.existsSync(filePath)) return { exists: false, data: null, error: null }
+  try {
+    return {
+      exists: true,
+      data: JSON.parse(fs.readFileSync(filePath, 'utf8')),
+      error: null,
+    }
+  } catch (err) {
+    return { exists: true, data: null, error: err }
+  }
 }
 
 function sanitizeUidForFilename(uid) {
@@ -253,11 +277,25 @@ function sweepStaleOverlayCandidates(overlayDir) {
   } catch {}
 }
 
+function findCatchAllRule(rules) {
+  if (!Array.isArray(rules)) return null
+  for (const r of rules) {
+    if (typeof r === 'string' && r.trimStart().toUpperCase().startsWith('MATCH,')) {
+      return r.trim()
+    }
+  }
+  return null
+}
+
 /**
  * Reusable native engine host factory (used by CLI entrypoint and unit tests).
- * All shared module calls match desktop-client.cjs contracts directly (N2),
- * stage overlay candidates before Rust commits (N3), and drain async work
- * before acknowledging shutdown (N4).
+ * - N2: `profile-composer.ts` decides target group, created groups, group appends,
+ *   and catch-all rule delta; only minimal delta is written into overlay JSON.
+ * - N3: Rust's atomic commit of `runtime-overlay/<uid>.json` (including `removed: true`
+ *   tombstone) is the single commit point; `pending-commit.json` + `uncertain-state.json`
+ *   enable deterministic reconciliation across timeouts, crashes, and restarts.
+ * - N4: `gracefulShutdown` shares a single deadline across drain, pending IPC, and HTTP
+ *   socket teardown so `shutdown-ack` is reliably emitted before Rust's kill timeout.
  */
 async function createNativeEngineHost({
   appHome,
@@ -293,6 +331,8 @@ async function createNativeEngineHost({
   fs.mkdirSync(resolvedEngineDir, { recursive: true })
   const profilesDir = path.join(resolvedAppHome, 'profiles')
   const overlayDir = path.join(resolvedEngineDir, 'runtime-overlay')
+  const pendingCommitPath = path.join(resolvedEngineDir, 'pending-commit.json')
+  const uncertainStatePath = path.join(resolvedEngineDir, 'uncertain-state.json')
   fs.mkdirSync(overlayDir, { recursive: true })
   sweepStaleOverlayCandidates(overlayDir)
 
@@ -335,6 +375,34 @@ async function createNativeEngineHost({
   const token = crypto.randomBytes(32).toString('hex')
   const expectedAuth = `Bearer ${token}`
 
+  function persistUncertainState(reason, extra = {}) {
+    try {
+      atomicWriteJson(uncertainStatePath, {
+        version: 1,
+        paused: true,
+        reason: String(reason || '状态未确认'),
+        at: nowFn(),
+        ...extra,
+      })
+    } catch {}
+  }
+
+  function clearUncertainState() {
+    try {
+      if (fs.existsSync(uncertainStatePath)) {
+        fs.rmSync(uncertainStatePath, { force: true })
+      }
+    } catch {}
+  }
+
+  function clearPendingCommit() {
+    try {
+      if (fs.existsSync(pendingCommitPath)) {
+        fs.rmSync(pendingCommitPath, { force: true })
+      }
+    } catch {}
+  }
+
   function requestParent(type, payload = {}, timeoutMs = 25000) {
     const id = `${type}-${++requestSeq}`
     return new Promise((resolve, reject) => {
@@ -358,7 +426,9 @@ async function createNativeEngineHost({
       if (msg.ok) {
         pending.resolve(msg)
       } else {
-        const err = new Error(msg.error || `Parent ${msg.type || pending.type} failed`)
+        const err = new Error(
+          msg.error || `Parent ${msg.type || pending.type} failed`,
+        )
         if (msg.code) err.code = msg.code
         if (msg.rollbackFailed) err.rollbackFailed = true
         if (msg.rollbackError) err.rollbackError = msg.rollbackError
@@ -426,12 +496,6 @@ async function createNativeEngineHost({
     return next
   }
 
-  /**
-   * Mirrors desktop-client.cjs `buildRenderedRuntimeConfig` base loading (N2):
-   * parses base YAML via `composerLib.parseProfileYaml`, loads trusted File/cached-HTTP
-   * providers with the exact single-object contract, expands concrete `A | <provider> | ...`
-   * front aliases, and exposes them in referencing `select` groups.
-   */
   function loadParsedBaseWithProviders(uid) {
     const raw = readBaseProfileYaml(uid)
     if (!raw) return null
@@ -497,9 +561,11 @@ async function createNativeEngineHost({
   }
 
   /**
-   * Computes ONLY the verified layered overlay exits and target group for `uid` (N2):
-   * - Never writes base subscription front nodes or full subscription into overlay file.
-   * - Honors `composeChainProfile`'s real target group selection (e.g. `Alpha` vs `Proxies`).
+   * N2 minimal overlay delta computed solely by `composerLib.composeChainProfile`:
+   * - `proxies`: ONLY newly added verified overlay exits (never base proxies)
+   * - `createdGroups`: ONLY newly created proxy-groups (e.g. `Proxies` / `默认分流`)
+   * - `groupAppends`: ONLY newly added member names on existing proxy-groups
+   * - `catchAllRule`: ONLY when catch-all `MATCH,...` changed/added
    */
   function buildOverlayPayloadForProfile(uid) {
     const safeUid = sanitizeUidForFilename(uid)
@@ -515,6 +581,9 @@ async function createNativeEngineHost({
         removeOverlay: true,
         targetGroup: '',
         proxies: [],
+        createdGroups: [],
+        groupAppends: [],
+        catchAllRule: null,
       }
     }
     const loaded = loadParsedBaseWithProviders(safeUid)
@@ -539,13 +608,31 @@ async function createNativeEngineHost({
         removeOverlay: true,
         targetGroup: '',
         proxies: [],
+        createdGroups: [],
+        groupAppends: [],
+        catchAllRule: null,
       }
     }
+
+    const baseGroupsBefore = new Map()
+    for (const grp of Array.isArray(parsedBase['proxy-groups'])
+      ? parsedBase['proxy-groups']
+      : []) {
+      if (grp && typeof grp.name === 'string' && grp.name) {
+        baseGroupsBefore.set(
+          grp.name,
+          new Set(Array.isArray(grp.proxies) ? grp.proxies : []),
+        )
+      }
+    }
+    const baseCatchAll = findCatchAllRule(parsedBase.rules)
+
     const composed = composerLib.composeChainProfile(
       parsedBase,
       freshExits,
       providerNodes ? { providerNodes } : {},
     )
+
     const baseNames = new Set(baseProxyByName.keys())
     const freshNameSet = new Set(freshExits.map((n) => n.name))
     const composedProxies = Array.isArray(composed?.profile?.proxies)
@@ -558,15 +645,45 @@ async function createNativeEngineHost({
         !baseNames.has(p.name) &&
         freshNameSet.has(p.name),
     )
+
+    const createdGroups = []
+    const groupAppends = []
+    for (const grp of Array.isArray(composed?.profile?.['proxy-groups'])
+      ? composed.profile['proxy-groups']
+      : []) {
+      if (!grp || typeof grp.name !== 'string' || !grp.name) continue
+      const prevMembers = baseGroupsBefore.get(grp.name)
+      if (!prevMembers) {
+        createdGroups.push(structuredClone(grp))
+      } else {
+        const added = (Array.isArray(grp.proxies) ? grp.proxies : []).filter(
+          (m) => typeof m === 'string' && m && !prevMembers.has(m),
+        )
+        if (added.length > 0) {
+          groupAppends.push({ name: grp.name, add: added })
+        }
+      }
+    }
+
+    const composedCatchAll = findCatchAllRule(composed?.profile?.rules)
+    const catchAllRule =
+      composedCatchAll && composedCatchAll !== baseCatchAll
+        ? composedCatchAll
+        : null
+
     const targetGroup =
       typeof composed?.group === 'string' && composed.group
         ? composed.group
         : 'Proxies'
+
     return {
       uid: safeUid,
       removeOverlay: overlayProxies.length === 0,
       targetGroup,
       proxies: overlayProxies,
+      createdGroups,
+      groupAppends,
+      catchAllRule,
     }
   }
 
@@ -583,16 +700,22 @@ async function createNativeEngineHost({
   }
 
   /**
-   * N3 transactional reload:
-   * - Fixes targetUid to the requested profile (never silently reloads a switched profile V).
-   * - Writes a candidate file `runtime-overlay/<uid>.candidate.<opId>.json` (never mutates
-   *   or deletes live `runtime-overlay/<uid>.json` before Rust validates & reloads).
-   * - On timeout / lost parent confirmation, marks state uncertain and pauses auto-publish.
+   * N3 single-commit-point transactional reload:
+   * 1. Verifies live active UID and live base YAML SHA-256 against `baseFingerprint`.
+   * 2. Stages candidate file (including `removed: true` tombstone when removing last exit).
+   * 3. Durably writes `pending-commit.json` BEFORE sending `reload-request`.
+   * 4. On explicit Rust rejection (not timeout/rollbackFailed), cleans up `pending-commit.json`.
+   * 5. On timeout / lost confirmation / shutdown cut, preserves `pending-commit.json` and
+   *    persists `uncertain-state.json` so restart reconciles deterministically against
+   *    Rust's authoritative `runtime-overlay/<uid>.json`.
    */
   async function reloadCoreConfigForProfile({
     targetUid,
     revision = 0,
+    prevRevision = 0,
     baseFingerprint = '',
+    nextEntry = null,
+    prevEntry = null,
   } = {}) {
     const uid = sanitizeUidForFilename(targetUid || getCurrentUid())
     if (!uid) {
@@ -607,29 +730,62 @@ async function createNativeEngineHost({
       throw err
     }
 
+    const actualBaseFp = sha256Text(readBaseProfileYaml(uid))
+    if (baseFingerprint && actualBaseFp !== baseFingerprint) {
+      const err = new Error(
+        `基础订阅 "${uid}" 已在提交前变更，已取消过期覆盖层重载`,
+      )
+      err.code = 'BASE_PROFILE_CHANGED'
+      throw err
+    }
+
     const payload = buildOverlayPayloadForProfile(uid)
     const opId = `${nowFn()}-${crypto.randomBytes(6).toString('hex')}`
-    let candidateFile = null
-    let candidateAbs = null
-    if (!payload.removeOverlay) {
-      candidateFile = `${uid}.candidate.${opId}.json`
-      candidateAbs = path.join(overlayDir, candidateFile)
-      atomicWriteFile(
-        candidateAbs,
-        JSON.stringify(
-          {
-            version: 1,
-            uid,
-            revision: Number(revision || 0),
-            baseFingerprint: String(baseFingerprint || ''),
-            targetGroup: payload.targetGroup,
-            proxies: payload.proxies,
-          },
-          null,
-          2,
-        ),
-      )
-    }
+    const effectiveFp = baseFingerprint || actualBaseFp
+    const candidateFile = `${uid}.candidate.${opId}.json`
+    const candidateAbs = path.join(overlayDir, candidateFile)
+
+    const candidateBody = payload.removeOverlay
+      ? {
+          version: 1,
+          uid,
+          revision: Number(revision || 0),
+          opId,
+          baseFingerprint: effectiveFp,
+          removed: true,
+          targetGroup: '',
+          proxies: [],
+          createdGroups: [],
+          groupAppends: [],
+          catchAllRule: null,
+        }
+      : {
+          version: 1,
+          uid,
+          revision: Number(revision || 0),
+          opId,
+          baseFingerprint: effectiveFp,
+          removed: false,
+          targetGroup: payload.targetGroup,
+          proxies: payload.proxies,
+          createdGroups: payload.createdGroups,
+          groupAppends: payload.groupAppends,
+          catchAllRule: payload.catchAllRule,
+        }
+
+    atomicWriteJson(candidateAbs, candidateBody)
+    atomicWriteJson(pendingCommitPath, {
+      version: 1,
+      uid,
+      opId,
+      revision: Number(revision || 0),
+      expectedPrevRevision: Number(prevRevision || 0),
+      baseFingerprint: effectiveFp,
+      removeOverlay: Boolean(payload.removeOverlay),
+      nextEntry: nextEntry ? structuredClone(nextEntry) : null,
+      prevEntry: prevEntry ? structuredClone(prevEntry) : null,
+      createdAt: nowFn(),
+    })
 
     try {
       await requestParent(
@@ -638,25 +794,36 @@ async function createNativeEngineHost({
           uid,
           opId,
           revision: Number(revision || 0),
-          baseFingerprint: String(baseFingerprint || ''),
+          expectedPrevRevision: Number(prevRevision || 0),
+          baseFingerprint: effectiveFp,
           candidateFile,
           removeOverlay: Boolean(payload.removeOverlay),
         },
         reloadTimeoutMs,
       )
     } catch (err) {
-      if (candidateAbs) {
-        try {
-          if (fs.existsSync(candidateAbs)) {
-            fs.rmSync(candidateAbs, { force: true })
-          }
-        } catch {}
-      }
-      if (err?.code === 'PARENT_IPC_TIMEOUT' || err?.rollbackFailed) {
+      try {
+        if (fs.existsSync(candidateAbs)) {
+          fs.rmSync(candidateAbs, { force: true })
+        }
+      } catch {}
+
+      const uncertain =
+        err?.code === 'PARENT_IPC_TIMEOUT' ||
+        err?.code === 'SHUTDOWN_TIMEOUT' ||
+        Boolean(err?.rollbackFailed)
+      if (uncertain) {
         err.rollbackFailed = true
-        profilePublisher?.markStateUncertain(
-          `reload-request uncertain (${uid}): ${err?.message || err}`,
-        )
+        const reason = `reload-request uncertain (${uid}, opId=${opId}): ${err?.message || err}`
+        persistUncertainState(reason, {
+          uid,
+          opId,
+          revision: Number(revision || 0),
+        })
+        profilePublisher?.markStateUncertain(reason)
+      } else {
+        // Explicit synchronous rejection from Rust before commit -> safe to clear journal.
+        clearPendingCommit()
       }
       throw err
     }
@@ -667,6 +834,11 @@ async function createNativeEngineHost({
     composerLib,
     getCurrentUid,
     readBaseProfileYaml,
+    writeManifestJson: (filePath, data) => {
+      atomicWriteJson(filePath, data)
+      clearPendingCommit()
+      clearUncertainState()
+    },
     getProtectedActiveNodeNames: async (uid) => {
       const names = new Set()
       const item = findProfileItem(uid)
@@ -725,38 +897,137 @@ async function createNativeEngineHost({
     writeLog: logToParent,
   })
 
-  // Startup self-heal: if persisted manifest has overlay refs for current profile
-  // and its committed runtime-overlay file is missing on disk, materialize it cleanly.
-  try {
-    const initialUid = sanitizeUidForFilename(getCurrentUid())
-    if (initialUid) {
-      const livePath = path.join(overlayDir, `${initialUid}.json`)
-      const refs = profilePublisher.getRefsForProfile(initialUid)
-      if (refs.length > 0 && !fs.existsSync(livePath)) {
-        const payload = buildOverlayPayloadForProfile(initialUid)
-        if (!payload.removeOverlay) {
-          atomicWriteFile(
-            livePath,
-            JSON.stringify(
-              {
-                version: 1,
-                uid: initialUid,
-                targetGroup: payload.targetGroup,
-                proxies: payload.proxies,
-              },
-              null,
-              2,
-            ),
-          )
+  /**
+   * N3 deterministic startup reconciliation against Rust's single commit point
+   * (`runtime-overlay/<uid>.json`). Runs BEFORE scheduler / auto-publish starts.
+   */
+  function reconcilePendingStateOnStartup() {
+    const pendingRes = readJsonStrict(pendingCommitPath)
+    const uncertainRes = readJsonStrict(uncertainStatePath)
+
+    if (pendingRes.exists) {
+      if (pendingRes.error || !pendingRes.data || !pendingRes.data.uid) {
+        const reason = '待决提交日志损坏，已保持自动发布暂停等待人工核对'
+        persistUncertainState(reason)
+        profilePublisher.markStateUncertain(reason)
+        return { action: 'paused_corrupt_pending' }
+      }
+      const pending = pendingRes.data
+      const safeUid = sanitizeUidForFilename(pending.uid)
+      if (!safeUid) {
+        const reason = '待决提交日志包含非法订阅 UID，已暂停自动发布'
+        persistUncertainState(reason)
+        profilePublisher.markStateUncertain(reason)
+        return { action: 'paused_invalid_pending_uid' }
+      }
+      const livePath = path.join(overlayDir, `${safeUid}.json`)
+      const liveRes = readJsonStrict(livePath)
+      if (liveRes.error) {
+        const reason = `运行覆盖层 ${safeUid}.json 损坏，无法对账，已暂停自动发布`
+        persistUncertainState(reason, { uid: safeUid, opId: pending.opId })
+        profilePublisher.markStateUncertain(reason)
+        return { action: 'paused_corrupt_overlay' }
+      }
+
+      const committed = liveRes.data
+      const committedMatchedNew =
+        Boolean(committed) &&
+        committed.opId === pending.opId &&
+        Number(committed.revision) === Number(pending.revision)
+
+      if (committedMatchedNew) {
+        // Rust DID commit this opId -> adopt nextEntry into manifest cleanly!
+        profilePublisher.reconcileProfileEntry(safeUid, pending.nextEntry, {
+          clearPaused: true,
+        })
+        clearPendingCommit()
+        clearUncertainState()
+        logToParent(
+          'INFO',
+          `Reconciled committed overlay opId=${pending.opId} (uid=${safeUid}, rev=${pending.revision}, removed=${Boolean(pending.removeOverlay)}).`,
+        )
+        return { action: 'adopted_committed', uid: safeUid, revision: pending.revision }
+      }
+
+      const expectedPrevRev = Number(pending.expectedPrevRevision || 0)
+      const committedMatchesPrev =
+        (!committed && expectedPrevRev === 0) ||
+        (Boolean(committed) &&
+          Number(committed.revision || 0) === expectedPrevRev &&
+          committed.opId !== pending.opId)
+
+      if (committedMatchesPrev) {
+        // Rust did NOT commit -> manifest stays at prevEntry, clear pending & unpause.
+        const currentEntry = profilePublisher.getProfileEntry(safeUid)
+        if (Number(currentEntry?.revision || 0) !== expectedPrevRev) {
+          profilePublisher.reconcileProfileEntry(safeUid, pending.prevEntry, {
+            clearPaused: true,
+          })
+        } else {
+          clearPendingCommit()
+          clearUncertainState()
+        }
+        logToParent(
+          'INFO',
+          `Reconciled uncommitted overlay opId=${pending.opId} (uid=${safeUid}, kept prev rev=${expectedPrevRev}).`,
+        )
+        return { action: 'kept_previous', uid: safeUid, revision: expectedPrevRev }
+      }
+
+      const reason = `覆盖层对账版本冲突（uid=${safeUid}, pendingRev=${pending.revision}, liveRev=${committed?.revision ?? 'none'}），已暂停自动发布`
+      persistUncertainState(reason, { uid: safeUid, opId: pending.opId })
+      profilePublisher.markStateUncertain(reason)
+      return { action: 'paused_conflict', uid: safeUid }
+    }
+
+    if (uncertainRes.exists) {
+      const reason =
+        uncertainRes.data?.reason || '上次提交状态未确认，已保持自动发布暂停'
+      profilePublisher.markStateUncertain(reason)
+      return { action: 'kept_paused' }
+    }
+
+    // First-time migration helper: only materialize if live file does not exist at all
+    // (never overwrite an existing `removed: true` tombstone or newer committed overlay!).
+    try {
+      const initialUid = sanitizeUidForFilename(getCurrentUid())
+      if (initialUid) {
+        const livePath = path.join(overlayDir, `${initialUid}.json`)
+        const entry = profilePublisher.getProfileEntry(initialUid)
+        if (
+          entry &&
+          Array.isArray(entry.refs) &&
+          entry.refs.length > 0 &&
+          !fs.existsSync(livePath)
+        ) {
+          const payload = buildOverlayPayloadForProfile(initialUid)
+          if (!payload.removeOverlay) {
+            atomicWriteJson(livePath, {
+              version: 1,
+              uid: initialUid,
+              revision: Number(entry.revision || 0),
+              opId: 'startup-materialize',
+              baseFingerprint: String(entry.baseFingerprint || ''),
+              removed: false,
+              targetGroup: payload.targetGroup,
+              proxies: payload.proxies,
+              createdGroups: payload.createdGroups,
+              groupAppends: payload.groupAppends,
+              catchAllRule: payload.catchAllRule,
+            })
+          }
         }
       }
+    } catch (err) {
+      logToParent(
+        'WARN',
+        `Initial runtime overlay check skipped: ${err?.message || err}`,
+      )
     }
-  } catch (err) {
-    logToParent(
-      'WARN',
-      `Initial runtime overlay check skipped: ${err?.message || err}`,
-    )
+    return { action: 'clean' }
   }
+
+  const startupReconciliation = reconcilePendingStateOnStartup()
 
   lineEngine = createLineEngine({
     mihomoBin: resolvedMihomoBin,
@@ -808,6 +1079,7 @@ async function createNativeEngineHost({
   if (bindHttp) {
     server = http.createServer(async (req, res) => {
       const sendJson = (status, data) => {
+        if (res.writableEnded || res.destroyed) return
         res.writeHead(status, {
           'Content-Type': 'application/json; charset=utf-8',
         })
@@ -916,50 +1188,90 @@ async function createNativeEngineHost({
   }
 
   /**
-   * N4 ordered bounded shutdown:
-   * 1. Stop accepting new HTTP requests immediately (503).
-   * 2. Call `lineEngine.disposeAndWait(timeoutMs)` while keeping parent IPC alive
-   *    so any already-committed reload can finish its round-trip cleanly and any
-   *    cancellable patrol/screen finishes killing children and removing temp dirs.
-   * 3. Wait for any in-flight serialized config mutation within remaining budget.
-   * 4. Close HTTP server, clean leftover candidates, cancel dangling IPC requests,
-   *    and emit `shutdown-ack`.
+   * N4 shared-deadline bounded shutdown:
+   * - Reserves a tail margin (min 500ms or 15% of budget) for persisting uncertain state,
+   *   cancelling dangling parent IPC, forcibly closing stuck HTTP connections, and
+   *   emitting `shutdown-ack` BEFORE Rust's hard-kill deadline.
    */
   async function gracefulShutdown({ timeoutMs = 6000 } = {}) {
     if (shutdownPromise) return shutdownPromise
     shuttingDown = true
-    const budgetMs = Math.max(200, Number(timeoutMs) || 6000)
-    const deadline = Date.now() + budgetMs
+    const budgetMs = Math.max(250, Number(timeoutMs) || 6000)
+    const tailMarginMs = Math.min(500, Math.max(80, Math.floor(budgetMs * 0.15)))
+    const drainDeadline = Date.now() + Math.max(100, budgetMs - tailMarginMs)
+
     shutdownPromise = (async () => {
-      const drain = await lineEngine.disposeAndWait(budgetMs)
-      const remaining = Math.max(50, deadline - Date.now())
+      const drainBudget = Math.max(50, drainDeadline - Date.now())
+      const drain = await lineEngine.disposeAndWait(drainBudget)
+
+      const remainingForQueue = Math.max(0, drainDeadline - Date.now())
       let mutationSettled = true
-      await Promise.race([
-        mutationQueue,
-        new Promise((resolve) =>
-          setTimeout(() => {
-            mutationSettled = false
-            resolve()
-          }, remaining),
-        ),
-      ])
-      if (server) {
-        await new Promise((resolve) => {
-          try {
-            server.close(() => resolve())
-          } catch {
-            resolve()
-          }
-        })
+      if (remainingForQueue > 0) {
+        let qTimer = null
+        await Promise.race([
+          mutationQueue,
+          new Promise((resolve) => {
+            qTimer = setTimeout(() => {
+              mutationSettled = false
+              resolve()
+            }, remainingForQueue)
+          }),
+        ])
+        if (qTimer) clearTimeout(qTimer)
+      } else {
+        // Probe whether mutationQueue is already resolved without waiting.
+        mutationSettled = await Promise.race([
+          mutationQueue.then(() => true),
+          new Promise((resolve) => setTimeout(() => resolve(false), 10)),
+        ])
       }
-      sweepStaleOverlayCandidates(overlayDir)
+
+      // Cancel dangling parent IPC requests FIRST so in-flight HTTP handlers unwind
+      // cleanly and never stall `server.close()`.
+      let hadDanglingReload = false
       for (const [id, pending] of pendingParentRequests.entries()) {
         clearTimeout(pending.timer)
-        pending.reject(new Error('Engine shutting down'))
+        if (pending.type === 'reload-request') {
+          hadDanglingReload = true
+        }
+        const err = new Error('Engine shutdown deadline reached')
+        err.code = 'SHUTDOWN_TIMEOUT'
+        pending.reject(err)
         pendingParentRequests.delete(id)
       }
+      if (hadDanglingReload) {
+        mutationSettled = false
+        persistUncertainState('关停超时时仍有在途重载请求，重启后将按覆盖层版本对账')
+        // Yield a microtask turn so the unwinding catch block finishes cleanly.
+        await new Promise((resolve) => setTimeout(resolve, 15))
+      }
+
+      if (server) {
+        await Promise.race([
+          new Promise((resolve) => {
+            try {
+              server.close(() => resolve())
+              if (typeof server.closeAllConnections === 'function') {
+                server.closeAllConnections()
+              }
+            } catch {
+              resolve()
+            }
+          }),
+          new Promise((resolve) => setTimeout(resolve, 250)),
+        ])
+      }
+
+      if (!hadDanglingReload) {
+        sweepStaleOverlayCandidates(overlayDir)
+      }
+
+      const settled = Boolean(
+        drain.settled && mutationSettled && !hadDanglingReload,
+      )
       const summary = {
-        settled: Boolean(drain.settled && mutationSettled),
+        settled,
+        timedOut: !settled,
         patrolRunning: Boolean(drain.patrolRunning),
         screenRunning: Boolean(drain.screenRunning),
       }
@@ -974,6 +1286,9 @@ async function createNativeEngineHost({
     token,
     engineDir: resolvedEngineDir,
     overlayDir,
+    pendingCommitPath,
+    uncertainStatePath,
+    startupReconciliation,
     lineEngine,
     profilePublisher,
     composerLib,

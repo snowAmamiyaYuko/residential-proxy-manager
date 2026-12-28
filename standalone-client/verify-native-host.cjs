@@ -100,10 +100,16 @@ function writeSyntheticAppHome(appHome, { current, profiles }) {
 }
 
 /**
- * Simulated Rust parent applying the exact N3 contract:
- * - Reads current profile from profiles.yaml
- * - Rejects PROFILE_CHANGED without touching U's live file
- * - Commits candidate -> live atomically (or removes live on removeOverlay)
+ * Simulated Rust parent applying the exact N3 single-commit-point contract:
+ * - Reads `profiles.yaml` and verifies active UID (`PROFILE_CHANGED`) AND
+ *   base YAML SHA-256 (`BASE_PROFILE_CHANGED`) AND `expectedPrevRevision`
+ *   (`REVISION_CONFLICT`).
+ * - Atomically renames `candidateFile` -> `${uid}.json` for BOTH normal
+ *   overlays AND `removed: true` tombstones.
+ * - `onReload` may return:
+ *   - `'DROP'` (timeout before commit)
+ *   - `'COMMIT_THEN_DROP'` (commit live file first, then drop reply!)
+ *   - `{ ok: false, ... }` (explicit synchronous rejection)
  */
 function createSimulatedRustParent({
   appHome,
@@ -119,6 +125,43 @@ function createSimulatedRustParent({
   }
   const setActiveNames = (names) => {
     activeNames = [...names]
+  }
+  const readActiveProfileInfo = () => {
+    const rawProfiles = fs.readFileSync(
+      path.join(appHome, 'profiles.yaml'),
+      'utf8',
+    )
+    const curMatch = /^current:\s*(\S+)/m.exec(rawProfiles)
+    const activeUid = curMatch ? curMatch[1].trim() : ''
+    const fileRe = new RegExp(
+      `-\\s+uid:\\s*${activeUid.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}[\\s\\S]*?\\n\\s+file:\\s*(\\S+)`,
+    )
+    const fileMatch = activeUid ? fileRe.exec(rawProfiles) : null
+    const fileName = fileMatch ? fileMatch[1].trim() : ''
+    const baseYaml = fileName
+      ? fs.readFileSync(path.join(appHome, 'profiles', fileName), 'utf8')
+      : ''
+    return { activeUid, baseFp: sha256(baseYaml) }
+  }
+  const cleanupCandidate = (msg) => {
+    if (!msg.candidateFile) return
+    const candAbs = path.join(overlayDir, msg.candidateFile)
+    try {
+      if (fs.existsSync(candAbs)) fs.rmSync(candAbs, { force: true })
+    } catch {}
+  }
+  const commitCandidate = (msg) => {
+    const livePath = path.join(overlayDir, `${msg.uid}.json`)
+    if (msg.candidateFile) {
+      const candAbs = path.join(overlayDir, msg.candidateFile)
+      assert.ok(
+        fs.existsSync(candAbs),
+        'Candidate overlay must exist before commit',
+      )
+      fs.renameSync(candAbs, livePath)
+    } else if (msg.removeOverlay) {
+      if (fs.existsSync(livePath)) fs.rmSync(livePath, { force: true })
+    }
   }
   const send = (msg) => {
     events.push(msg)
@@ -147,16 +190,12 @@ function createSimulatedRustParent({
     }
     if (msg.type === 'reload-request') {
       const run = async () => {
+        let decision = null
         if (typeof onReload === 'function') {
-          const decision = await onReload(msg)
-          if (decision === 'DROP') return // simulate IPC timeout
-          if (decision && decision.ok === false) {
-            if (msg.candidateFile) {
-              const candAbs = path.join(overlayDir, msg.candidateFile)
-              try {
-                if (fs.existsSync(candAbs)) fs.rmSync(candAbs, { force: true })
-              } catch {}
-            }
+          decision = await onReload(msg)
+          if (decision === 'DROP') return // simulate IPC timeout before commit
+          if (decision && typeof decision === 'object' && decision.ok === false) {
+            cleanupCandidate(msg)
             hostRef.handleParentReply({
               type: 'reload-response',
               id: msg.id,
@@ -165,20 +204,9 @@ function createSimulatedRustParent({
             return
           }
         }
-        // Check active UID in profiles.yaml (mirrors Rust Config::profiles)
-        const rawProfiles = fs.readFileSync(
-          path.join(appHome, 'profiles.yaml'),
-          'utf8',
-        )
-        const m = /^current:\s*(\S+)/m.exec(rawProfiles)
-        const activeUid = m ? m[1].trim() : ''
+        const { activeUid, baseFp } = readActiveProfileInfo()
         if (activeUid !== msg.uid) {
-          if (msg.candidateFile) {
-            const candAbs = path.join(overlayDir, msg.candidateFile)
-            try {
-              if (fs.existsSync(candAbs)) fs.rmSync(candAbs, { force: true })
-            } catch {}
-          }
+          cleanupCandidate(msg)
           hostRef.handleParentReply({
             type: 'reload-response',
             id: msg.id,
@@ -188,18 +216,45 @@ function createSimulatedRustParent({
           })
           return
         }
+        if (msg.baseFingerprint && baseFp !== msg.baseFingerprint) {
+          cleanupCandidate(msg)
+          hostRef.handleParentReply({
+            type: 'reload-response',
+            id: msg.id,
+            ok: false,
+            code: 'BASE_PROFILE_CHANGED',
+            error: `Base profile mutated for ${msg.uid}`,
+          })
+          return
+        }
         const livePath = path.join(overlayDir, `${msg.uid}.json`)
-        if (msg.removeOverlay) {
-          if (fs.existsSync(livePath)) fs.rmSync(livePath, { force: true })
-        } else {
-          const candAbs = path.join(overlayDir, msg.candidateFile)
-          assert.ok(fs.existsSync(candAbs), 'Candidate overlay must exist before commit')
-          fs.renameSync(candAbs, livePath)
+        if (
+          typeof msg.expectedPrevRevision === 'number' &&
+          fs.existsSync(livePath)
+        ) {
+          const prevLive = JSON.parse(fs.readFileSync(livePath, 'utf8'))
+          if (Number(prevLive.revision) !== msg.expectedPrevRevision) {
+            cleanupCandidate(msg)
+            hostRef.handleParentReply({
+              type: 'reload-response',
+              id: msg.id,
+              ok: false,
+              code: 'REVISION_CONFLICT',
+              error: `Expected prev rev ${msg.expectedPrevRevision}, got ${prevLive.revision}`,
+            })
+            return
+          }
+        }
+        commitCandidate(msg)
+        if (decision === 'COMMIT_THEN_DROP') {
+          return // Rust committed live file, reply lost before reaching Node!
         }
         hostRef.handleParentReply({
           type: 'reload-response',
           id: msg.id,
           ok: true,
+          committedOpId: msg.opId,
+          committedRevision: msg.revision,
         })
       }
       void run()
@@ -499,7 +554,7 @@ async function testN2RealSharedModulesAndProviders() {
     assert.ok(activeAfterRestart.proxies.some((p) => p.name === 'Tokyo'))
     assert.ok(activeAfterRestart.proxies.some((p) => p.name === 'HK-01'))
 
-    // 5. Unfavorite last exit removes overlay file and clears manifest cleanly
+    // 5. Unfavorite last exit commits removed=true tombstone and clears manifest cleanly
     const remRes = await host2.lineEngine.toggleFavorite({
       key: fav.key,
       label: 'Tokyo',
@@ -508,10 +563,170 @@ async function testN2RealSharedModulesAndProviders() {
     assert.equal(remRes.ok, true)
     assert.equal(remRes.synced, true)
     assert.equal(host2.profilePublisher.getRefsForProfile('u1').length, 0)
-    assert.equal(fs.existsSync(path.join(overlayDir, 'u1.json')), false)
+    const tombstone = JSON.parse(
+      fs.readFileSync(path.join(overlayDir, 'u1.json'), 'utf8'),
+    )
+    assert.equal(tombstone.removed, true)
+    assert.equal(tombstone.revision, 2)
+    assert.deepEqual(tombstone.proxies, [])
+    assert.equal(
+      host2.getActiveConfig('u1').proxies.some((p) => p.name === 'Tokyo'),
+      false,
+    )
 
     await host2.gracefulShutdown({ timeoutMs: 2000 })
-    console.log('[PASS] N2 real shared module parity (fronts, file provider expansion, Alpha targetGroup, restart consistency, unfavorite cleanup) verified.')
+    console.log('[PASS] N2a real shared module parity (fronts, file provider expansion, Alpha targetGroup, restart consistency, unfavorite tombstone) verified.')
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+}
+
+async function testN2FourSubscriptionShapesDeltaMatrix() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-n2-shapes-'))
+  try {
+    const appHome = path.join(tmp, 'appdata')
+    const engineDir = path.join(appHome, 'line-engine')
+    const overlayDir = path.join(engineDir, 'runtime-overlay')
+    const shapes = [
+      {
+        uid: 's_alpha',
+        name: 'AlphaSelect',
+        file: 's_alpha.yaml',
+        yaml: `proxies:\n  - name: HK-01\n    type: http\n    server: 198.51.100.1\n    port: 443\nproxy-groups:\n  - name: Alpha\n    type: select\n    proxies:\n      - HK-01\nrules:\n  - MATCH,Alpha\n`,
+        expectTarget: 'Alpha',
+        expectCreatedNames: [],
+        expectAppends: [{ name: 'Alpha', add: ['Tokyo'] }],
+        expectCatchAll: null,
+      },
+      {
+        uid: 's_direct',
+        name: 'NoGroupDirect',
+        file: 's_direct.yaml',
+        yaml: `proxies:\n  - name: HK-01\n    type: http\n    server: 198.51.100.1\n    port: 443\nrules:\n  - MATCH,DIRECT\n`,
+        expectTarget: 'Proxies',
+        expectCreatedNames: ['Proxies'],
+        expectFirstMember: 'DIRECT',
+        expectAppends: [],
+        expectCatchAll: 'MATCH,Proxies',
+      },
+      {
+        uid: 's_auto',
+        name: 'AutoUrlTestOnly',
+        file: 's_auto.yaml',
+        yaml: `proxies:\n  - name: HK-01\n    type: http\n    server: 198.51.100.1\n    port: 443\nproxy-groups:\n  - name: Auto\n    type: url-test\n    url: http://www.gstatic.com/generate_204\n    interval: 300\n    proxies:\n      - HK-01\nrules:\n  - MATCH,Auto\n`,
+        expectTarget: 'Proxies',
+        expectCreatedNames: ['Proxies'],
+        expectFirstMember: 'Auto',
+        expectAppends: [],
+        expectCatchAll: 'MATCH,Proxies',
+      },
+      {
+        uid: 's_japan',
+        name: 'UnrelatedJapanDirect',
+        file: 's_japan.yaml',
+        yaml: `proxies:\n  - name: HK-01\n    type: http\n    server: 198.51.100.1\n    port: 443\nproxy-groups:\n  - name: Japan\n    type: select\n    proxies:\n      - HK-01\nrules:\n  - MATCH,DIRECT\n`,
+        expectTarget: 'Proxies',
+        expectCreatedNames: ['Proxies'],
+        expectFirstMember: 'DIRECT',
+        expectAppends: [],
+        expectCatchAll: 'MATCH,Proxies',
+      },
+    ]
+
+    writeSyntheticAppHome(appHome, {
+      current: 's_alpha',
+      profiles: shapes,
+    })
+    const fav = writeSyntheticCandidate(engineDir, {
+      label: 'Tokyo',
+      server: '192.0.2.10',
+      port: 1194,
+    })
+
+    const parent = createSimulatedRustParent({ appHome, overlayDir })
+    const host = await createNativeEngineHost({
+      appHome,
+      engineDir,
+      mihomoBin: 'mihomo',
+      sendParentMessage: parent.send,
+      autoSchedule: false,
+      bindHttp: false,
+    })
+    parent.setHost(host)
+
+    for (const shape of shapes) {
+      writeSyntheticAppHome(appHome, {
+        current: shape.uid,
+        profiles: shapes,
+      })
+      const add = await host.lineEngine.toggleFavorite({
+        key: fav.key,
+        label: 'Tokyo',
+        favorite: true,
+      })
+      assert.equal(add.ok, true)
+      assert.equal(add.synced, true)
+
+      const live = JSON.parse(
+        fs.readFileSync(path.join(overlayDir, `${shape.uid}.json`), 'utf8'),
+      )
+      assert.equal(live.removed, false)
+      assert.equal(live.targetGroup, shape.expectTarget)
+      // Minimal delta guarantee: NEVER copies base proxy HK-01 into overlay JSON!
+      assert.deepEqual(
+        live.proxies.map((p) => p.name),
+        ['Tokyo'],
+      )
+      assert.deepEqual(
+        live.createdGroups.map((g) => g.name),
+        shape.expectCreatedNames,
+      )
+      if (shape.expectFirstMember) {
+        assert.equal(live.createdGroups[0].proxies[0], shape.expectFirstMember)
+        assert.ok(live.createdGroups[0].proxies.includes('Tokyo'))
+      }
+      assert.deepEqual(live.groupAppends, shape.expectAppends)
+      assert.equal(live.catchAllRule, shape.expectCatchAll)
+      // Base YAML untouched on disk
+      assert.equal(
+        fs.readFileSync(path.join(appHome, 'profiles', shape.file), 'utf8'),
+        shape.yaml,
+      )
+    }
+
+    // Revoking on UnrelatedJapanDirect leaves removed=true tombstone and original MATCH,DIRECT after restart
+    const rem = await host.lineEngine.toggleFavorite({
+      key: fav.key,
+      label: 'Tokyo',
+      favorite: false,
+    })
+    assert.equal(rem.ok, true)
+    assert.equal(rem.synced, true)
+    const revTombstone = JSON.parse(
+      fs.readFileSync(path.join(overlayDir, 's_japan.json'), 'utf8'),
+    )
+    assert.equal(revTombstone.removed, true)
+    assert.deepEqual(revTombstone.createdGroups, [])
+    assert.equal(revTombstone.catchAllRule, null)
+    await host.gracefulShutdown({ timeoutMs: 2000 })
+
+    const host2 = await createNativeEngineHost({
+      appHome,
+      engineDir,
+      mihomoBin: 'mihomo',
+      sendParentMessage: parent.send,
+      autoSchedule: false,
+      bindHttp: false,
+    })
+    const cfgAfterRevoke = host2.getActiveConfig('s_japan')
+    assert.deepEqual(
+      cfgAfterRevoke['proxy-groups'].map((g) => g.name),
+      ['Japan'],
+    )
+    assert.deepEqual(cfgAfterRevoke.rules, ['MATCH,DIRECT'])
+    await host2.gracefulShutdown({ timeoutMs: 2000 })
+
+    console.log('[PASS] N2b 4-subscription-shape minimal delta parity (Alpha, NoGroup DIRECT, Auto url-test, Unrelated Japan + revoke) verified.')
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
@@ -632,8 +847,8 @@ async function testN3TransactionalCommitRollbackAndProfileSwitch() {
     assert.equal(fs.readFileSync(liveUPath, 'utf8'), initialLiveBytes)
     assert.equal(fs.existsSync(path.join(overlayDir, 'V.json')), false)
 
-    // Case 3c: Switch back to U, simulate lost parent confirmation (timeout) ->
-    // live U.json stays intact, candidate cleaned, publisher pauses auto-publish.
+    // Case 3c: Switch back to U, simulate lost parent confirmation BEFORE commit (timeout) ->
+    // live U.json stays intact, candidate cleaned, publisher pauses auto-publish & persists journal.
     writeSyntheticAppHome(appHome, {
       current: 'U',
       profiles: [
@@ -659,9 +874,207 @@ async function testN3TransactionalCommitRollbackAndProfileSwitch() {
       .filter((f) => f.includes('.candidate.'))
     assert.deepEqual(leftovers, [])
     assert.equal(host.profilePublisher.isAutoPublishPaused().paused, true)
-
+    assert.equal(fs.existsSync(host.pendingCommitPath), true)
+    assert.equal(fs.existsSync(host.uncertainStatePath), true)
     await host.gracefulShutdown({ timeoutMs: 2000 })
-    console.log('[PASS] N3 transactional candidate overlay, rejection rollback, U->V switch guard, and timeout uncertainty pause verified.')
+
+    // Case 3d: Restart after pre-commit timeout -> reconciles to rev=1 (kept_previous) & unpauses
+    {
+      const parentRec = createSimulatedRustParent({ appHome, overlayDir })
+      const hostRec = await createNativeEngineHost({
+        appHome,
+        engineDir,
+        mihomoBin: 'mihomo',
+        sendParentMessage: parentRec.send,
+        autoSchedule: false,
+        bindHttp: false,
+      })
+      parentRec.setHost(hostRec)
+      assert.equal(hostRec.startupReconciliation.action, 'kept_previous')
+      assert.equal(hostRec.profilePublisher.isAutoPublishPaused().paused, false)
+      assert.deepEqual(
+        hostRec.profilePublisher.getRefsForProfile('U').map((r) => r.name),
+        ['Osaka'],
+      )
+      assert.equal(fs.existsSync(hostRec.pendingCommitPath), false)
+      assert.equal(fs.existsSync(hostRec.uncertainStatePath), false)
+
+      // Case 3e: COMMIT_THEN_DROP (Rust committed Sapporo rev=2, reply lost) ->
+      // restart deterministically adopts rev=2 so manifest & live overlay stay identical!
+      let postCommitMode = 'COMMIT_THEN_DROP'
+      const parent3e = createSimulatedRustParent({
+        appHome,
+        overlayDir,
+        onReload: async () => postCommitMode,
+      })
+      await hostRec.gracefulShutdown({ timeoutMs: 2000 })
+      const host3e = await createNativeEngineHost({
+        appHome,
+        engineDir,
+        mihomoBin: 'mihomo',
+        sendParentMessage: parent3e.send,
+        autoSchedule: false,
+        bindHttp: false,
+        reloadTimeoutMs: 180,
+      })
+      parent3e.setHost(host3e)
+      const lostAdd = await host3e.lineEngine.toggleFavorite({
+        key: fav2.key,
+        label: 'Sapporo',
+        favorite: true,
+      })
+      assert.equal(lostAdd.synced, false)
+      assert.equal(host3e.profilePublisher.isAutoPublishPaused().paused, true)
+      assert.equal(
+        JSON.parse(fs.readFileSync(liveUPath, 'utf8')).revision,
+        2,
+      )
+      await host3e.gracefulShutdown({ timeoutMs: 2000 })
+
+      const parent3eRec = createSimulatedRustParent({ appHome, overlayDir })
+      const host3eRec = await createNativeEngineHost({
+        appHome,
+        engineDir,
+        mihomoBin: 'mihomo',
+        sendParentMessage: parent3eRec.send,
+        autoSchedule: false,
+        bindHttp: false,
+      })
+      parent3eRec.setHost(host3eRec)
+      assert.equal(host3eRec.startupReconciliation.action, 'adopted_committed')
+      assert.equal(host3eRec.startupReconciliation.revision, 2)
+      assert.equal(host3eRec.profilePublisher.isAutoPublishPaused().paused, false)
+      assert.deepEqual(
+        host3eRec.profilePublisher.getRefsForProfile('U').map((r) => r.name),
+        ['Osaka', 'Sapporo'],
+      )
+
+      // Case 3f: COMMIT_THEN_DROP on DELETE LAST FAVORITE (tombstone) ->
+      // remove Osaka normally (rev=3), then remove last Sapporo with COMMIT_THEN_DROP (rev=4),
+      // restart -> Sapporo stays deleted (NEVER resurrected)!
+      const remOsaka = await host3eRec.lineEngine.toggleFavorite({
+        key: fav.key,
+        label: 'Osaka',
+        favorite: false,
+      })
+      assert.equal(remOsaka.synced, true)
+      assert.equal(
+        JSON.parse(fs.readFileSync(liveUPath, 'utf8')).revision,
+        3,
+      )
+      await host3eRec.gracefulShutdown({ timeoutMs: 2000 })
+
+      const parent3f = createSimulatedRustParent({
+        appHome,
+        overlayDir,
+        onReload: async () => 'COMMIT_THEN_DROP',
+      })
+      const host3f = await createNativeEngineHost({
+        appHome,
+        engineDir,
+        mihomoBin: 'mihomo',
+        sendParentMessage: parent3f.send,
+        autoSchedule: false,
+        bindHttp: false,
+        reloadTimeoutMs: 180,
+      })
+      parent3f.setHost(host3f)
+      const lostDel = await host3f.lineEngine.toggleFavorite({
+        key: fav2.key,
+        label: 'Sapporo',
+        favorite: false,
+      })
+      assert.equal(lostDel.synced, false)
+      const liveAfterDel = JSON.parse(fs.readFileSync(liveUPath, 'utf8'))
+      assert.equal(liveAfterDel.removed, true)
+      assert.equal(liveAfterDel.revision, 4)
+      await host3f.gracefulShutdown({ timeoutMs: 2000 })
+
+      const parent3fRec = createSimulatedRustParent({ appHome, overlayDir })
+      const host3fRec = await createNativeEngineHost({
+        appHome,
+        engineDir,
+        mihomoBin: 'mihomo',
+        sendParentMessage: parent3fRec.send,
+        autoSchedule: false,
+        bindHttp: false,
+      })
+      parent3fRec.setHost(host3fRec)
+      assert.equal(host3fRec.startupReconciliation.action, 'adopted_committed')
+      assert.equal(host3fRec.startupReconciliation.revision, 4)
+      assert.equal(host3fRec.profilePublisher.getRefsForProfile('U').length, 0)
+      assert.equal(
+        host3fRec.getActiveConfig('U').proxies.some((p) => p.name === 'Sapporo'),
+        false,
+        'Deleted last favorite must NEVER resurrect after restart',
+      )
+      await host3fRec.gracefulShutdown({ timeoutMs: 2000 })
+    }
+
+    // Case 3g: Corrupted pending-commit.json -> autoPublishPaused PERSISTS across restart
+    {
+      fs.writeFileSync(path.join(engineDir, 'pending-commit.json'), '{broken', 'utf8')
+      const parent3g = createSimulatedRustParent({ appHome, overlayDir })
+      const host3g = await createNativeEngineHost({
+        appHome,
+        engineDir,
+        mihomoBin: 'mihomo',
+        sendParentMessage: parent3g.send,
+        autoSchedule: false,
+        bindHttp: false,
+      })
+      parent3g.setHost(host3g)
+      assert.equal(host3g.startupReconciliation.action, 'paused_corrupt_pending')
+      assert.equal(host3g.profilePublisher.isAutoPublishPaused().paused, true)
+      await host3g.gracefulShutdown({ timeoutMs: 2000 })
+      fs.rmSync(path.join(engineDir, 'pending-commit.json'), { force: true })
+      fs.rmSync(path.join(engineDir, 'uncertain-state.json'), { force: true })
+    }
+
+    // Case 3h: Same-UID base YAML mutation (Proxies -> NewRoute) during live-proxies-request ->
+    // rejected with BASE_PROFILE_CHANGED; old manifest & live overlay remain untouched!
+    {
+      let mutateBaseOnce = true
+      const liveBytesBefore = fs.readFileSync(liveUPath, 'utf8')
+      const fav3 = writeSyntheticCandidate(engineDir, {
+        label: 'Nagoya',
+        server: '192.0.2.22',
+        port: 1194,
+      })
+      const parent3h = createSimulatedRustParent({
+        appHome,
+        overlayDir,
+        onLiveProxies: async () => {
+          if (mutateBaseOnce) {
+            mutateBaseOnce = false
+            const mutatedYaml = yamlU.replace(/Proxies/g, 'NewRoute')
+            fs.writeFileSync(path.join(appHome, 'profiles', 'u.yaml'), mutatedYaml, 'utf8')
+          }
+          return { ok: true, activeNames: ['FrontU'] }
+        },
+      })
+      const host3h = await createNativeEngineHost({
+        appHome,
+        engineDir,
+        mihomoBin: 'mihomo',
+        sendParentMessage: parent3h.send,
+        autoSchedule: false,
+        bindHttp: false,
+      })
+      parent3h.setHost(host3h)
+      const mutRes = await host3h.lineEngine.toggleFavorite({
+        key: fav3.key,
+        label: 'Nagoya',
+        favorite: true,
+      })
+      assert.equal(mutRes.synced, false)
+      assert.match(mutRes.syncError || '', /基础订阅/)
+      assert.equal(fs.readFileSync(liveUPath, 'utf8'), liveBytesBefore)
+      assert.equal(host3h.profilePublisher.getRefsForProfile('U').length, 0)
+      await host3h.gracefulShutdown({ timeoutMs: 2000 })
+    }
+
+    console.log('[PASS] N3 single-commit-point reconciliation (reject, U->V switch, pre-commit timeout, post-commit dropped add & tombstone delete, corrupt pause persistence, same-UID base mutation) verified.')
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
@@ -869,7 +1282,126 @@ async function testN4OrderedBoundedShutdown() {
       assert.equal(fs.existsSync(path.join(overlayDir, 'u1.json')), true)
     }
 
-    console.log('[PASS] N4 ordered bounded shutdown across patrol, pre-commit screen, and committing reload verified.')
+    // 4d: Real loopback HTTP POST /api/line-engine/favorite with slow reload exceeding
+    // shutdown budget -> 503 for new requests, shutdown-ack emitted strictly BEFORE
+    // timeoutMs + 400ms (never waiting 8.5s!), and deterministic restart recovery for
+    // both uncommitted and late-committed outcomes.
+    for (const lateCommit of [false, true]) {
+      const appHome = path.join(tmp, `http-slow-${lateCommit ? 'committed' : 'dropped'}`)
+      const engineDir = path.join(appHome, 'line-engine')
+      const overlayDir = path.join(engineDir, 'runtime-overlay')
+      writeSyntheticAppHome(appHome, {
+        current: 'u1',
+        profiles: [{ uid: 'u1', name: 'U1', file: 'u1.yaml', yaml: baseYaml }],
+      })
+      const favSlow = writeSyntheticCandidate(engineDir, {
+        label: 'Fukuoka',
+        server: '192.0.2.91',
+        port: 1194,
+      })
+      let slowReloadEnteredResolve
+      const slowReloadEntered = new Promise((r) => {
+        slowReloadEnteredResolve = r
+      })
+      let slowMsgCaptured = null
+      const parent = createSimulatedRustParent({
+        appHome,
+        overlayDir,
+        onReload: async (msg) => {
+          slowMsgCaptured = msg
+          slowReloadEnteredResolve()
+          await new Promise((r) => {
+            const t = setTimeout(r, 8500)
+            if (typeof t.unref === 'function') t.unref()
+          })
+          return 'DROP'
+        },
+      })
+      const host = await createNativeEngineHost({
+        appHome,
+        engineDir,
+        mihomoBin: 'mihomo',
+        sendParentMessage: parent.send,
+        autoSchedule: false,
+        bindHttp: true,
+        reloadTimeoutMs: 15000,
+      })
+      parent.setHost(host)
+
+      const headers = {
+        Authorization: `Bearer ${host.token}`,
+        'Content-Type': 'application/json',
+      }
+      // Fire real loopback HTTP mutation that blocks on slow reload-request
+      const inFlightHttp = fetch(
+        `http://127.0.0.1:${host.port}/api/line-engine/favorite`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ key: favSlow.key, label: 'Fukuoka', favorite: true }),
+        },
+      ).catch(() => null)
+
+      await slowReloadEntered
+
+      // If simulating late Rust commit right before shutdown finishes, commit live overlay first
+      if (lateCommit && slowMsgCaptured?.candidateFile) {
+        fs.renameSync(
+          path.join(overlayDir, slowMsgCaptured.candidateFile),
+          path.join(overlayDir, `${slowMsgCaptured.uid}.json`),
+        )
+      }
+
+      const t0 = Date.now()
+      const shutdownPromise = host.gracefulShutdown({ timeoutMs: 1200 })
+      const probe503 = await fetch(
+        `http://127.0.0.1:${host.port}/api/line-engine/status`,
+        { headers: { Authorization: `Bearer ${host.token}` } },
+      ).catch(() => ({ status: 503 }))
+      assert.equal(probe503.status, 503)
+
+      const summary = await shutdownPromise
+      const elapsedMs = Date.now() - t0
+      await inFlightHttp
+
+      assert.equal(summary.settled, false)
+      assert.equal(summary.timedOut, true)
+      assert.ok(
+        elapsedMs < 1700,
+        `Bounded shutdown exceeded budget: ${elapsedMs}ms (must NOT wait 8500ms)`,
+      )
+      const ackEvent = parent.events.find((e) => e.type === 'shutdown-ack')
+      assert.ok(ackEvent, 'shutdown-ack must be emitted before exit')
+      assert.equal(ackEvent.timedOut, true)
+      assert.equal(fs.existsSync(host.pendingCommitPath), true)
+      assert.equal(fs.existsSync(host.uncertainStatePath), true)
+
+      // Restart fresh host -> deterministic reconciliation matches Rust's live file!
+      const parentRec = createSimulatedRustParent({ appHome, overlayDir })
+      const hostRec = await createNativeEngineHost({
+        appHome,
+        engineDir,
+        mihomoBin: 'mihomo',
+        sendParentMessage: parentRec.send,
+        autoSchedule: false,
+        bindHttp: false,
+      })
+      parentRec.setHost(hostRec)
+      if (lateCommit) {
+        assert.equal(hostRec.startupReconciliation.action, 'adopted_committed')
+        assert.deepEqual(
+          hostRec.profilePublisher.getRefsForProfile('u1').map((r) => r.name),
+          ['Fukuoka'],
+        )
+      } else {
+        assert.equal(hostRec.startupReconciliation.action, 'kept_previous')
+        assert.deepEqual(hostRec.profilePublisher.getRefsForProfile('u1'), [])
+      }
+      assert.equal(hostRec.profilePublisher.isAutoPublishPaused().paused, false)
+      await hostRec.gracefulShutdown({ timeoutMs: 1000 })
+    }
+
+    console.log('[PASS] N4 ordered bounded shutdown across patrol, pre-commit screen, committing reload, and over-budget real HTTP reload + restart recovery verified.')
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
@@ -949,12 +1481,35 @@ async function testIP1MixedFallbackClassification() {
   )
   assert.equal(obs4.state, 'failed')
 
-  console.log('[PASS] IP1 mixed lookup-service + network fallback classification matrix verified.')
+  // 5. Primary unparseable non-JSON HTML body + Fallback timeout ->
+  // classified as INVALID_IP_REPLY lookup-service error (unknown, not false offline)
+  let caught5 = null
+  try {
+    await readPublicIpWithDeps(1080, undefined, {
+      httpGetFn: async () => '<html><body>502 Bad Gateway</body></html>',
+      httpsDownloadFn: async () => {
+        throw new Error('my.ippure.com timed out')
+      },
+    })
+  } catch (err) {
+    caught5 = err
+  }
+  assert.ok(caught5)
+  assert.equal(isIpLookupServiceError(caught5), true)
+  const obs5 = combinePatrolObservation(
+    { name: 'Tokyo' },
+    toPatrolProbeOutcome(caught5),
+    toPatrolProbeOutcome(caught5),
+  )
+  assert.equal(obs5.state, 'unknown')
+
+  console.log('[PASS] IP1 mixed lookup-service + network fallback classification matrix (incl. non-JSON body) verified.')
 }
 
 async function main() {
   await testN1OutOfRepoIsolatedBundle()
   await testN2RealSharedModulesAndProviders()
+  await testN2FourSubscriptionShapesDeltaMatrix()
   await testN3TransactionalCommitRollbackAndProfileSwitch()
   await testN4OrderedBoundedShutdown()
   await testIP1MixedFallbackClassification()
