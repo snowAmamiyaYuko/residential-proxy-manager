@@ -2,11 +2,16 @@ import { createElement, type ContextType } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 
-import type { useHomeChain } from '@/hooks/use-home-chain'
+import {
+  buildHomeChainChoices,
+  validateExitSelectionTarget,
+  type useHomeChain,
+} from '@/hooks/use-home-chain'
 import { LineArchiveContext } from '@/hooks/use-line-archive'
 import zhHome from '@/locales/zh/home.json'
 import type { Archive, Check, LineRecord } from '@/services/line-archive'
 import { resolveLineStatus } from '@/services/line-status'
+import type { ProxyViewV1 } from '@/types/proxy-view'
 
 import { LineDashboard } from './line-dashboard'
 import { LineDetails } from './line-details'
@@ -326,5 +331,456 @@ describe('Batch E1 · UI-03 component rendering invariants', () => {
     expect(html).toContain(`${zh.enabled} · ${zh.changed}`)
     expect(html).toContain('历史成绩 · 旧 IP 198.51.100.10')
     expect(html).toContain('203.0.113.42')
+  })
+
+  it('prevents same-name different-endpoint misattribution and blocks conflicting double-click under both check orders (Round 33 E1-1)', () => {
+    const favoriteF = makeLine({
+      key: 'k-tokyo-shared',
+      profileId: 'OVPN TCP 192.0.2.8:1194 FFFFFFFF',
+      label: 'Tokyo',
+      location: '日本 东京',
+      ip: '198.51.100.8',
+      delay: 75,
+    })
+
+    const checkFUp: Check = {
+      at: 1798509600000,
+      key: 'k-tokyo-shared',
+      endpoint: 'openvpn|tcp||192.0.2.8:1194',
+      state: 'ok',
+      ip: '198.51.100.8',
+      ms: 75,
+    }
+    const checkADown: Check = {
+      at: 1798509600000,
+      key: 'k-tokyo-shared',
+      endpoint: 'openvpn|tcp||192.0.2.9:1194',
+      state: 'failed',
+      ip: '',
+    }
+
+    const view = {
+      standalone: ['HK-01', 'Tokyo'],
+      groups: [
+        {
+          name: 'Proxy',
+          type: 'Selector',
+          now: 'HK-01 -> Tokyo',
+          members: [
+            { kind: 'node', recordId: 'HK-01', name: 'HK-01' },
+            { kind: 'node', recordId: 'Tokyo', name: 'Tokyo' },
+          ],
+        },
+      ],
+      records: {
+        'HK-01': {
+          name: 'HK-01',
+          type: 'Shadowsocks',
+          history: [],
+          source: { kind: 'core', proxyName: 'HK-01' },
+        },
+        Tokyo: {
+          name: 'Tokyo',
+          type: 'OpenVPN',
+          history: [],
+          source: { kind: 'core', proxyName: 'Tokyo' },
+        },
+      },
+    } as unknown as ProxyViewV1
+
+    const profile = {
+      uid: 'u1',
+      proxy_chains: { Proxy: { name: 'HK-01 -> Tokyo', nodes: ['HK-01', 'Tokyo'] } },
+    } as unknown as IProfileItem
+
+    // Runtime profile has exit A at 192.0.2.9:1194 (different endpoint from favorite F at 192.0.2.8:1194)
+    const runtimeCfgConflict = {
+      proxies: [
+        { name: 'HK-01', type: 'ss', server: '198.51.100.1', port: 443 },
+        {
+          name: 'Tokyo',
+          type: 'openvpn',
+          proto: 'tcp',
+          server: '192.0.2.9',
+          port: 1194,
+        },
+      ],
+    }
+
+    // Verify BOTH check array orders produce identical verified bindings & UI
+    for (const checks of [
+      [checkFUp, checkADown],
+      [checkADown, checkFUp],
+    ]) {
+      const archive: Archive = {
+        ...makeArchive([favoriteF], checks),
+        checkedAt: 1798509600000,
+      }
+      const choices = buildHomeChainChoices({
+        view,
+        groupName: 'Proxy',
+        profile,
+        runtimeCfg: runtimeCfgConflict,
+        archive,
+      })
+
+      const exitA = choices.find((c) => c.name === 'Tokyo' && c.exit)
+      expect(exitA).toBeDefined()
+      expect(exitA?.line).toBeUndefined()
+      expect(exitA?.endpoint).toBe('openvpn|tcp||192.0.2.9:1194')
+      expect(exitA?.check?.state).toBe('failed')
+
+      // Command boundary blocks double-click switching favorite F onto conflicting exit A!
+      expect(
+        validateExitSelectionTarget(choices, 'Tokyo', undefined, favoriteF),
+      ).toBe('endpointConflict')
+      expect(
+        validateExitSelectionTarget(choices, 'Tokyo', 'Tokyo', favoriteF),
+      ).toBe('endpointConflict')
+
+      const chain = {
+        front: 'HK-01',
+        exit: 'Tokyo',
+        groupName: 'Proxy',
+        routeStatus: {
+          targetCarriesDefaultTraffic: true,
+          trail: ['Proxy'],
+          matchPolicy: 'Proxy',
+          targetGroup: 'Proxy',
+        },
+        enableDefaultRoute: vi.fn(),
+        choices,
+        blocked: undefined,
+        pending: false,
+        choose: vi.fn(),
+        result: undefined,
+        advanced: false,
+        clearResult: vi.fn(),
+        ips: ['198.51.100.1', ''],
+        latency: undefined,
+      } as unknown as ReturnType<typeof useHomeChain>
+
+      const ctx = {
+        archive,
+        discovered: undefined,
+        clearDiscovered: vi.fn(),
+        reading: false,
+        failed: false,
+        choose: vi.fn(),
+        importFiles: vi.fn(),
+        refresh: vi.fn(),
+        forget: vi.fn(),
+      } as unknown as NonNullable<ContextType<typeof LineArchiveContext>>
+
+      // Home Dashboard: favorite F must NOT be marked active ("使用中"), stays healthy ("可用"),
+      // while hero banner accurately reflects active exit A disconnected.
+      const dashHtml = renderToStaticMarkup(
+        createElement(
+          LineArchiveContext,
+          { value: ctx },
+          createElement(LineDashboard, {
+            text: zh,
+            runtime: {
+              chain,
+              proxy: true,
+              tun: false,
+              mode: 'rule',
+              running: true,
+              onManage: vi.fn(),
+            },
+          }),
+        ),
+      )
+      expect(dashHtml).not.toContain('data-current="true"')
+      expect(dashHtml).not.toContain(`${zh.enabled} · ${zh.ok}`)
+      expect(dashHtml).toContain(`aria-label="${zh.ok}"`)
+      expect(dashHtml).toContain('data-tone="up"')
+      expect(dashHtml).toContain(zh.lost)
+
+      // LinePicker: runtime exit A is active AND offline
+      const pickerHtml = renderToStaticMarkup(
+        createElement(LinePicker, {
+          chain,
+          side: 'exit',
+          text: zh,
+          close: vi.fn(),
+        }),
+      )
+      expect(pickerHtml).toContain('data-current="true"')
+      expect(pickerHtml).toContain('data-tone="down"')
+      expect(pickerHtml).toContain(`aria-label="${zh.enabled} · ${zh.offline}"`)
+    }
+
+    // Reverse check: active A is healthy, same-name favorite F is offline -> MUST NOT mark A broken!
+    const archiveReverse: Archive = {
+      ...makeArchive(
+        [favoriteF],
+        [
+          {
+            at: 1798509600000,
+            key: 'k-tokyo-shared',
+            endpoint: 'openvpn|tcp||192.0.2.8:1194',
+            state: 'failed',
+            ip: '',
+          },
+          {
+            at: 1798509600000,
+            key: 'k-tokyo-shared',
+            endpoint: 'openvpn|tcp||192.0.2.9:1194',
+            state: 'ok',
+            ip: '198.51.100.9',
+            ms: 68,
+          },
+        ],
+      ),
+      checkedAt: 1798509600000,
+    }
+    const reverseChoices = buildHomeChainChoices({
+      view,
+      groupName: 'Proxy',
+      profile,
+      runtimeCfg: runtimeCfgConflict,
+      archive: archiveReverse,
+    })
+    const reverseDashHtml = renderToStaticMarkup(
+      createElement(
+        LineArchiveContext,
+        {
+          value: {
+            archive: archiveReverse,
+            discovered: undefined,
+            clearDiscovered: vi.fn(),
+            reading: false,
+            failed: false,
+            choose: vi.fn(),
+            importFiles: vi.fn(),
+            refresh: vi.fn(),
+            forget: vi.fn(),
+          } as unknown as NonNullable<ContextType<typeof LineArchiveContext>>,
+        },
+        createElement(LineDashboard, {
+          text: zh,
+          runtime: {
+            chain: {
+              front: 'HK-01',
+              exit: 'Tokyo',
+              groupName: 'Proxy',
+              routeStatus: {
+                targetCarriesDefaultTraffic: true,
+                trail: ['Proxy'],
+                matchPolicy: 'Proxy',
+                targetGroup: 'Proxy',
+              },
+              enableDefaultRoute: vi.fn(),
+              choices: reverseChoices,
+              blocked: undefined,
+              pending: false,
+              choose: vi.fn(),
+              result: undefined,
+              advanced: false,
+              clearResult: vi.fn(),
+              ips: ['198.51.100.1', ''],
+              latency: 68,
+            } as unknown as ReturnType<typeof useHomeChain>,
+            proxy: true,
+            tun: false,
+            mode: 'rule',
+            running: true,
+            onManage: vi.fn(),
+          },
+        }),
+      ),
+    )
+    expect(reverseDashHtml).toContain(zh.active)
+    expect(reverseDashHtml).not.toContain(`>${zh.lost}<`)
+
+    // Positive control: matching endpoint (192.0.2.8:1194) binds favorite F and allows switch
+    const matchingChoices = buildHomeChainChoices({
+      view,
+      groupName: 'Proxy',
+      profile,
+      runtimeCfg: {
+        proxies: [
+          { name: 'HK-01', type: 'ss', server: '198.51.100.1', port: 443 },
+          {
+            name: 'Tokyo',
+            type: 'openvpn',
+            proto: 'tcp',
+            server: '192.0.2.8',
+            port: 1194,
+          },
+        ],
+      },
+      archive: makeArchive([favoriteF], [checkFUp]),
+    })
+    expect(matchingChoices.find((c) => c.name === 'Tokyo')?.line?.key).toBe(
+      favoriteF.key,
+    )
+    expect(
+      validateExitSelectionTarget(matchingChoices, 'Tokyo', undefined, favoriteF),
+    ).toBe('ok')
+  })
+
+  it('separates group-selected from active default route in both LineDashboard and LinePicker (Round 33 E1-2)', () => {
+    const osaka = makeLine({
+      key: 'k-osaka',
+      label: 'Osaka',
+      location: '日本 大阪',
+      delay: 70,
+      ip: '198.51.100.11',
+    })
+    const tokyo = makeLine({
+      key: 'k-tokyo',
+      label: 'Tokyo',
+      location: '日本 东京',
+      delay: 120,
+      ip: '198.51.100.12',
+    })
+    const nagoya = makeLine({
+      key: 'k-nagoya',
+      label: 'Nagoya',
+      location: '日本 名古屋',
+      delay: 190,
+      ip: '198.51.100.13',
+    })
+    const checks: Check[] = [
+      { at: 1798509600000, key: 'k-osaka', state: 'ok', ip: osaka.ip, ms: 70 },
+      { at: 1798509600000, key: 'k-tokyo', state: 'ok', ip: tokyo.ip, ms: 120 },
+      { at: 1798509600000, key: 'k-nagoya', state: 'ok', ip: nagoya.ip, ms: 190 },
+    ]
+    const archive = makeArchive([tokyo, nagoya, osaka], checks)
+    const choices = [tokyo, nagoya, osaka].map((line, i) => ({
+      name: line.label,
+      type: 'OpenVPN',
+      exit: true,
+      line,
+      check: checks.find((c) => c.key === line.key),
+      checking: false,
+      offline: false,
+      ip: line.ip,
+      delay: line.delay ?? undefined,
+      liveDelay: undefined,
+      endpoint: `openvpn|tcp|192.0.2.${20 + i}:1194`,
+    }))
+
+    const makeChainForTraffic = (carriesDefault: boolean) =>
+      ({
+        front: 'HK-01',
+        exit: 'Tokyo',
+        groupName: 'Beta',
+        routeStatus: {
+          targetCarriesDefaultTraffic: carriesDefault,
+          trail: carriesDefault ? ['Alpha', 'Beta'] : ['Alpha', 'JP-01'],
+          matchPolicy: 'Alpha',
+          targetGroup: 'Beta',
+        },
+        enableDefaultRoute: vi.fn(),
+        choices,
+        blocked: undefined,
+        pending: false,
+        choose: vi.fn(),
+        result: undefined,
+        advanced: false,
+        clearResult: vi.fn(),
+        ips: ['198.51.100.1', tokyo.ip],
+        latency: 45,
+      }) as unknown as ReturnType<typeof useHomeChain>
+
+    const ctx = {
+      archive,
+      discovered: undefined,
+      clearDiscovered: vi.fn(),
+      reading: false,
+      failed: false,
+      choose: vi.fn(),
+      importFiles: vi.fn(),
+      refresh: vi.fn(),
+      forget: vi.fn(),
+    } as unknown as NonNullable<ContextType<typeof LineArchiveContext>>
+
+    // 1. Default traffic NOT via Beta -> NEITHER Dashboard nor Picker pins Tokyo or marks "使用中"
+    const inactiveChain = makeChainForTraffic(false)
+    const dashInactive = renderToStaticMarkup(
+      createElement(
+        LineArchiveContext,
+        { value: ctx },
+        createElement(LineDashboard, {
+          text: zh,
+          runtime: {
+            chain: inactiveChain,
+            proxy: true,
+            tun: false,
+            mode: 'rule',
+            running: true,
+            onManage: vi.fn(),
+          },
+        }),
+      ),
+    )
+    const pickerInactive = renderToStaticMarkup(
+      createElement(LinePicker, {
+        chain: inactiveChain,
+        side: 'exit',
+        text: zh,
+        close: vi.fn(),
+      }),
+    )
+
+    expect(dashInactive).not.toContain('data-current="true"')
+    expect(pickerInactive).not.toContain('data-current="true"')
+    expect(pickerInactive).not.toContain(`${zh.enabled} · `)
+    expect(pickerInactive).toContain(`(${zh.groupSelected})`)
+    // Both views order identically: Osaka (70ms) < Tokyo (120ms) < Nagoya (190ms)
+    expect(dashInactive.indexOf('日本 大阪')).toBeLessThan(
+      dashInactive.indexOf('日本 东京'),
+    )
+    expect(dashInactive.indexOf('日本 东京')).toBeLessThan(
+      dashInactive.indexOf('日本 名古屋'),
+    )
+    expect(pickerInactive.indexOf('日本 大阪')).toBeLessThan(
+      pickerInactive.indexOf('日本 东京'),
+    )
+    expect(pickerInactive.indexOf('日本 东京')).toBeLessThan(
+      pickerInactive.indexOf('日本 名古屋'),
+    )
+
+    // 2. Enable default route -> BOTH Dashboard and Picker pin Tokyo first with "使用中"
+    const activeChain = makeChainForTraffic(true)
+    const dashActive = renderToStaticMarkup(
+      createElement(
+        LineArchiveContext,
+        { value: ctx },
+        createElement(LineDashboard, {
+          text: zh,
+          runtime: {
+            chain: activeChain,
+            proxy: true,
+            tun: false,
+            mode: 'rule',
+            running: true,
+            onManage: vi.fn(),
+          },
+        }),
+      ),
+    )
+    const pickerActive = renderToStaticMarkup(
+      createElement(LinePicker, {
+        chain: activeChain,
+        side: 'exit',
+        text: zh,
+        close: vi.fn(),
+      }),
+    )
+
+    expect(dashActive).toContain('data-current="true"')
+    expect(pickerActive).toContain('data-current="true"')
+    expect(dashActive).toContain(`aria-label="${zh.enabled} · ${zh.ok}"`)
+    expect(pickerActive).toContain(`aria-label="${zh.enabled} · ${zh.ok}"`)
+    expect(dashActive.indexOf('日本 东京')).toBeLessThan(
+      dashActive.indexOf('日本 大阪'),
+    )
+    expect(pickerActive.indexOf('日本 东京')).toBeLessThan(
+      pickerActive.indexOf('日本 大阪'),
+    )
   })
 })

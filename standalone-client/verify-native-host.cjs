@@ -3221,6 +3221,159 @@ async function testBatchE3StatusCountCachingAndToggleOverlay() {
   }
 }
 
+async function testBatchE3DesktopSequentialWsPolling() {
+  const vm = require('node:vm')
+  const { buildDesktopClientScript } = require('./runtime/desktop-client.cjs')
+  const scriptSrc = buildDesktopClientScript('tok-e3', 'X-VFC-Test')
+
+  let nextTimerId = 1
+  const scheduledTimers = new Map()
+  const beforeUnloadHandlers = []
+  let inFlightCount = 0
+  let maxConcurrentInFlight = 0
+  const pendingFetches = []
+
+  const sandbox = {
+    window: {
+      addEventListener(evt, fn) {
+        if (evt === 'beforeunload') beforeUnloadHandlers.push(fn)
+      },
+    },
+    document: { title: '' },
+    EventSource: class {
+      close() {}
+    },
+    setTimeout(fn, ms) {
+      const id = nextTimerId++
+      scheduledTimers.set(id, { fn, ms })
+      return id
+    },
+    clearTimeout(id) {
+      scheduledTimers.delete(id)
+    },
+    setInterval() {
+      throw new Error('ws polling must NOT use overlapping setInterval')
+    },
+    clearInterval() {},
+    fetch(url, opts) {
+      assert.equal(url, '/__ipc')
+      const body = JSON.parse(opts.body)
+      assert.equal(body.cmd, '__live_metrics')
+      inFlightCount += 1
+      maxConcurrentInFlight = Math.max(maxConcurrentInFlight, inFlightCount)
+      return new Promise((resolve) => {
+        pendingFetches.push({
+          args: body.args,
+          reply(result) {
+            inFlightCount -= 1
+            resolve({
+              ok: true,
+              async json() {
+                return { result }
+              },
+            })
+          },
+        })
+      })
+    },
+    Object,
+    Array,
+    Map,
+    Set,
+    String,
+    Number,
+    Boolean,
+    JSON,
+    Promise,
+    Error,
+  }
+  sandbox.globalThis = sandbox
+
+  vm.runInNewContext(scriptSrc, sandbox)
+  const internals = sandbox.window.__TAURI_INTERNALS__
+
+  // 1. Subscribe to ws_logs: first poll starts immediately with cursor=null
+  const delivered = []
+  const subId = await internals.invoke('plugin:mihomo|ws_logs', {
+    onMessage: {
+      onmessage(entry) {
+        delivered.push(entry)
+      },
+    },
+  })
+  assert.equal(pendingFetches.length, 1)
+  assert.equal(pendingFetches[0].args.cursor, null)
+  // Even while slow (>1200ms), ZERO timer is armed until in-flight poll settles
+  assert.equal(scheduledTimers.size, 0)
+
+  // Resolve poll #1 with cursor=3 and entries [2, 3]
+  pendingFetches.shift().reply({ cursor: 3, entries: [2, 3] })
+  await new Promise((r) => setImmediate(r))
+  assert.deepEqual(delivered, [2, 3])
+  assert.equal(scheduledTimers.size, 1, 'exactly one next timer armed after settle')
+
+  // Fire timer -> poll #2 MUST carry cursor=3
+  const [t1Id, t1] = [...scheduledTimers.entries()][0]
+  scheduledTimers.delete(t1Id)
+  t1.fn()
+  assert.equal(pendingFetches.length, 1)
+  assert.equal(pendingFetches[0].args.cursor, 3)
+  assert.equal(scheduledTimers.size, 0, 'no overlap while poll #2 is in flight')
+
+  // Resolve poll #2 with cursor=4 and entry [4]
+  pendingFetches.shift().reply({ cursor: 4, entries: [4] })
+  await new Promise((r) => setImmediate(r))
+  assert.deepEqual(delivered, [2, 3, 4])
+  assert.equal(maxConcurrentInFlight, 1)
+
+  // 2. Start poll #3, then disconnect WHILE poll #3 is in flight -> late reply dropped & 0 timers!
+  const [t2Id, t2] = [...scheduledTimers.entries()][0]
+  scheduledTimers.delete(t2Id)
+  t2.fn()
+  assert.equal(pendingFetches.length, 1)
+  await internals.invoke('plugin:mihomo|ws_disconnect', { id: subId })
+  pendingFetches.shift().reply({ cursor: 5, entries: [5, 6] })
+  await new Promise((r) => setImmediate(r))
+  assert.deepEqual(delivered, [2, 3, 4], 'late response after disconnect must be dropped')
+  assert.equal(scheduledTimers.size, 0, 'disconnect must leave 0 timers')
+
+  // 3. beforeunload cleans up any active subscription timers cleanly
+  await internals.invoke('plugin:mihomo|ws_traffic', {
+    onMessage: { onmessage() {} },
+  })
+  pendingFetches.shift().reply({ up: 10, down: 20 })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(scheduledTimers.size, 1)
+  for (const fn of beforeUnloadHandlers) fn()
+  assert.equal(scheduledTimers.size, 0, 'beforeunload must clear all ws timers')
+
+  console.log(
+    '[PASS] Batch E3 (Round 33) desktop-client non-overlapping sequential ws polling & disconnect drop verified.',
+  )
+}
+
+async function testBatchE2ToolHistoryCompiledCssIsolation() {
+  const sass = require('sass')
+  const scssPath = path.join(
+    REPO_ROOT,
+    'src',
+    'components',
+    'layout',
+    'client-frame.scss',
+  )
+  const compiled = sass.compile(scssPath).css
+  const match =
+    /\.client-frame\s+\.client-toolbox\s+\.tool-history\s*\{[^}]*\}/.exec(
+      compiled,
+    )
+  assert.ok(match, 'compiled CSS must include .client-frame .client-toolbox .tool-history rule')
+  assert.match(match[0], /--card-alpha:\s*var\(--sub-alpha/)
+  assert.match(match[0], /--card-blur:\s*var\(--sub-blur/)
+  console.log(
+    '[PASS] Batch E2 (Round 33) compiled client-frame.scss .tool-history local sub-alpha/sub-blur isolation verified.',
+  )
+}
+
 async function main() {
   await testN1OutOfRepoIsolatedBundle()
   await testN2RealSharedModulesAndProviders()
@@ -3234,7 +3387,9 @@ async function main() {
   await testN4OrderedBoundedShutdown()
   await testIP1MixedFallbackClassification()
   await testBatchE3StatusCountCachingAndToggleOverlay()
-  console.log('[ALL PASS] Native host N1-N4, IP1, and Batch E3 regression suite completed cleanly.')
+  await testBatchE3DesktopSequentialWsPolling()
+  await testBatchE2ToolHistoryCompiledCssIsolation()
+  console.log('[ALL PASS] Native host N1-N4, IP1, and Batch E2/E3 regression suite completed cleanly.')
 }
 
 main().catch((err) => {

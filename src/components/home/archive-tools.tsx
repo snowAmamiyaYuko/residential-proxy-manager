@@ -84,7 +84,7 @@ function describeScreenOutcome(
   return `${prefix}${dlNote}：${tested}通过 ${screen.passed}（发布 ${screen.published}，清理劣质 ${screen.pruned}${skipText}）`
 }
 
-function EnginePanel({
+export function EnginePanel({
   onOpenRecent,
 }: {
   onOpenRecent: (keys?: string[]) => void
@@ -99,6 +99,10 @@ function EnginePanel({
     () => coordinator?.getSnapshot()?.conditions ?? null,
   )
   const draftDirtyRef = useRef(false)
+  // E3 · UI-05: Monotonic draft generation so a slow save response for an
+  // earlier draft (e.g. risk=13) NEVER overwrites newer in-flight edits (e.g. 27)
+  // or falsely clears the dirty state.
+  const draftVersionRef = useRef(0)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
 
@@ -115,6 +119,7 @@ function EnginePanel({
   if (!bridge || !coordinator || !status) return null
 
   const updateDraftField = (patch: Partial<EngineConditions>) => {
+    draftVersionRef.current += 1
     draftDirtyRef.current = true
     setDraft((prev) => (prev ? { ...prev, ...patch } : prev))
   }
@@ -123,23 +128,30 @@ function EnginePanel({
     fn: (b: NonNullable<typeof bridge>) => Promise<LineEngineStatus>,
     { okMsg = '', resetDraft = false } = {},
   ) => {
+    const submittedDraftVersion = draftVersionRef.current
     setBusy(true)
     setNotice('')
     try {
       // D1 · P1-10: Adopt only the coordinator's monotonically accepted `latest`
       // snapshot (never overwrite panel state with a rejected late action response).
       const outcome = await coordinator.runAction(fn)
+      const draftChangedDuringSave =
+        resetDraft && draftVersionRef.current !== submittedDraftVersion
       if (outcome.latest) {
         setStatus(outcome.latest)
         if (resetDraft) {
-          draftDirtyRef.current = false
-          setDraft(outcome.latest.conditions)
+          if (!draftChangedDuringSave) {
+            draftDirtyRef.current = false
+            setDraft(outcome.latest.conditions)
+          }
         } else if (!draftDirtyRef.current) {
           setDraft(outcome.latest.conditions)
         }
       }
       if (outcome.response.cancelAccepted === false) {
         setNotice('已进入提交阶段，无法取消，正在等待提交完成。')
+      } else if (draftChangedDuringSave) {
+        setNotice('已保存上一版本，当前还有未保存修改，请再次点击保存。')
       } else if (okMsg) {
         setNotice(okMsg)
       }

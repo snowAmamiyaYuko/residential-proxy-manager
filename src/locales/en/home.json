@@ -124,7 +124,9 @@
     "defaultRouteElsewhere": "Configured {group}, while default MATCH traffic still goes via {activePath}.",
     "enableDefaultRoute": "Route default traffic to {group}",
     "enabledDefaultRoute": "Default traffic now routes through the target group.",
-    "configuredInactive": "Configured target group route, while default MATCH traffic still points elsewhere."
+    "configuredInactive": "Configured target group route, while default MATCH traffic still points elsewhere.",
+    "endpointConflict": "Endpoint mismatch for the same node name in the current profile. Switch blocked to avoid connecting to a different server.",
+    "groupSelected": "Selected in group"
   },
   "page": {
     "tooltips": {

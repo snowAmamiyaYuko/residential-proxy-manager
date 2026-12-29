@@ -23,6 +23,9 @@ export function LinePicker({ chain, text: t, side, close }: Props) {
   const front = side === 'front'
   const title = front ? t.pickFront : t.pickExit
   const selected = front ? chain.front : chain.exit
+  const routeInactive = Boolean(
+    chain.routeStatus && !chain.routeStatus.targetCarriesDefaultTraffic,
+  )
   const activeObservedIp = front ? chain.ips[0] : chain.ips[1]
 
   const filtered = chain.choices
@@ -34,7 +37,11 @@ export function LinePicker({ chain, text: t, side, close }: Props) {
         ),
     )
     .map((item) => {
-      const isCurrent = item.name === selected
+      const isGroupSelected = item.name === selected
+      // E1 · UI-03: Separate "selected in target group" from "actually carrying
+      // default traffic" (`isCurrent`) so when `targetCarriesDefaultTraffic=false`,
+      // Home Dashboard and LinePicker agree on active ring, pinning, and ordering.
+      const isCurrent = !routeInactive && isGroupSelected
       const status = resolveLineStatus(
         {
           isCurrent,
@@ -50,6 +57,7 @@ export function LinePicker({ chain, text: t, side, close }: Props) {
       return {
         item,
         status,
+        isGroupSelected,
         favorite: Boolean(item.line?.favorite),
         stableId: item.line?.key ?? item.line?.profileId ?? item.name,
       }
@@ -137,7 +145,7 @@ export function LinePicker({ chain, text: t, side, close }: Props) {
                   <span>{!selected ? '✓' : ''}</span>
                 </button>
               )}
-              {filtered.map(({ item, status }) => {
+              {filtered.map(({ item, status, isGroupSelected }) => {
                 // E1 · UI-03: When IP changed, NEVER stitch new IP with stale risk/speed
                 // as a single current measurement; explicitly attribute historical scores.
                 const metaParts = status.ipChanged
@@ -159,13 +167,18 @@ export function LinePicker({ chain, text: t, side, close }: Props) {
                         ? status.effectiveSpeed.toFixed(1) + ' Mbps'
                         : '',
                     ]
+                const selectionMark = status.isCurrent
+                  ? '✓'
+                  : isGroupSelected
+                    ? `(${t.groupSelected})`
+                    : ''
                 return (
                   <button
                     type="button"
                     key={item.name}
-                    title={`${item.name} (${status.orbLabel})`}
+                    title={`${item.name} (${status.orbLabel}${!status.isCurrent && isGroupSelected ? ` · ${t.groupSelected}` : ''})`}
                     data-offline={status.health === 'down'}
-                    aria-pressed={status.isCurrent}
+                    aria-pressed={isGroupSelected}
                     onClick={() => choose(item.name)}
                   >
                     <span>
@@ -193,7 +206,7 @@ export function LinePicker({ chain, text: t, side, close }: Props) {
                           : status.effectiveDelay != null
                             ? status.effectiveDelay + ' ms'
                             : '—'}{' '}
-                      {status.isCurrent ? '✓' : ''}
+                      {selectionMark}
                     </span>
                   </button>
                 )

@@ -38,6 +38,7 @@ type ChangeResult =
   | Extract<Awaited<ReturnType<typeof changeRoute>>, string>
   | 'noFront'
   | 'unavailable'
+  | 'endpointConflict'
   | 'advanced'
   | 'direct'
   | 'configuredInactive'
@@ -158,6 +159,7 @@ export function buildHomeChainChoices({
       {
         name: node.name,
         exit,
+        endpoint: nodeEndpoint || undefined,
         line: matchedLine,
         check,
         checking,
@@ -169,6 +171,54 @@ export function buildHomeChainChoices({
       },
     ]
   })
+}
+
+export interface ExpectedExitLineIdentity {
+  key?: string
+  profileId?: string
+  label?: string
+}
+
+export type ExitSelectionValidation = 'ok' | 'unavailable' | 'endpointConflict'
+
+/**
+ * E1 · UI-03: Validates that selecting an exit by display name from a favorite
+ * row matches the verified runtime choice's concrete endpoint / archive identity.
+ * Prevents double-clicking a global favorite from silently switching to a
+ * same-name node pointing at a different server in the active subscription.
+ */
+export function validateExitSelectionTarget(
+  choices: readonly ReturnType<typeof buildHomeChainChoices>[number][],
+  name: string | undefined,
+  currentExit: string | undefined,
+  expectedLine?: ExpectedExitLineIdentity,
+): ExitSelectionValidation {
+  if (!name) return 'ok'
+  const matched = choices.find((c) => c.name === name && c.exit)
+  if (expectedLine) {
+    if (!matched) return 'unavailable'
+    const expectedEp = endpointFromProfileIdentity(expectedLine.profileId)
+    if (matched.line) {
+      if (expectedLine.key && matched.line.key !== expectedLine.key) {
+        return 'endpointConflict'
+      }
+      if (matched.endpoint && expectedEp && matched.endpoint !== expectedEp) {
+        return 'endpointConflict'
+      }
+      return 'ok'
+    }
+    if (matched.endpoint && expectedEp) {
+      return matched.endpoint === expectedEp ? 'ok' : 'endpointConflict'
+    }
+    // Runtime node exists with same display name, but failed verified archive
+    // line binding (e.g. concrete endpoint differs or cannot be proven identical).
+    if (matched.endpoint || expectedEp) {
+      return 'endpointConflict'
+    }
+    return 'ok'
+  }
+  if (name === currentExit || matched) return 'ok'
+  return 'unavailable'
 }
 
 export function useHomeChain(
@@ -298,7 +348,11 @@ export function useHomeChain(
         : !running || !current?.uid
           ? 'unavailable'
           : undefined
-  const choose = async (side: 'front' | 'exit', name?: string) => {
+  const choose = async (
+    side: 'front' | 'exit',
+    name?: string,
+    expectedLine?: ExpectedExitLineIdentity,
+  ) => {
     if (pending) return
     if (blocked || !current) {
       setResult(blocked ?? 'unavailable')
@@ -313,12 +367,20 @@ export function useHomeChain(
     const validFront =
       nextFront === front ||
       choices.some((c) => c.name === nextFront && !c.exit)
-    const validExit =
-      !nextExit ||
-      nextExit === exit ||
-      choices.some((c) => c.name === nextExit && c.exit)
-    if (!validFront || !validExit) {
+    const exitValidation =
+      side === 'exit'
+        ? validateExitSelectionTarget(choices, nextExit, exit, expectedLine)
+        : !nextExit ||
+            nextExit === exit ||
+            choices.some((c) => c.name === nextExit && c.exit)
+          ? 'ok'
+          : 'unavailable'
+    if (!validFront) {
       setResult('unavailable')
+      return
+    }
+    if (exitValidation !== 'ok') {
+      setResult(exitValidation)
       return
     }
     setResult(undefined)

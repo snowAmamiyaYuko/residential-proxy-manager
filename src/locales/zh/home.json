@@ -124,7 +124,9 @@
     "defaultRouteElsewhere": "已设置 {group}，当前默认分流仍走 {activePath}。",
     "enableDefaultRoute": "切换默认分流到 {group}",
     "enabledDefaultRoute": "已将默认分流切换到目标组。",
-    "configuredInactive": "已设置目标组线路，当前默认分流未指向该组。"
+    "configuredInactive": "已设置目标组线路，当前默认分流未指向该组。",
+    "endpointConflict": "同名节点端点不一致：当前订阅中的同名出口指向另一台服务器，已阻止误切。",
+    "groupSelected": "该组已选"
   },
   "page": {
     "tooltips": {

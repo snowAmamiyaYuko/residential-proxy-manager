@@ -3841,7 +3841,6 @@ function createLineEngine({
   return {
     getStatus,
     getStatusCacheStats,
-    invalidateStatusCache,
     getFrontCandidates,
     getExitNodesForPatrol,
     runScheduledTick,

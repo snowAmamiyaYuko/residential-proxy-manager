@@ -8,6 +8,10 @@ import {
   latencyTier,
   resolveLineStatus,
 } from '@/services/line-status'
+import {
+  endpointFromProfileIdentity,
+  findLatestPatrolCheckForTarget,
+} from '@/services/quality-library'
 import { hopName, timeOf } from '@/utils/line-location'
 
 import { LineDetails } from './line-details'
@@ -59,6 +63,11 @@ function tone(state: Check['state'] | undefined) {
   }
 }
 
+type ReturnFocusTarget =
+  | { kind: 'element'; el: HTMLElement }
+  | { kind: 'favorite'; key: string }
+  | { kind: 'patrol'; id: string; key: string }
+
 export function LineDashboard({ text: rawText, runtime }: Props) {
   const t = resolveLineLabels(rawText)
   const [tab, setTab] = useState<'favorites' | 'patrol'>('favorites')
@@ -66,16 +75,52 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
   const detailTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   )
-  const returnFocusRef = useRef<HTMLElement | null>(null)
+  const boardRef = useRef<HTMLElement | null>(null)
+  const returnFocusRef = useRef<ReturnFocusTarget | null>(null)
   useEffect(() => () => clearTimeout(detailTimerRef.current), [])
   const [focusKey, setFocusKey] = useState('')
-  const restoreFocus = () => {
+  const restorePickerFocus = () => {
     const target = returnFocusRef.current
+    if (target?.kind !== 'element') return
     returnFocusRef.current = null
-    if (target && typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => target.focus?.())
+    if (target.el.isConnected) {
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          if (target.el.isConnected) target.el.focus?.()
+        })
+      } else {
+        target.el.focus?.()
+      }
     }
   }
+  useEffect(() => {
+    if (focusKey) return
+    const target = returnFocusRef.current
+    if (!target || target.kind === 'element') return
+    returnFocusRef.current = null
+    const board = boardRef.current
+    if (!board) return
+    const attrName =
+      target.kind === 'favorite' ? 'data-fav-key' : 'data-patrol-id'
+    const attrValue = target.kind === 'favorite' ? target.key : target.id
+    const buttons = board.querySelectorAll<HTMLButtonElement>(
+      `button[${attrName}]`,
+    )
+    let match: HTMLButtonElement | null = null
+    for (const btn of buttons) {
+      if (btn.getAttribute(attrName) === attrValue) {
+        match = btn
+        break
+      }
+    }
+    if (!match) {
+      const fallbackTab = target.kind === 'favorite' ? 'favorites' : 'patrol'
+      match = board.querySelector<HTMLButtonElement>(
+        `button[data-tab="${fallbackTab}"]`,
+      )
+    }
+    match?.focus?.()
+  }, [focusKey, tab])
   const [preview, setPreview] = useState<number | null>(null)
   const [barBusy, setBarBusy] = useState(false)
   const ambiguousGroups = runtime?.ambiguousLegacyGroups ?? []
@@ -127,9 +172,16 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
   const byName = new Map(lines.map((line) => [line.label, line]))
   const favorites = lines.filter((line) => line.favorite)
   const checks = (archive?.checks ?? []).filter((item) => byKey.has(item.key))
+  // E1 · UI-03: Bind patrol checks using verified (key + endpoint) and latest `at`
+  // so check array order or same-name different-endpoint nodes never cross-contaminate.
   const latest = new Map<string, Check>()
-  for (const check of checks)
-    if (!latest.has(check.key)) latest.set(check.key, check)
+  for (const line of lines) {
+    const matched = findLatestPatrolCheckForTarget(checks, {
+      key: line.key,
+      endpoint: endpointFromProfileIdentity(line.profileId) || undefined,
+    })
+    if (matched) latest.set(line.key, matched)
+  }
   const selected = byKey.get(focusKey)
   const chain = runtime?.chain
   const front = chain?.front
@@ -137,12 +189,23 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
   const routeInactive = Boolean(
     chain?.routeStatus && !chain.routeStatus.targetCarriesDefaultTraffic,
   )
+  const exitChoice = exit
+    ? chain?.choices.find((c) => c.exit && c.name === exit)
+    : undefined
+  // E1 · UI-03: When the active runtime profile contains a concrete exit choice
+  // whose verified endpoint does not match any archived line (`exitChoice.line === undefined`),
+  // NEVER fall back to `byName.get(exit)` and falsely label a different-endpoint favorite as active.
   const active =
     exit && !routeInactive
-      ? (chain?.choices.find((c) => c.exit && c.name === exit)?.line ??
-        byName.get(exit))
+      ? exitChoice
+        ? exitChoice.line
+        : byName.get(exit)
       : undefined
-  const activeCheck = active ? latest.get(active.key) : undefined
+  const activeCheck = active
+    ? latest.get(active.key)
+    : !routeInactive
+      ? exitChoice?.check
+      : undefined
   const current =
     activeCheck?.at === archive?.checkedAt ? activeCheck : undefined
   const checking = !!archive?.checking
@@ -342,8 +405,11 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
       runtime?.onManage()
       return
     }
-    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
-      returnFocusRef.current = document.activeElement
+    if (
+      typeof document !== 'undefined' &&
+      document.activeElement instanceof HTMLElement
+    ) {
+      returnFocusRef.current = { kind: 'element', el: document.activeElement }
     }
     chain.clearResult()
     clearDiscovered()
@@ -527,7 +593,7 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
                 side={picker}
                 close={() => {
                   setPicker(undefined)
-                  restoreFocus()
+                  restorePickerFocus()
                 }}
               />
             )}
@@ -587,12 +653,13 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
             )}
           </div>
         </section>
-        <section className="line-board">
+        <section className="line-board" ref={boardRef}>
           <div className="line-tabs">
             {tabs.map((key) => (
               <button
                 type="button"
                 key={key}
+                data-tab={key}
                 aria-pressed={tab === key}
                 onClick={() => {
                   setTab(key)
@@ -624,7 +691,6 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
               }
               close={() => {
                 setFocusKey('')
-                restoreFocus()
               }}
             />
           ) : !archive ? (
@@ -653,36 +719,44 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
                         </tr>
                       </thead>
                       <tbody>
-                        {recent.map((check) => (
-                          <tr key={check.at + check.key}>
-                            <td>{timeOf(check.at)}</td>
-                            <td>
-                              <button
-                                type="button"
-                                onClick={(event) => {
-                                  returnFocusRef.current = event.currentTarget
-                                  setFocusKey(check.key)
-                                }}
-                              >
-                                {byKey.get(check.key)?.location}
-                              </button>
-                            </td>
-                            <td className="col-status">
-                              <span
-                                className="line-dot"
-                                tabIndex={0}
-                                role="img"
-                                aria-label={t[check.state]}
-                                data-tip={t[check.state]}
-                                data-tone={tone(check.state)}
-                              />
-                            </td>
-                            <td>{check.ip || '—'}</td>
-                            <td data-latency={latencyTier(check.ms)}>
-                              {check.ms == null ? '—' : check.ms + ' ms'}
-                            </td>
-                          </tr>
-                        ))}
+                        {recent.map((check) => {
+                          const patrolId = `${check.at}:${check.key}:${check.endpoint ?? ''}`
+                          return (
+                            <tr key={patrolId}>
+                              <td>{timeOf(check.at)}</td>
+                              <td>
+                                <button
+                                  type="button"
+                                  data-patrol-id={patrolId}
+                                  onClick={() => {
+                                    returnFocusRef.current = {
+                                      kind: 'patrol',
+                                      id: patrolId,
+                                      key: check.key,
+                                    }
+                                    setFocusKey(check.key)
+                                  }}
+                                >
+                                  {byKey.get(check.key)?.location}
+                                </button>
+                              </td>
+                              <td className="col-status">
+                                <span
+                                  className="line-dot"
+                                  tabIndex={0}
+                                  role="img"
+                                  aria-label={t[check.state]}
+                                  data-tip={t[check.state]}
+                                  data-tone={tone(check.state)}
+                                />
+                              </td>
+                              <td>{check.ip || '—'}</td>
+                              <td data-latency={latencyTier(check.ms)}>
+                                {check.ms == null ? '—' : check.ms + ' ms'}
+                              </td>
+                            </tr>
+                          )
+                        })}
                       </tbody>
                     </table>
                   ) : (
@@ -708,7 +782,11 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
                                       clearTimeout(detailTimerRef.current)
                                       if (chain.pending) return
                                       resetView()
-                                      void chain.choose('exit', line.label)
+                                      void chain.choose('exit', line.label, {
+                                        key: line.key,
+                                        profileId: line.profileId,
+                                        label: line.label,
+                                      })
                                     }
                                   : undefined
                               }
@@ -728,15 +806,21 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
                               <td>
                                 <button
                                   type="button"
+                                  data-fav-key={line.key}
                                   onClick={(event) => {
                                     clearTimeout(detailTimerRef.current)
-                                    const trigger = event.currentTarget
                                     if (!chain || event.detail === 0) {
-                                      returnFocusRef.current = trigger
+                                      returnFocusRef.current = {
+                                        kind: 'favorite',
+                                        key: line.key,
+                                      }
                                       setFocusKey(line.key)
                                     } else if (event.detail === 1) {
                                       detailTimerRef.current = setTimeout(() => {
-                                        returnFocusRef.current = trigger
+                                        returnFocusRef.current = {
+                                          kind: 'favorite',
+                                          key: line.key,
+                                        }
                                         setFocusKey(line.key)
                                       }, 360)
                                     }

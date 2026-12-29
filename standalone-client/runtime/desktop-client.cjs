@@ -874,7 +874,17 @@ function buildDesktopClientScript(csrfToken, sessionHeaderName) {
   const SESSION_CSRF = ${JSON.stringify(csrfToken)};
   let cbIndex = 0;
   let wsSeq = 0;
-  const wsTimers = new Map();
+  const wsSubs = new Map();
+  function closeWsSub(id) {
+    const sub = wsSubs.get(id);
+    if (!sub) return;
+    sub.closed = true;
+    if (sub.timer !== null) {
+      clearTimeout(sub.timer);
+      sub.timer = null;
+    }
+    wsSubs.delete(id);
+  }
   function authHeaders(extra) {
     return Object.assign({ [SESSION_HEADER]: SESSION_CSRF }, extra || {});
   }
@@ -883,8 +893,7 @@ function buildDesktopClientScript(csrfToken, sessionHeaderName) {
     const es = new EventSource('/__window_alive');
     window.addEventListener('beforeunload', () => {
       es.close();
-      for (const timer of wsTimers.values()) clearInterval(timer);
-      wsTimers.clear();
+      for (const id of Array.from(wsSubs.keys())) closeWsSub(id);
     });
   } catch {}
   async function callBridge(cmd, args) {
@@ -1005,10 +1014,7 @@ function buildDesktopClientScript(csrfToken, sessionHeaderName) {
       if (cmd === 'plugin:event|unlisten') return null;
       if (cmd === 'plugin:mihomo|ws_disconnect') {
         const id = args?.id;
-        if (id != null && wsTimers.has(id)) {
-          clearInterval(wsTimers.get(id));
-          wsTimers.delete(id);
-        }
+        if (id != null) closeWsSub(id);
         return null;
       }
       if (
@@ -1024,13 +1030,25 @@ function buildDesktopClientScript(csrfToken, sessionHeaderName) {
             : cmd.endsWith('ws_connections')
               ? 'connections'
               : 'logs';
+        const id = ++wsSeq;
+        const sub = { closed: false, timer: null };
+        wsSubs.set(id, sub);
         let logCursor = null;
+        const scheduleNext = () => {
+          if (sub.closed) return;
+          sub.timer = setTimeout(() => {
+            sub.timer = null;
+            void poll();
+          }, 1200);
+        };
         const poll = async () => {
+          if (sub.closed) return;
           try {
             const payload = await callBridge(
               '__live_metrics',
               kind === 'logs' ? { kind, cursor: logCursor } : { kind },
             );
+            if (sub.closed) return;
             if (kind === 'logs') {
               if (payload && typeof payload === 'object') {
                 if (typeof payload.cursor === 'number') {
@@ -1038,6 +1056,7 @@ function buildDesktopClientScript(csrfToken, sessionHeaderName) {
                 }
                 if (Array.isArray(payload.entries)) {
                   for (const entry of payload.entries) {
+                    if (sub.closed) return;
                     args?.onMessage?.onmessage?.(entry);
                   }
                 }
@@ -1045,12 +1064,11 @@ function buildDesktopClientScript(csrfToken, sessionHeaderName) {
             } else if (payload !== null) {
               args?.onMessage?.onmessage?.(payload);
             }
-          } catch {}
+          } catch {} finally {
+            scheduleNext();
+          }
         };
-        poll();
-        const id = ++wsSeq;
-        const timer = setInterval(poll, 1200);
-        wsTimers.set(id, timer);
+        void poll();
         return id;
       }
       return callBridge(cmd, args);
@@ -3392,6 +3410,7 @@ if (require.main === module) {
 
 module.exports = {
   startDesktopClient,
+  buildDesktopClientScript,
   readArchiveSnapshot,
   collectProbeSecrets,
   sanitizeProbeDiagnostic,
