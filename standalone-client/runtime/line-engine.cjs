@@ -1814,13 +1814,17 @@ async function readPublicIpWithDeps(
 }
 
 function parseCsvQuotedRows(text) {
+  const source =
+    typeof text === 'string' && text.charCodeAt(0) === 0xfeff
+      ? text.slice(1)
+      : String(text ?? '')
   const rows = []
   let row = []
   let offset = 0
   const field = /"((?:""|[^"])*)"(,|\r?\n|$)/y
-  while (offset < text.length) {
+  while (offset < source.length) {
     field.lastIndex = offset
-    const match = field.exec(text)
+    const match = field.exec(source)
     if (!match) return null
     row.push(match[1].replaceAll('""', '"'))
     offset = field.lastIndex
@@ -1831,6 +1835,60 @@ function parseCsvQuotedRows(text) {
   }
   if (row.length) rows.push(row)
   return rows
+}
+
+function readStableLabelsById(labelsFile) {
+  const labelsRaw = readJsonSafe(labelsFile, {})
+  const labelsById = new Map()
+  if (labelsRaw && typeof labelsRaw === 'object') {
+    for (const [k, v] of Object.entries(labelsRaw)) {
+      if (typeof v === 'string' && v.startsWith('OVPN ')) {
+        labelsById.set(String(k).trim().toUpperCase(), v)
+      }
+    }
+  }
+  return labelsById
+}
+
+function recoverLastPassedIdsForRound(
+  engineDir,
+  labelsFile,
+  roundName,
+  settledKeys,
+) {
+  if (!roundName || !Array.isArray(settledKeys) || settledKeys.length === 0) {
+    return null
+  }
+  const csvPath = path.join(engineDir, 'reports', roundName, 'results.csv')
+  try {
+    const stat = fs.statSync(csvPath)
+    if (!stat.isFile() || stat.size > 12 * 1024 * 1024) return null
+    const rows = parseCsvQuotedRows(fs.readFileSync(csvPath, 'utf8'))
+    if (!rows || rows.length === 0) return null
+    const header = rows[0]
+    const statusIdx = header.indexOf('Status')
+    const profileIdx = header.indexOf('Profile')
+    if (statusIdx < 0 || profileIdx < 0) return null
+    const keySet = new Set(settledKeys)
+    const labelsById = readStableLabelsById(labelsFile)
+    const recovered = []
+    const seen = new Set()
+    for (let i = 1; i < rows.length; i++) {
+      const r = rows[i]
+      if (r.length !== header.length) continue
+      if (String(r[statusIdx] || '').trim() !== 'Passed') continue
+      const id = String(r[profileIdx] || '').trim().toUpperCase()
+      if (!id || seen.has(id)) continue
+      const key = sha256(labelsById.get(id) || id)
+      if (keySet.has(key)) {
+        seen.add(id)
+        recovered.push(id)
+      }
+    }
+    return recovered.length > 0 ? recovered : null
+  } catch {
+    return null
+  }
 }
 
 function recoverLegacyLastPassedFromReports(
@@ -1877,15 +1935,7 @@ function recoverLegacyLastPassedFromReports(
       lastPassedKeys: [],
     }
   }
-  const labelsRaw = readJsonSafe(labelsFile, {})
-  const labelsById = new Map()
-  if (labelsRaw && typeof labelsRaw === 'object') {
-    for (const [k, v] of Object.entries(labelsRaw)) {
-      if (typeof v === 'string' && v.startsWith('OVPN ')) {
-        labelsById.set(String(k).trim().toUpperCase(), v)
-      }
-    }
-  }
+  const labelsById = readStableLabelsById(labelsFile)
   let hadUnreadable = false
   for (const roundName of roundDirs) {
     if (excludeRound && roundName === excludeRound) continue
@@ -2078,22 +2128,39 @@ function createLineEngine({
     : initLastPassedRound
       ? Number(savedLastScreenInit?.passed || 0)
       : 0
-  let initLastPassedIds = Array.isArray(savedLastScreenInit?.lastPassedIds)
+  let initLastPassedKeys = Array.isArray(savedLastScreenInit?.lastPassedKeys)
+    ? savedLastScreenInit.lastPassedKeys
+    : initLastPassedRound && Array.isArray(savedLastScreenInit?.passedKeys)
+      ? savedLastScreenInit.passedKeys
+      : []
+  const rawSavedLastPassedIds = Array.isArray(savedLastScreenInit?.lastPassedIds)
     ? savedLastScreenInit.lastPassedIds
         .filter((v) => typeof v === 'string' && v.trim())
         .map((v) => v.trim().toUpperCase())
+    : null
+  const hasUsableSavedLastPassedIds =
+    rawSavedLastPassedIds !== null &&
+    !(
+      rawSavedLastPassedIds.length === 0 &&
+      initLastPassedCount > 0 &&
+      initLastPassedKeys.length > 0
+    )
+  let initLastPassedIds = hasUsableSavedLastPassedIds
+    ? rawSavedLastPassedIds
     : initLastPassedRound &&
         savedLastScreenInit?.reportRound === initLastPassedRound &&
         Array.isArray(savedLastScreenInit?.passedIds)
       ? savedLastScreenInit.passedIds
           .filter((v) => typeof v === 'string' && v.trim())
           .map((v) => v.trim().toUpperCase())
-      : []
-  let initLastPassedKeys = Array.isArray(savedLastScreenInit?.lastPassedKeys)
-    ? savedLastScreenInit.lastPassedKeys
-    : initLastPassedRound && Array.isArray(savedLastScreenInit?.passedKeys)
-      ? savedLastScreenInit.passedKeys
-      : []
+      : initLastPassedRound && initLastPassedKeys.length > 0
+        ? recoverLastPassedIdsForRound(
+            engineDir,
+            labelsFile,
+            initLastPassedRound,
+            initLastPassedKeys,
+          )
+        : null
 
   if (initLastPassedRound) {
     initLastPassedHistoryState = 'known'
@@ -3072,7 +3139,9 @@ function createLineEngine({
             lastPassedRound: screenState.lastPassedRound,
             lastPassedAt: screenState.lastPassedAt,
             lastPassedCount: screenState.lastPassedCount,
-            lastPassedIds: screenState.lastPassedIds,
+            ...(Array.isArray(screenState.lastPassedIds)
+              ? { lastPassedIds: screenState.lastPassedIds }
+              : {}),
             lastPassedKeys: screenState.lastPassedKeys,
           }),
         )
@@ -3153,7 +3222,9 @@ function createLineEngine({
               lastPassedRound: screenState.lastPassedRound,
               lastPassedAt: screenState.lastPassedAt,
               lastPassedCount: screenState.lastPassedCount,
-              lastPassedIds: screenState.lastPassedIds,
+              ...(Array.isArray(screenState.lastPassedIds)
+                ? { lastPassedIds: screenState.lastPassedIds }
+                : {}),
               lastPassedKeys: screenState.lastPassedKeys,
             }),
           )

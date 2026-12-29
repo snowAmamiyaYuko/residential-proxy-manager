@@ -733,4 +733,167 @@ describe('Batch D3 stateful cross-round ArchiveTools (8 -> 0 -> new 1) & D1 over
       }
     }
   })
+
+  it('keeps mounted Home LineDetails in sync when another view (Toolbox) toggles the same line back in both directions', async () => {
+    const runDualViewFlow = async (initialFavorite: boolean) => {
+      let rev = 1
+      let liveFavorite = initialFavorite
+      const submittedFavorites: boolean[] = []
+      const bridge = {
+        status: vi.fn(async () => ({
+          overlay: { uid: 'u1', revision: rev, paused: false },
+          patrol: { running: false, stage: 'idle', done: 0, total: 0, lastAt: null, lastIssue: '' },
+          screen: {
+            running: false,
+            stage: 'idle',
+            cancellable: true,
+            done: 0,
+            total: 0,
+            passed: 0,
+            pruned: 0,
+            published: 0,
+            lastAt: null,
+            lastError: '',
+          },
+          conditions: {
+            maxFraudScore: 10,
+            requireResidential: true,
+            minMbps: 5,
+            maxDelayMs: 3000,
+            publishMode: 'combined' as const,
+            favoriteMode: 'manual' as const,
+            publishLimit: 25,
+            parallel: 3,
+            speedTestMiB: 2,
+            patrolIntervalMinutes: 60,
+            screenIntervalHours: 0,
+          },
+          counts: { favorites: liveFavorite ? 1 : 0, cachedProfiles: 1, frozenCooldowns: 0 },
+        })),
+        startPatrol: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        stopPatrol: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        startScreen: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        stopScreen: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        updateConditions: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        toggleFavorite: vi.fn(async (payload: { favorite: boolean }) => {
+          submittedFavorites.push(payload.favorite)
+          liveFavorite = payload.favorite
+          rev += 1
+          return { ok: true, favorite: payload.favorite, key: 'k-tokyo', synced: true }
+        }),
+      }
+
+      const prevWin = (globalThis as { window?: unknown }).window
+      ;(globalThis as { window?: unknown }).window = {
+        __VFC_LINE_ENGINE__: bridge,
+      }
+      const { getSharedLineEngineCoordinator } = await import(
+        '@/services/line-engine-bridge'
+      )
+      const shared = getSharedLineEngineCoordinator()!
+      const unregister = shared.registerRefreshHandler(async () => {})
+      await Promise.resolve()
+      await Promise.resolve()
+
+      try {
+        // Keep the SAME Home LineDetails hook slots mounted across all 3 actions!
+        const homeSlots: unknown[] = []
+        const baseLine = {
+          key: 'k-tokyo',
+          label: 'OVPN UDP | Tokyo',
+          location: '日本 · 东京',
+          ip: '198.51.100.1',
+          protocol: 'UDP',
+          risk: 2,
+          speed: 25,
+          delay: 90,
+          measured: '2026-12-28T08:00:00Z',
+          favorite: initialFavorite,
+        }
+        const renderHomeDetails = () => {
+          hookState.slots = homeSlots
+          hookState.cursor = 0
+          hookState.effects = []
+          hookState.contextValue = {
+            archive: { lines: [{ ...baseLine, favorite: liveFavorite }] },
+            discovered: undefined,
+            clearDiscovered: vi.fn(),
+            reading: false,
+            failed: false,
+            choose: vi.fn(),
+            importFiles: vi.fn(),
+            refresh: vi.fn(async () => {}),
+            forget: vi.fn(),
+          }
+          const tree = LineDetails({
+            line: { ...baseLine, favorite: liveFavorite },
+            text: enHome.lines,
+            close: vi.fn(),
+          })
+          for (const eff of hookState.effects) eff()
+          let favBtn: ReactElement<Record<string, unknown>> | undefined
+          walkElements(tree, (el) => {
+            if (
+              el.type === 'button' &&
+              (collectText(el) === '加入收藏' || collectText(el) === '取消收藏')
+            ) {
+              favBtn = el
+            }
+          })
+          return {
+            label: favBtn ? collectText(favBtn) : '',
+            onClick: favBtn?.props?.onClick as (() => void) | undefined,
+          }
+        }
+
+        // Step 1: Click in Home details (true -> false OR false -> true)
+        const step1 = renderHomeDetails()
+        expect(step1.label).toBe(initialFavorite ? '取消收藏' : '加入收藏')
+        await Promise.resolve(step1.onClick?.())
+        await new Promise((r) => setTimeout(r, 15))
+        const afterStep1 = renderHomeDetails()
+        expect(afterStep1.label).toBe(initialFavorite ? '加入收藏' : '取消收藏')
+
+        // Step 2: While Home details stays mounted, Toolbox toggles Tokyo back to `initialFavorite`
+        await bridge.toggleFavorite({ favorite: initialFavorite })
+        await shared.pollOnce()
+
+        // Step 3: Return to the STILL-MOUNTED Home details -> button MUST follow confirmed `initialFavorite`
+        // (NOT resurrect the stale override!), and clicking MUST submit `!initialFavorite` again!
+        const afterToolbox = renderHomeDetails()
+        expect(afterToolbox.label).toBe(initialFavorite ? '取消收藏' : '加入收藏')
+        await Promise.resolve(afterToolbox.onClick?.())
+        await new Promise((r) => setTimeout(r, 15))
+
+        expect(submittedFavorites).toEqual([
+          !initialFavorite,
+          initialFavorite,
+          !initialFavorite,
+        ])
+      } finally {
+        unregister()
+        shared.dispose()
+        if (prevWin === undefined) {
+          delete (globalThis as { window?: unknown }).window
+        } else {
+          ;(globalThis as { window?: unknown }).window = prevWin
+        }
+      }
+    }
+
+    // Home unfavorite -> Toolbox re-favorite -> Home unfavorite (`false -> true -> false`)
+    await runDualViewFlow(true)
+    // Reverse: Home favorite -> Toolbox unfavorite -> Home favorite (`true -> false -> true`)
+    await runDualViewFlow(false)
+  })
 })

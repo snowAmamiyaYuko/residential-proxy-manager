@@ -916,12 +916,20 @@ export async function loadArchive(
       latestRound = lastScreen.lastPassedRound
       const matched = parsedRounds.get(lastScreen.lastPassedRound)
       if (matched && matched.readable && matched.passedIds.size > 0) {
+        const hasAuthoritativeLastPassedIds =
+          Array.isArray(lastScreen.lastPassedIds) &&
+          !(
+            lastScreen.lastPassedIds.length === 0 &&
+            (lastScreen.lastPassedCount ?? 0) > 0 &&
+            Array.isArray(lastScreen.lastPassedKeys) &&
+            lastScreen.lastPassedKeys.length > 0
+          )
         if (
           lastScreen.lastPassedRound === lastScreen.reportRound &&
           settledPassedIds !== undefined
         ) {
           latestRoundProfiles = new Set(latestTaskPassedProfiles)
-        } else if (Array.isArray(lastScreen.lastPassedIds)) {
+        } else if (hasAuthoritativeLastPassedIds && lastScreen.lastPassedIds) {
           const settledSet = new Set(lastScreen.lastPassedIds)
           latestRoundProfiles = new Set(
             [...matched.passedIds].filter((id) => settledSet.has(id)),

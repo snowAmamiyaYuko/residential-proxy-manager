@@ -390,6 +390,60 @@ describe('Batch D1: engine coordinator & favorite feedback', () => {
     await runTimingCase('transient_status_error')
   })
 
+  it('does not short-circuit on an unrelated intermediate v1 when our own toggle committed v2', async () => {
+    let rev = 0
+    let archiveReads = 0
+    let queryBatches = 0
+    const bridge: LineEngineBridge = {
+      status: vi.fn(async () =>
+        makeStatus({ overlay: { uid: 'u1', revision: rev, paused: false } }),
+      ),
+      startPatrol: vi.fn(async () => makeStatus()),
+      stopPatrol: vi.fn(async () => makeStatus()),
+      startScreen: vi.fn(async () => makeStatus()),
+      stopScreen: vi.fn(async () => makeStatus()),
+      updateConditions: vi.fn(async () => makeStatus()),
+      toggleFavorite: vi.fn(async () => {
+        rev = 2
+        return { ok: true, favorite: true, key: 'k', synced: true }
+      }),
+    }
+
+    const coord = createLineEngineCoordinator(bridge, {
+      fastIntervalMs: 60_000,
+      idleIntervalMs: 60_000,
+    })
+    coord.registerRefreshHandler(async (kind) => {
+      archiveReads += 1
+      if (kind === 'publish') queryBatches += 1
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(coord.getSnapshot()?.overlay?.revision).toBe(0)
+
+    const base = coord.getSnapshot()?.overlay
+    // Another operation commits v1 and poll observes & refreshes v1 while our toggle is in flight
+    rev = 1
+    await coord.pollOnce()
+    expect(coord.getSnapshot()?.overlay?.revision).toBe(1)
+    expect(archiveReads).toBe(1)
+    expect(queryBatches).toBe(1)
+
+    // Our own toggle commits v2 and returns -> awaitMutationSync MUST re-check status and catch up to v2!
+    await bridge.toggleFavorite({ key: 'k', label: 'OVPN UDP | A', favorite: true })
+    const out = await coord.awaitMutationSync({
+      baseUid: base?.uid,
+      baseRevision: base?.revision,
+      synced: true,
+    })
+    expect(out.publishAdvanced).toBe(true)
+    expect(out.refreshCompleted).toBe(true)
+    expect(coord.getSnapshot()?.overlay?.revision).toBe(2)
+    expect(archiveReads).toBe(2)
+    expect(queryBatches).toBe(2)
+    coord.dispose()
+  })
+
   it('formats all favorite & unfavorite outcomes distinctly without misreporting unfavorite failures as saved', () => {
     const addOk = formatFavoriteToggleFeedback(
       { ok: true, favorite: true, key: 'k', synced: true },
@@ -819,6 +873,42 @@ describe('Batch D3: recent task vs last passed round & historical fallback guard
     const histKeys = archWithKeysOnly.lines.filter((l) => l.inLatestRound)
     expect(histKeys).toHaveLength(1)
     expect(histKeys[0]?.profileId).toBe(validId)
+
+    // Case C (Round 30): Backward-compat for summary written with `lastPassedCount > 0`,
+    // `lastPassedKeys` populated, and empty `lastPassedIds: []` -> must still use keys intersection!
+    const archEmptyIdsWithKeys = await loadArchive(
+      makeArchiveFiles({
+        'stable-labels.json': JSON.stringify({
+          [validId]: validLabel,
+          [staleId]: staleLabel,
+        }),
+        [`reports/${round1}/results.csv`]: `${mixedCsv}\r\n`,
+        [`reports/${round2}/results.csv`]: `${csvHeader}\r\n${failRow}\r\n`,
+        'last-screen.json': JSON.stringify({
+          version: 3,
+          taskId: round2,
+          reportRound: round2,
+          lastAt: Date.parse('2026-12-28T09:30:05Z'),
+          status: 'zero_passed',
+          total: 1,
+          passed: 0,
+          published: 0,
+          passedIds: [],
+          passedKeys: [],
+          lastPassedHistoryState: 'known',
+          lastPassedRound: round1,
+          lastPassedAt: Date.parse('2026-12-28T08:30:05Z'),
+          lastPassedCount: 1,
+          lastPassedIds: [],
+          lastPassedKeys: [validKey],
+        }),
+      }),
+    )
+    const histRecovered = archEmptyIdsWithKeys.lines.filter(
+      (l) => l.inLatestRound,
+    )
+    expect(histRecovered).toHaveLength(1)
+    expect(histRecovered[0]?.profileId).toBe(validId)
   })
 
   it('distinguishes legacy_unknown vs confirmed none for v3 lastPassedRound=null so upgraded archives keep prior CSV history', async () => {

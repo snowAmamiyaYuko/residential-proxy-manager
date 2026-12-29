@@ -2,7 +2,7 @@ import { use, useRef, useState } from 'react'
 
 import { LineArchiveContext } from '@/hooks/use-line-archive'
 import type { lines as LineStrings } from '@/locales/en/home.json'
-import type { Check, LineRecord } from '@/services/line-archive'
+import type { Archive, Check, LineRecord } from '@/services/line-archive'
 import {
   formatFavoriteToggleFeedback,
   getLineEngineBridge,
@@ -28,27 +28,36 @@ export function LineDetails({
   const bridge = getLineEngineBridge()
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState<FavoriteFeedback | null>(null)
+  // D1 · P1-10: Scoped strictly to an in-flight or transient-deferred toggle
+  // on this line; cleared as soon as the confirmed archive refresh completes
+  // (or any newer archive snapshot / line switch arrives) so a stale override
+  // can NEVER resurrect after another view toggles the same line back.
   const [favoriteOverride, setFavoriteOverride] = useState<{
     key: string
-    baseFavorite: boolean
     favorite: boolean
+    pendingArchive: Archive | undefined
+    deferred: boolean
   } | null>(null)
   const opSeqRef = useRef(0)
 
-  const effectiveFavorite =
+  const overrideActive = Boolean(
     favoriteOverride &&
-    favoriteOverride.key === line.key &&
-    favoriteOverride.baseFavorite === line.favorite
-      ? favoriteOverride.favorite
-      : line.favorite
+      favoriteOverride.key === line.key &&
+      (!favoriteOverride.deferred ||
+        favoriteOverride.pendingArchive === archiveCtx?.archive),
+  )
+
+  const effectiveFavorite = overrideActive
+    ? favoriteOverride!.favorite
+    : line.favorite
 
   const handleToggleFavorite = async () => {
     if (!bridge?.toggleFavorite || busy) return
-    const baseFavorite = line.favorite
     const nextFavorite = !effectiveFavorite
     const seq = ++opSeqRef.current
     const coordinator = getSharedLineEngineCoordinator()
     const baseOverlay = coordinator?.getSnapshot()?.overlay
+    const pendingArchive = archiveCtx?.archive
     setBusy(true)
     setFeedback(null)
     try {
@@ -60,20 +69,23 @@ export function LineDetails({
       if (seq === opSeqRef.current && res.ok) {
         setFavoriteOverride({
           key: line.key,
-          baseFavorite,
           favorite: res.favorite,
+          pendingArchive,
+          deferred: false,
         })
       }
       // D1 · P1-10: Hand off completion signaling to the shared coordinator's
       // single-flight per-`(uid, revision)` refresh promise so concurrent polls
       // and manual toggles never schedule duplicate refreshes, and `busy` stays
       // held until the archive refresh for that revision actually finishes.
+      let deferredToNextPoll = false
       if (coordinator) {
         const sync = await coordinator.awaitMutationSync({
           baseUid: baseOverlay?.uid,
           baseRevision: baseOverlay?.revision,
           synced: Boolean(res.synced),
         })
+        deferredToNextPoll = Boolean(sync.deferredToNextPoll)
         if (!sync.refreshCompleted && !sync.deferredToNextPoll) {
           await archiveCtx?.refresh?.()
           if (res.synced) {
@@ -95,10 +107,21 @@ export function LineDetails({
         }
       }
       if (seq === opSeqRef.current) {
+        if (deferredToNextPoll && res.ok) {
+          setFavoriteOverride({
+            key: line.key,
+            favorite: res.favorite,
+            pendingArchive,
+            deferred: true,
+          })
+        } else {
+          setFavoriteOverride(null)
+        }
         setFeedback(formatFavoriteToggleFeedback(res, nextFavorite))
       }
     } catch (err) {
       if (seq === opSeqRef.current) {
+        setFavoriteOverride(null)
         setFeedback({
           tone: 'error',
           text: err instanceof Error ? err.message : String(err),

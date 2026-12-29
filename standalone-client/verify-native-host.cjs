@@ -2334,14 +2334,15 @@ async function testBatchDEngineStatusOverlayAndScreenRestart() {
         JSON.stringify(labels),
         'utf8',
       )
+      // Write real UTF-8 BOM-prefixed CSVs matching `line-engine.cjs` report writer!
       fs.writeFileSync(
         path.join(upgEngineDir, 'reports', r1, 'results.csv'),
-        `${csvHeader}\r\n${r1Rows.join('\r\n')}\r\n`,
+        `\uFEFF${csvHeader}\r\n${r1Rows.join('\r\n')}\r\n`,
         'utf8',
       )
       fs.writeFileSync(
         path.join(upgEngineDir, 'reports', r2, 'results.csv'),
-        `${csvHeader}\r\n${r2FailRow}\r\n`,
+        `\uFEFF${csvHeader}\r\n${r2FailRow}\r\n`,
         'utf8',
       )
       // Legacy v2 last-screen.json produced after 8 -> 0 (NO `lastPassedRound` field!)
@@ -2449,6 +2450,138 @@ async function testBatchDEngineStatusOverlayAndScreenRestart() {
       assert.equal(savedAfterCancel.lastPassedCount, 8)
       assert.equal(savedAfterCancel.lastPassedIds.length, 8)
       await upgHost.gracefulShutdown({ timeoutMs: 2000 })
+
+      // Restart after cancelled -> still 8/8/8 and 0/0 current round
+      const upgParentRestart = createSimulatedRustParent({
+        appHome: upgAppHome,
+        overlayDir: upgOverlayDir,
+      })
+      const upgHostRestart = await createNativeEngineHost({
+        appHome: upgAppHome,
+        engineDir: upgEngineDir,
+        mihomoBin: 'mihomo',
+        sendParentMessage: upgParentRestart.send,
+        autoSchedule: false,
+        bindHttp: false,
+      })
+      upgParentRestart.setHost(upgHostRestart)
+      const stAfterRestart = upgHostRestart.lineEngine.getStatus()
+      assert.equal(stAfterRestart.screen.passed, 0)
+      assert.equal(stAfterRestart.screen.published, 0)
+      assert.equal(stAfterRestart.screen.lastPassedRound, r1)
+      assert.equal(stAfterRestart.screen.lastPassedCount, 8)
+      assert.equal(stAfterRestart.screen.lastPassedKeys.length, 8)
+      await upgHostRestart.gracefulShutdown({ timeoutMs: 2000 })
+
+      // Step D (Round 30): Old v3 (`c0a3031` shape: `lastPassedKeys` only, NO `lastPassedIds`)
+      // + BOM CSV containing 8 settled rows PLUS 1 stale raw Passed row -> upgrade recovers
+      // ONLY the 8 settled IDs across `no_candidates`, `failed`, `cancelled`, and restart!
+      const cryptoMod = require('crypto')
+      const r1Keys = r1Ids.map((id) =>
+        cryptoMod.createHash('sha256').update(labels[id], 'utf8').digest('hex'),
+      )
+      const staleId = 'OVPN UDP 192.0.2.88:1194 STALE088'
+      const staleRow = `"Passed","${staleId}","198.51.100.88","1","True","30.0","90","JP","Osaka","StaleWard","2026-12-28T06:00:00Z"`
+      for (const firstRunKind of ['no_candidates', 'fail', 'cancel']) {
+        const oldV3Home = path.join(tmp, `old-v3-${firstRunKind}`)
+        const oldV3EngineDir = path.join(oldV3Home, 'line-engine')
+        const oldV3OverlayDir = path.join(oldV3EngineDir, 'runtime-overlay')
+        writeSyntheticAppHome(oldV3Home, {
+          current: 'u1',
+          profiles: [{ uid: 'u1', name: 'U1', file: 'u1.yaml', yaml: baseYaml }],
+        })
+        fs.mkdirSync(path.join(oldV3EngineDir, 'reports', r1), { recursive: true })
+        fs.mkdirSync(path.join(oldV3EngineDir, 'reports', r2), { recursive: true })
+        fs.writeFileSync(
+          path.join(oldV3EngineDir, 'stable-labels.json'),
+          JSON.stringify({ ...labels, [staleId]: 'OVPN UDP | OsakaStale STALE088' }),
+          'utf8',
+        )
+        fs.writeFileSync(
+          path.join(oldV3EngineDir, 'reports', r1, 'results.csv'),
+          `\uFEFF${csvHeader}\r\n${r1Rows.join('\r\n')}\r\n${staleRow}\r\n`,
+          'utf8',
+        )
+        fs.writeFileSync(
+          path.join(oldV3EngineDir, 'reports', r2, 'results.csv'),
+          `\uFEFF${csvHeader}\r\n${r2FailRow}\r\n`,
+          'utf8',
+        )
+        // Old v3 (`c0a3031`) last-screen.json: has `lastPassedKeys` (8), NO `lastPassedIds`!
+        fs.writeFileSync(
+          path.join(oldV3EngineDir, 'last-screen.json'),
+          JSON.stringify({
+            version: 3,
+            taskId: r2,
+            reportRound: r2,
+            lastAt: Date.parse('2026-12-28T09:00:05Z'),
+            status: 'completed',
+            total: 1,
+            passed: 0,
+            pruned: 0,
+            published: 0,
+            publishSkipped: null,
+            passedIds: [],
+            passedKeys: [],
+            lastPassedRound: r1,
+            lastPassedAt: Date.parse('2026-12-28T08:00:05Z'),
+            lastPassedCount: 8,
+            lastPassedKeys: r1Keys,
+          }),
+          'utf8',
+        )
+        const v3Parent = createSimulatedRustParent({
+          appHome: oldV3Home,
+          overlayDir: oldV3OverlayDir,
+        })
+        const v3Host = await createNativeEngineHost({
+          appHome: oldV3Home,
+          engineDir: oldV3EngineDir,
+          mihomoBin: 'mihomo',
+          sendParentMessage: v3Parent.send,
+          autoSchedule: false,
+          bindHttp: false,
+          _screenProbe: async ({ signal }) => {
+            if (firstRunKind === 'no_candidates') {
+              return { total: 0, rows: [], byProfileId: new Map(), downloadFailed: false }
+            }
+            if (firstRunKind === 'fail') {
+              throw new Error('Simulated old-v3 fail')
+            }
+            await new Promise((resolve) => setTimeout(resolve, 60))
+            signal?.throwIfAborted?.()
+            return { total: 0, rows: [], byProfileId: new Map(), downloadFailed: false }
+          },
+        })
+        v3Parent.setHost(v3Host)
+        if (firstRunKind === 'cancel') {
+          const p = v3Host.lineEngine.startScreen({ skipDownload: true })
+          await new Promise((r) => setTimeout(r, 10))
+          await v3Host.lineEngine.stopScreen()
+          await p
+        } else {
+          await v3Host.lineEngine.startScreen({ skipDownload: true })
+        }
+        while (v3Host.lineEngine.getStatus().screen.running) {
+          await new Promise((r) => setTimeout(r, 15))
+        }
+        const savedV3 = JSON.parse(
+          fs.readFileSync(path.join(oldV3EngineDir, 'last-screen.json'), 'utf8'),
+        )
+        assert.equal(savedV3.passed, 0)
+        assert.equal(savedV3.published, 0)
+        assert.equal(savedV3.lastPassedHistoryState, 'known')
+        assert.equal(savedV3.lastPassedRound, r1)
+        assert.equal(savedV3.lastPassedCount, 8)
+        assert.equal(savedV3.lastPassedKeys.length, 8)
+        assert.equal(savedV3.lastPassedIds.length, 8)
+        assert.equal(
+          savedV3.lastPassedIds.includes(staleId),
+          false,
+          `Old v3 (${firstRunKind}) key intersection must NOT include stale row`,
+        )
+        await v3Host.gracefulShutdown({ timeoutMs: 2000 })
+      }
 
       // Fresh empty directory control: truly never passed -> `lastPassedHistoryState === 'none'`
       const freshAppHome = path.join(tmp, 'fresh-none-appdata')

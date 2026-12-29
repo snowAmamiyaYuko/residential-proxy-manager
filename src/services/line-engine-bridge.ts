@@ -413,19 +413,10 @@ export function createLineEngineCoordinator(
       return null
     }
 
-    // Case 2: A periodic poll already observed the new revision before the
-    // mutation reply returned — reuse and await that exact single-flight refresh.
-    const alreadyAdvanced = findAdvancedRefreshPromise()
-    if (alreadyAdvanced) {
-      await alreadyAdvanced
-      return {
-        accepted: true,
-        publishAdvanced: true,
-        refreshCompleted: true,
-        status: latest,
-      }
-    }
-
+    // Always re-confirm current host status after `toggleFavorite` returns so
+    // an interleaved unrelated publish (v0 -> v1 elsewhere -> v2 mine) never
+    // short-circuits on v1, while still reusing the exact single-flight promise
+    // when a concurrent poll already observed our same target revision.
     const seq = ++latestSeq
     try {
       const next = await bridge.status()
@@ -442,8 +433,9 @@ export function createLineEngineCoordinator(
           status: latest,
         }
       }
-      // Case 3: A newer poll raced ahead of this status read and already
-      // observed the advanced revision — reuse and await that exact refresh.
+      // Case 2 & Case 3: A periodic poll already observed this same target
+      // revision (either before our mutation returned or racing ahead of our
+      // status read) — reuse and await that exact single-flight refresh promise.
       const racedRefresh = findAdvancedRefreshPromise()
       if (racedRefresh) {
         await racedRefresh
