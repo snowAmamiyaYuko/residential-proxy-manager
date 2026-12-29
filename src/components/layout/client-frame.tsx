@@ -1,9 +1,23 @@
-import { useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from 'react'
 
 import { ArchiveTools } from '@/components/home/archive-tools'
 import { LineArchiveContext, useLineArchive } from '@/hooks/use-line-archive'
 import { useLocalStorage } from '@/hooks/use-local-storage'
 import type { lines as LineStrings } from '@/locales/en/home.json'
+import {
+  APPEARANCE_DEFAULTS,
+  APPEARANCE_STORAGE_KEYS,
+  clampOpacity,
+  computeAppearanceCssVars,
+  syncAppearanceToRoot,
+} from '@/services/client-appearance'
 import {
   CLIENT_SKINS,
   SKIN_STORAGE_KEY,
@@ -56,14 +70,17 @@ export function ClientFrame({
   onSelectSkin,
 }: FrameProps) {
   const [skinId, setSkin] = useLocalStorage<string>(SKIN_STORAGE_KEY, 'auto')
-  const [opacity, setOpacity] = useLocalStorage('line-home-opacity', 0)
-  const [cardOpacity, setCardOpacity] = useLocalStorage(
-    'line-home-card-opacity',
-    58,
+  const [opacity, setOpacity] = useLocalStorage<number>(
+    APPEARANCE_STORAGE_KEYS.shade,
+    APPEARANCE_DEFAULTS.shade,
   )
-  const [subpageOpacity, setSubpageOpacity] = useLocalStorage(
-    'line-home-subpage-opacity',
-    62,
+  const [cardOpacity, setCardOpacity] = useLocalStorage<number>(
+    APPEARANCE_STORAGE_KEYS.cardShade,
+    APPEARANCE_DEFAULTS.cardShade,
+  )
+  const [subpageOpacity, setSubpageOpacity] = useLocalStorage<number>(
+    APPEARANCE_STORAGE_KEYS.subpageShade,
+    APPEARANCE_DEFAULTS.subpageShade,
   )
   const session = useLineArchive()
   const dialogRef = useRef<HTMLDialogElement>(null)
@@ -74,15 +91,24 @@ export function ClientFrame({
     setSkin(item.id)
     onSelectSkin?.(item)
   }
-  const shade = Number.isFinite(opacity)
-    ? Math.min(100, Math.max(0, opacity))
-    : 0
-  const cardShade = Number.isFinite(cardOpacity)
-    ? Math.min(100, Math.max(0, cardOpacity))
-    : 58
-  const subpageShade = Number.isFinite(subpageOpacity)
-    ? Math.min(100, Math.max(0, subpageOpacity))
-    : 62
+  const shade = clampOpacity(opacity, APPEARANCE_DEFAULTS.shade)
+  const cardShade = clampOpacity(cardOpacity, APPEARANCE_DEFAULTS.cardShade)
+  const subpageShade = clampOpacity(
+    subpageOpacity,
+    APPEARANCE_DEFAULTS.subpageShade,
+  )
+  const appearanceVars = useMemo(
+    () => computeAppearanceCssVars(skin, { shade, cardShade, subpageShade }),
+    [skin, shade, cardShade, subpageShade],
+  )
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    syncAppearanceToRoot(document.documentElement, skin, {
+      shade,
+      cardShade,
+      subpageShade,
+    })
+  }, [skin, shade, cardShade, subpageShade])
   const closeTools = () => dialogRef.current?.close()
   const mark = (
     <>
@@ -94,17 +120,7 @@ export function ClientFrame({
     <div
       className="client-frame"
       data-skin={skin.id}
-      style={
-        {
-          '--portrait': 'url(' + skin.art + ')',
-          '--faces': 'url(' + skin.faces + ')',
-          '--shade': shade / 100,
-          '--card-alpha': cardShade + '%',
-          '--card-blur': (cardShade / 100) * 10 + 'px',
-          '--sub-alpha': subpageShade + '%',
-          '--sub-blur': (subpageShade / 100) * 12 + 'px',
-        } as CSSProperties
-      }
+      style={appearanceVars as CSSProperties}
     >
       <div className="client-landscape" />
       <div className="client-tint" />

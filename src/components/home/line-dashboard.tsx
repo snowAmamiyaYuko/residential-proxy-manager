@@ -3,6 +3,11 @@ import { use, useState, useEffect, useRef } from 'react'
 import type { useHomeChain } from '@/hooks/use-home-chain'
 import { LineArchiveContext } from '@/hooks/use-line-archive'
 import type { Check } from '@/services/line-archive'
+import {
+  compareExitLines,
+  latencyTier,
+  resolveLineStatus,
+} from '@/services/line-status'
 import { hopName, timeOf } from '@/utils/line-location'
 
 import { LineDetails } from './line-details'
@@ -38,14 +43,6 @@ interface Props {
   }
 }
 
-function latencyTier(ms: number | null | undefined) {
-  if (ms == null) return undefined
-  if (ms < 100) return 'fast'
-  if (ms < 200) return 'good'
-  if (ms <= 500) return 'slow'
-  return 'bad'
-}
-
 function tone(state: Check['state'] | undefined) {
   switch (state) {
     case 'failed':
@@ -62,14 +59,6 @@ function tone(state: Check['state'] | undefined) {
   }
 }
 
-function orbRank(orbTone: string, isCurrent: boolean) {
-  if (isCurrent && orbTone === 'up') return 0
-  if (orbTone === 'up') return 1
-  if (orbTone === 'checking') return 2
-  if (orbTone === 'down') return 4
-  return 3
-}
-
 export function LineDashboard({ text: rawText, runtime }: Props) {
   const t = resolveLineLabels(rawText)
   const [tab, setTab] = useState<'favorites' | 'patrol'>('favorites')
@@ -77,8 +66,16 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
   const detailTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   )
+  const returnFocusRef = useRef<HTMLElement | null>(null)
   useEffect(() => () => clearTimeout(detailTimerRef.current), [])
   const [focusKey, setFocusKey] = useState('')
+  const restoreFocus = () => {
+    const target = returnFocusRef.current
+    returnFocusRef.current = null
+    if (target && typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => target.focus?.())
+    }
+  }
   const [preview, setPreview] = useState<number | null>(null)
   const [barBusy, setBarBusy] = useState(false)
   const ambiguousGroups = runtime?.ambiguousLegacyGroups ?? []
@@ -140,7 +137,11 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
   const routeInactive = Boolean(
     chain?.routeStatus && !chain.routeStatus.targetCarriesDefaultTraffic,
   )
-  const active = exit && !routeInactive ? byName.get(exit) : undefined
+  const active =
+    exit && !routeInactive
+      ? (chain?.choices.find((c) => c.exit && c.name === exit)?.line ??
+        byName.get(exit))
+      : undefined
   const activeCheck = active ? latest.get(active.key) : undefined
   const current =
     activeCheck?.at === archive?.checkedAt ? activeCheck : undefined
@@ -172,28 +173,40 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
       item.measured > (winner?.measured ?? '') ? item : winner,
     undefined,
   )
-  const orbToneFor = (line: (typeof lines)[number]) => {
-    const check = latest.get(line.key)
-    const changed = Boolean(check?.ip && line.ip && check.ip !== line.ip)
-    if (checkingKeys.has(line.key)) return 'checking'
-    if (changed) return 'uncertain'
-    if (check?.state === 'failed') return 'down'
-    if (line === active) return 'up'
-    return tone(check?.state)
-  }
-  const visible = [...favorites].sort((a, b) => {
-    const rankDiff =
-      orbRank(orbToneFor(a), a === active) -
-      orbRank(orbToneFor(b), b === active)
-    if (rankDiff !== 0) return rankDiff
-    const delayA = latest.get(a.key)?.ms ?? a.delay ?? Infinity
-    const delayB = latest.get(b.key)?.ms ?? b.delay ?? Infinity
-    return (
-      delayA - delayB ||
-      (b.speed ?? -1) - (a.speed ?? -1) ||
-      (a.risk ?? 101) - (b.risk ?? 101)
+  const choiceByLineKey = new Map(
+    (chain?.choices ?? [])
+      .filter((c) => c.exit && c.line?.key)
+      .map((c) => [c.line!.key, c]),
+  )
+  const statusForLine = (line: (typeof lines)[number]) => {
+    const isCurrent = line === active
+    const matchedChoice = choiceByLineKey.get(line.key)
+    return resolveLineStatus(
+      {
+        isCurrent,
+        line,
+        check: latest.get(line.key),
+        checking: checkingKeys.has(line.key),
+        offline: matchedChoice?.offline,
+        liveDelay: isCurrent
+          ? (chain?.latency ?? matchedChoice?.liveDelay)
+          : matchedChoice?.liveDelay,
+        observedIp: isCurrent ? observedIp : undefined,
+      },
+      t,
     )
-  })
+  }
+  const visibleEntries = favorites
+    .map((line) => ({
+      line,
+      status: statusForLine(line),
+      favorite: true,
+      stableId: line.key || line.profileId || line.label,
+    }))
+    .sort((a, b) => compareExitLines(a, b, { preferFavorites: false }))
+  const visibleStatusByKey = new Map(
+    visibleEntries.map((entry) => [entry.line.key, entry.status]),
+  )
   const recent = checks
   const state = !runtime
     ? t.readOnly
@@ -319,15 +332,18 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
     return t.rest
   }
   const tabs = ['favorites', 'patrol'] as const
-  const itemCount = tab === 'patrol' ? recent.length : visible.length
-  const offline = visible.filter(
-    (line) => latest.get(line.key)?.state === 'failed',
+  const itemCount = tab === 'patrol' ? recent.length : visibleEntries.length
+  const offline = visibleEntries.filter(
+    ({ status: lineStatus }) => lineStatus.health === 'down',
   ).length
   function openPicker(side: 'front' | 'exit') {
     if (!chain || chain.pending) return
     if (chain.advanced) {
       runtime?.onManage()
       return
+    }
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      returnFocusRef.current = document.activeElement
     }
     chain.clearResult()
     clearDiscovered()
@@ -509,7 +525,10 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
                 chain={chain}
                 text={t}
                 side={picker}
-                close={() => setPicker(undefined)}
+                close={() => {
+                  setPicker(undefined)
+                  restoreFocus()
+                }}
               />
             )}
 
@@ -600,7 +619,13 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
               line={selected}
               text={t}
               check={latest.get(selected.key)}
-              close={() => setFocusKey('')}
+              status={
+                visibleStatusByKey.get(selected.key) ?? statusForLine(selected)
+              }
+              close={() => {
+                setFocusKey('')
+                restoreFocus()
+              }}
             />
           ) : !archive ? (
             <div className="line-empty">
@@ -634,7 +659,10 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
                             <td>
                               <button
                                 type="button"
-                                onClick={() => setFocusKey(check.key)}
+                                onClick={(event) => {
+                                  returnFocusRef.current = event.currentTarget
+                                  setFocusKey(check.key)
+                                }}
                               >
                                 {byKey.get(check.key)?.location}
                               </button>
@@ -669,29 +697,15 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
                         </tr>
                       </thead>
                       <tbody>
-                        {visible.map((line) => {
-                          const check = latest.get(line.key)
-                          const changed =
-                            check?.ip && line.ip && check.ip !== line.ip
-                          const inspecting = checkingKeys.has(line.key)
-                          const label = inspecting
-                            ? t.checking
-                            : changed
-                              ? t.changed
-                              : check?.state === 'failed'
-                                ? t.offline
-                                : line === active
-                                  ? t.enabled
-                                  : check
-                                    ? t[check.state]
-                                    : t.untested
+                        {visibleEntries.map(({ line, status: lineStatus }) => {
                           return (
                             <tr
                               key={line.key}
-                              data-active={line === active}
+                              data-active={lineStatus.isCurrent}
                               onDoubleClick={
                                 chain
                                   ? () => {
+                                      clearTimeout(detailTimerRef.current)
                                       if (chain.pending) return
                                       resetView()
                                       void chain.choose('exit', line.label)
@@ -704,20 +718,11 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
                                   className="line-dot"
                                   tabIndex={0}
                                   role="img"
-                                  aria-label={label}
-                                  data-tip={label}
-                                  data-current={line === active || undefined}
-                                  data-tone={
-                                    inspecting
-                                      ? 'checking'
-                                      : changed
-                                        ? 'uncertain'
-                                        : check?.state === 'failed'
-                                          ? 'down'
-                                          : line === active
-                                            ? 'up'
-                                            : tone(check?.state)
-                                  }
+                                  aria-label={lineStatus.orbLabel}
+                                  title={lineStatus.orbLabel}
+                                  data-tip={lineStatus.orbLabel}
+                                  data-current={lineStatus.isCurrent || undefined}
+                                  data-tone={lineStatus.orbTone}
                                 />
                               </td>
                               <td>
@@ -725,13 +730,16 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
                                   type="button"
                                   onClick={(event) => {
                                     clearTimeout(detailTimerRef.current)
-                                    if (!chain || event.detail === 0)
+                                    const trigger = event.currentTarget
+                                    if (!chain || event.detail === 0) {
+                                      returnFocusRef.current = trigger
                                       setFocusKey(line.key)
-                                    else if (event.detail === 1)
-                                      detailTimerRef.current = setTimeout(
-                                        () => setFocusKey(line.key),
-                                        360,
-                                      )
+                                    } else if (event.detail === 1) {
+                                      detailTimerRef.current = setTimeout(() => {
+                                        returnFocusRef.current = trigger
+                                        setFocusKey(line.key)
+                                      }, 360)
+                                    }
                                   }}
                                 >
                                   {line.location}
@@ -739,22 +747,18 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
                               </td>
 
                               <td>
-                                {changed || check?.state === 'failed'
-                                  ? '—'
-                                  : (line.speed?.toFixed(1) ?? '—')}
+                                {lineStatus.effectiveSpeed != null
+                                  ? lineStatus.effectiveSpeed.toFixed(1)
+                                  : '—'}
                               </td>
                               <td
-                                data-latency={
-                                  changed || check?.state === 'failed'
-                                    ? undefined
-                                    : latencyTier(check?.ms ?? line.delay)
-                                }
+                                data-latency={latencyTier(
+                                  lineStatus.effectiveDelay,
+                                )}
                               >
-                                {changed ||
-                                check?.state === 'failed' ||
-                                (check?.ms ?? line.delay) === null
-                                  ? '—'
-                                  : (check?.ms ?? line.delay) + ' ms'}
+                                {lineStatus.effectiveDelay != null
+                                  ? lineStatus.effectiveDelay + ' ms'
+                                  : '—'}
                               </td>
                             </tr>
                           )

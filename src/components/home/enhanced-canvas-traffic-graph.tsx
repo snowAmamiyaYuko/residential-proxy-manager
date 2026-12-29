@@ -1145,9 +1145,9 @@ export const EnhancedCanvasTrafficGraph = memo(
               style={{ left: tooltipData.x + 8, top: tooltipData.y - 8 }}
               sx={{
                 position: 'absolute',
-                bgcolor: theme.palette.background.paper,
+                bgcolor: 'var(--sub-card)',
                 border: 1,
-                borderColor: 'divider',
+                borderColor: 'var(--stroke, divider)',
                 borderRadius: 0.5,
                 px: 1,
                 py: 0.5,
@@ -1158,7 +1158,7 @@ export const EnhancedCanvasTrafficGraph = memo(
                 transform:
                   tooltipData.x > 200 ? 'translateX(-100%)' : 'translateX(0)',
                 boxShadow: '0 4px 12px rgba(0,0,0,0.15)',
-                backdropFilter: 'none',
+                backdropFilter: 'blur(var(--sub-blur, 7.44px))',
                 opacity: 1,
                 whiteSpace: 'nowrap',
               }}

@@ -3394,6 +3394,9 @@ function createLineEngine({
         }
       }
       if (qChanged) writeQualityState(engineDir, qState)
+      invalidateStatusCache()
+      const overlayStatus =
+        typeof getPublishStatus === 'function' ? getPublishStatus() : null
       writeLog(
         'INFO',
         `Removed favorite line (${hash.slice(0, 8)}, synced=${synced}, keptForActiveChain=${keptForActiveChain}${skipped ? `, skipped=${skipped}` : ''}).`,
@@ -3404,6 +3407,7 @@ function createLineEngine({
         key: hash,
         synced,
         keptForActiveChain,
+        ...(overlayStatus ? { overlay: overlayStatus } : {}),
         ...(skipped ? { skipped } : {}),
         ...(syncError ? { syncError } : {}),
       }
@@ -3564,6 +3568,9 @@ function createLineEngine({
       }
     }
 
+    invalidateStatusCache()
+    const overlayStatus =
+      typeof getPublishStatus === 'function' ? getPublishStatus() : null
     writeLog(
       'INFO',
       `Added favorite line (${finalHash.slice(0, 8)}, synced=${synced}${skipped ? `, skipped=${skipped}` : ''}).`,
@@ -3573,25 +3580,156 @@ function createLineEngine({
       favorite: true,
       key: finalHash,
       synced,
+      ...(overlayStatus ? { overlay: overlayStatus } : {}),
       ...(skipped ? { skipped } : {}),
       ...(syncError ? { syncError } : {}),
     }
   }
 
-  function getStatus() {
+  // E3 · UI-05: Lightweight stat-signature cache for `getStatus()` counts &
+  // history fallback so 1.5s status polls never synchronously re-parse all
+  // `.ovpn`, `favorites/*.json`, `retest-cooldown/*.json`, or `patrol-history.json`
+  // when nothing on disk has changed.
+  const statusCache = {
+    favorites: { sig: null, count: 0, parses: 0 },
+    profiles: { sig: null, count: 0, parses: 0 },
+    cooldowns: { sig: null, count: 0, nextExpiryAt: null, parses: 0 },
+    history: { sig: null, latestAt: null, parses: 0 },
+  }
+
+  function invalidateStatusCache() {
+    statusCache.favorites.sig = null
+    statusCache.profiles.sig = null
+    statusCache.cooldowns.sig = null
+    statusCache.history.sig = null
+  }
+
+  function fileStatSignature(filePath) {
+    try {
+      const st = fs.statSync(filePath)
+      return `${st.size}:${st.mtimeMs}`
+    } catch {
+      return 'missing'
+    }
+  }
+
+  function dirEntriesSignature(dirPath, filterFn) {
+    try {
+      const entries = fs.readdirSync(dirPath, { withFileTypes: true })
+      const parts = []
+      for (const entry of entries) {
+        if (!entry.isFile() || !filterFn(entry.name)) continue
+        try {
+          const st = fs.statSync(path.join(dirPath, entry.name))
+          parts.push(`${entry.name}:${st.size}:${st.mtimeMs}`)
+        } catch {}
+      }
+      parts.sort()
+      return parts.join('|')
+    } catch {
+      return 'missing'
+    }
+  }
+
+  function getCachedFavoriteCount() {
+    const dir = path.join(engineDir, 'favorites')
+    const sig = dirEntriesSignature(dir, (name) => HASH_JSON_RE.test(name))
+    if (statusCache.favorites.sig === sig) {
+      return statusCache.favorites.count
+    }
+    statusCache.favorites.parses += 1
+    statusCache.favorites.count = readFavoriteNodes(engineDir).length
+    statusCache.favorites.sig = sig
+    return statusCache.favorites.count
+  }
+
+  function getCachedProfileCount() {
+    const dir = path.join(engineDir, 'profiles')
+    const sig = dirEntriesSignature(dir, (name) => /\.ovpn$/i.test(name))
+    if (statusCache.profiles.sig === sig) {
+      return statusCache.profiles.count
+    }
+    statusCache.profiles.parses += 1
+    statusCache.profiles.count = loadCachedOvpnCandidates(dir).length
+    statusCache.profiles.sig = sig
+    return statusCache.profiles.count
+  }
+
+  function getCachedCooldownCount(now) {
+    const dir = path.join(engineDir, 'retest-cooldown')
+    const sig = dirEntriesSignature(dir, (name) => HASH_JSON_RE.test(name))
+    const expiryDue =
+      statusCache.cooldowns.nextExpiryAt !== null &&
+      now >= statusCache.cooldowns.nextExpiryAt
+    if (statusCache.cooldowns.sig === sig && !expiryDue) {
+      return statusCache.cooldowns.count
+    }
+    statusCache.cooldowns.parses += 1
+    let active = 0
+    let nextExpiryAt = null
+    if (fs.existsSync(dir)) {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isFile() || !HASH_JSON_RE.test(entry.name)) continue
+        const full = path.join(dir, entry.name)
+        const rec = readJsonSafe(full, null)
+        if (
+          !rec ||
+          typeof rec.profile !== 'string' ||
+          !Number.isFinite(rec.until)
+        ) {
+          continue
+        }
+        if (rec.until > now) {
+          active += 1
+          if (nextExpiryAt === null || rec.until < nextExpiryAt) {
+            nextExpiryAt = rec.until
+          }
+        } else {
+          fs.rmSync(full, { force: true })
+        }
+      }
+    }
+    statusCache.cooldowns.count = active
+    statusCache.cooldowns.nextExpiryAt = nextExpiryAt
+    statusCache.cooldowns.sig = dirEntriesSignature(dir, (name) =>
+      HASH_JSON_RE.test(name),
+    )
+    return active
+  }
+
+  function getCachedHistoryLatestAt() {
+    const sig = fileStatSignature(historyFile)
+    if (statusCache.history.sig === sig) {
+      return statusCache.history.latestAt
+    }
+    statusCache.history.parses += 1
     const savedHistory = readJsonSafe(historyFile, { history: [] })
+    statusCache.history.latestAt = savedHistory?.history?.[0]?.at || null
+    statusCache.history.sig = sig
+    return statusCache.history.latestAt
+  }
+
+  function getStatusCacheStats() {
+    return {
+      favoritesParses: statusCache.favorites.parses,
+      profilesParses: statusCache.profiles.parses,
+      cooldownsParses: statusCache.cooldowns.parses,
+      historyParses: statusCache.history.parses,
+    }
+  }
+
+  function getStatus() {
+    const now = nowFn()
     const patrolSched = scheduler.getTask('patrol')
     const screenSched = scheduler.getTask('screen')
     const latestPatrolAt =
       patrolState.lastAt ||
       patrolSched.lastSuccessAt ||
-      savedHistory?.history?.[0]?.at ||
+      getCachedHistoryLatestAt() ||
       null
-    const favCount = readFavoriteNodes(engineDir).length
-    const cachedCount = loadCachedOvpnCandidates(
-      path.join(engineDir, 'profiles'),
-    ).length
-    const frozenCount = readActiveCooldowns(engineDir).size
+    const favCount = getCachedFavoriteCount()
+    const cachedCount = getCachedProfileCount()
+    const frozenCount = getCachedCooldownCount(now)
     const overlayStatus =
       typeof getPublishStatus === 'function' ? getPublishStatus() : null
     return {
@@ -3702,6 +3840,8 @@ function createLineEngine({
 
   return {
     getStatus,
+    getStatusCacheStats,
+    invalidateStatusCache,
     getFrontCandidates,
     getExitNodesForPatrol,
     runScheduledTick,

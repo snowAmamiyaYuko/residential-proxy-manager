@@ -149,6 +149,8 @@ export function buildHomeChainChoices({
     if (role === 'none') return []
     const exit = role === 'exit'
     const latency = node.history.at(-1)?.delay
+    const liveDelay =
+      latency && latency > 0 && latency < 16000 ? latency : undefined
     const checking = Boolean(
       matchedLine && archive?.progress?.active?.includes(matchedLine.key),
     )
@@ -160,10 +162,8 @@ export function buildHomeChainChoices({
         check,
         checking,
         ip: check?.ip ?? matchedLine?.ip,
-        delay:
-          latency && latency > 0 && latency < 16000
-            ? latency
-            : (check?.ms ?? matchedLine?.delay ?? undefined),
+        liveDelay,
+        delay: liveDelay ?? check?.ms ?? matchedLine?.delay ?? undefined,
         offline: check?.state === 'failed',
         type: tls.has(node.name) ? 'HTTPS' : node.type,
       },

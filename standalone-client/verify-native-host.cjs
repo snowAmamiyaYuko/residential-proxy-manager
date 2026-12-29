@@ -3055,6 +3055,172 @@ async function testIP1MixedFallbackClassification() {
   console.log('[PASS] IP1 mixed lookup-service + network fallback classification matrix (incl. non-JSON body) verified.')
 }
 
+async function testBatchE3StatusCountCachingAndToggleOverlay() {
+  const { pathToFileURL } = require('node:url')
+  const { createLineEngine } = require('./runtime/line-engine.cjs')
+  const qualityLib = await import(
+    pathToFileURL(path.join(REPO_ROOT, 'src', 'services', 'quality-library.ts')).href
+  )
+  const composerLib = await import(
+    pathToFileURL(path.join(REPO_ROOT, 'src', 'services', 'profile-composer.ts')).href
+  )
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-e3-status-cache-'))
+  try {
+    const engDir = path.join(tmp, 'line-engine')
+    fs.mkdirSync(path.join(engDir, 'profiles'), { recursive: true })
+    fs.mkdirSync(path.join(engDir, 'favorites'), { recursive: true })
+    fs.mkdirSync(path.join(engDir, 'retest-cooldown'), { recursive: true })
+
+    // Seed 1 cached .ovpn candidate, 1 active cooldown, and patrol-history.json
+    const cand = writeSyntheticCandidate(engDir, {
+      label: 'JP-Cache-Test',
+      server: '198.51.100.41',
+      port: 1194,
+    })
+    let fakeNow = 1_770_000_000_000
+    const cdHash = sha256(cand.profileId.toUpperCase())
+    fs.writeFileSync(
+      path.join(engDir, 'retest-cooldown', `${cdHash}.json`),
+      JSON.stringify({
+        profile: cand.profileId.toUpperCase(),
+        until: fakeNow + 60_000,
+        label: 'JP-Cache-Test',
+      }),
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(engDir, 'patrol-history.json'),
+      JSON.stringify({
+        history: [{ at: '2026-12-29T01:00:00Z', key: cand.key, state: 'ok' }],
+      }),
+      'utf8',
+    )
+
+    let overlayRev = 1
+    const engine = createLineEngine({
+      engineDir: engDir,
+      mihomoBin: 'mihomo',
+      qualityLib,
+      composerLib,
+      getActiveConfig: () => ({ proxies: [] }),
+      getCurrentUid: () => 'u-cache',
+      getPublishStatus: () => ({
+        uid: 'u-cache',
+        revision: overlayRev,
+        updatedAt: fakeNow,
+        paused: false,
+      }),
+      onAddFavoriteAtomic: async ({ refKey, node }) => {
+        fs.writeFileSync(
+          path.join(engDir, 'favorites', `${refKey}.json`),
+          JSON.stringify(node, null, 2),
+          'utf8',
+        )
+        overlayRev += 1
+        return { synced: true }
+      },
+      onRetireFavorite: async ({ refKey }) => {
+        fs.rmSync(path.join(engDir, 'favorites', `${refKey}.json`), {
+          force: true,
+        })
+        overlayRev += 1
+        return { keptForActiveChain: false }
+      },
+      autoSchedule: false,
+      nowFn: () => fakeNow,
+    })
+
+    // 1. First getStatus populates cache (1 parse each)
+    const s1 = engine.getStatus()
+    assert.equal(s1.counts.favorites, 0)
+    assert.equal(s1.counts.cachedProfiles, 1)
+    assert.equal(s1.counts.frozenCooldowns, 1)
+    assert.equal(s1.patrol.lastAt, '2026-12-29T01:00:00Z')
+    const stats1 = engine.getStatusCacheStats()
+    assert.deepEqual(stats1, {
+      favoritesParses: 1,
+      profilesParses: 1,
+      cooldownsParses: 1,
+      historyParses: 1,
+    })
+
+    // 2. Five repeated status polls with unchanged disk state perform ZERO re-parses
+    for (let i = 0; i < 5; i++) {
+      const sn = engine.getStatus()
+      assert.equal(sn.counts.cachedProfiles, 1)
+      assert.equal(sn.counts.frozenCooldowns, 1)
+    }
+    assert.deepEqual(engine.getStatusCacheStats(), stats1)
+
+    // 3. toggleFavorite returns committed overlay AND immediately updates counts
+    const addRes = await engine.toggleFavorite({
+      key: cand.key,
+      label: 'JP-Cache-Test',
+      favorite: true,
+    })
+    assert.equal(addRes.ok, true)
+    assert.equal(addRes.overlay?.uid, 'u-cache')
+    assert.equal(addRes.overlay?.revision, 2)
+    const s2 = engine.getStatus()
+    assert.equal(s2.counts.favorites, 1)
+    assert.equal(s2.counts.frozenCooldowns, 0) // favorite clears pass cooldown!
+
+    // 4. Removing favorite returns updated overlay (rev 3) and updates count to 0
+    const rmRes = await engine.toggleFavorite({
+      key: cand.key,
+      label: 'JP-Cache-Test',
+      favorite: false,
+    })
+    assert.equal(rmRes.ok, true)
+    assert.equal(rmRes.overlay?.uid, 'u-cache')
+    assert.equal(rmRes.overlay?.revision, 3)
+    assert.equal(engine.getStatus().counts.favorites, 0)
+
+    // 5. External .ovpn addition is detected automatically via stat signature
+    writeSyntheticCandidate(engDir, {
+      label: 'JP-Cache-Test-2',
+      server: '198.51.100.42',
+      port: 1194,
+    })
+    assert.equal(engine.getStatus().counts.cachedProfiles, 2)
+
+    // 6. Cooldown expiration is detected automatically when clock crosses `until`
+    const cd2Hash = sha256('OVPN TCP DEADBEEF')
+    fs.writeFileSync(
+      path.join(engDir, 'retest-cooldown', `${cd2Hash}.json`),
+      JSON.stringify({
+        profile: 'OVPN TCP DEADBEEF',
+        until: fakeNow + 10_000,
+        label: 'Expiring',
+      }),
+      'utf8',
+    )
+    assert.equal(engine.getStatus().counts.frozenCooldowns, 1)
+    const parsesBeforeExpiry = engine.getStatusCacheStats().cooldownsParses
+    fakeNow += 5_000
+    assert.equal(engine.getStatus().counts.frozenCooldowns, 1)
+    assert.equal(
+      engine.getStatusCacheStats().cooldownsParses,
+      parsesBeforeExpiry,
+      'must stay cached before expiry',
+    )
+    fakeNow += 6_000
+    assert.equal(engine.getStatus().counts.frozenCooldowns, 0)
+    assert.equal(
+      fs.existsSync(path.join(engDir, 'retest-cooldown', `${cd2Hash}.json`)),
+      false,
+      'expired cooldown file must be pruned on expiry scan',
+    )
+
+    engine.dispose()
+    console.log(
+      '[PASS] Batch E3 status count stat-signature cache + toggleFavorite overlay payload verified.',
+    )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+}
+
 async function main() {
   await testN1OutOfRepoIsolatedBundle()
   await testN2RealSharedModulesAndProviders()
@@ -3067,7 +3233,8 @@ async function main() {
   await testBatchDEngineStatusOverlayAndScreenRestart()
   await testN4OrderedBoundedShutdown()
   await testIP1MixedFallbackClassification()
-  console.log('[ALL PASS] Native host N1-N4 and IP1 regression suite completed cleanly.')
+  await testBatchE3StatusCountCachingAndToggleOverlay()
+  console.log('[ALL PASS] Native host N1-N4, IP1, and Batch E3 regression suite completed cleanly.')
 }
 
 main().catch((err) => {

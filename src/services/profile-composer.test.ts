@@ -158,7 +158,6 @@ rules:
       syntheticHttpsExit.name,
     ])
     expect(result.published.every((n) => !n['dialer-proxy'])).toBe(true)
-    expect(result.ordinary?.name).toBe('Direct-A')
     // Earlier rules and MATCH -> MainRoute (which routes to Proxies) are preserved intact.
     expect(result.profile.rules).toEqual([
       'DOMAIN-SUFFIX,local.test,DIRECT',

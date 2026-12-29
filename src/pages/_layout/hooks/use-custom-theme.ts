@@ -321,18 +321,29 @@ export const useCustomTheme = () => {
           border-color: var(--window-border-color) !important;
         }
 
-        /* 确保模态框和对话框跟随当前皮肤磨砂玻璃色板 */
-        .MuiDialog-paper {
-          background-color: color-mix(in srgb, ${sp.surface} 90%, transparent) !important;
-          backdrop-filter: blur(14px);
+        /* 确保模态框、菜单与弹出层跟随当前皮肤与二级页透明度/模糊滑块（通过 :root 继承 --sub-alpha / --sub-blur） */
+        .MuiDialog-paper,
+        .MuiMenu-paper,
+        .MuiPopover-paper {
+          background-color: var(--sub-card, color-mix(in srgb, ${sp.surface} var(--sub-alpha, 62%), transparent)) !important;
+          backdrop-filter: blur(var(--sub-blur, 7.44px));
           border-radius: 14px !important;
-          border: 0 !important;
+          border: 1px solid color-mix(in srgb, var(--stroke, ${sp.stroke}) 65%, transparent) !important;
+          color: var(--ink, ${sp.ink});
         }
 
-        /* 移除可能的白色点或线条 */
-        * {
+        .MuiDialog-root .MuiBackdrop-root {
+          background-color: color-mix(in srgb, #091c38 calc(var(--sub-alpha, 62%) * 0.42), transparent) !important;
+          backdrop-filter: blur(calc(var(--sub-blur, 7.44px) * 0.35));
+        }
+
+        /* 仅屏蔽鼠标点击默认焦点框，保留键盘 :focus-visible 可达焦点环 */
+        *:focus:not(:focus-visible) {
           outline: none !important;
-          box-shadow: none !important;
+        }
+        :focus-visible {
+          outline: 2px solid var(--accent, ${sp.accent}) !important;
+          outline-offset: -2px;
         }
       `
 

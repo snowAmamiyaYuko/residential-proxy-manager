@@ -53,7 +53,7 @@ export const ClashModeCard = () => {
     alignItems: 'center',
     justifyContent: 'center',
     gap: 1,
-    bgcolor: mode === currentMode ? 'primary.main' : 'background.paper',
+    bgcolor: 'transparent',
     color: mode === currentMode ? 'primary.contrastText' : 'text.primary',
     borderRadius: 1.5,
     transition: 'all 0.2s ease-in-out',

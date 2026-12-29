@@ -126,7 +126,6 @@ export interface ComposedProfileResult {
   group: string
   catchAllGroup: string
   frontNodes: ClashProxyNode[]
-  ordinary: ClashProxyNode | undefined
   published: ClashProxyNode[]
   meta: ComposedProfileMeta
   /** Remaining `type: file` providers that still reference external disk paths. */
@@ -994,13 +993,6 @@ export function composeChainProfile(
     }
   }
 
-  const defaultSelected = group['default-selected']
-  const ordinary =
-    frontNodes.find((node) => node.name === defaultSelected) ??
-    group.proxies
-      .map((name) => frontNodes.find((node) => node.name === name))
-      .find(Boolean)
-
   const exitMetaByName = new Map<string, ComposedNodeProvenance>()
   for (const node of [...verifiedInheritedExits, ...published]) {
     const ep = nodeEndpointSignature(node)
@@ -1027,7 +1019,6 @@ export function composeChainProfile(
     group: group.name,
     catchAllGroup,
     frontNodes,
-    ordinary,
     published,
     meta,
     externalFileDependencies,

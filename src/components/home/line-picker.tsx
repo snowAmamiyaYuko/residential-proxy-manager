@@ -2,38 +2,18 @@ import { useEffect, useRef, useState } from 'react'
 
 import type { useHomeChain } from '@/hooks/use-home-chain'
 import type { lines as Labels } from '@/locales/en/home.json'
-import type { Check } from '@/services/line-archive'
-import { hopName } from '@/utils/line-location'
+import {
+  compareExitLines,
+  latencyTier,
+  resolveLineStatus,
+} from '@/services/line-status'
+import { hopName, timeOf } from '@/utils/line-location'
 
 interface Props {
   chain: ReturnType<typeof useHomeChain>
   text: typeof Labels
   side: 'front' | 'exit'
   close: () => void
-}
-
-function checkTone(state: Check['state'] | undefined) {
-  switch (state) {
-    case 'failed':
-      return 'down'
-    case 'ok':
-    case 'recovered':
-      return 'up'
-    case 'noIp':
-    case 'pending':
-    case 'unknown':
-      return 'uncertain'
-    default:
-      return ''
-  }
-}
-
-function orbRank(orbTone: string, isCurrent: boolean) {
-  if (isCurrent && orbTone === 'up') return 0
-  if (orbTone === 'up') return 1
-  if (orbTone === 'checking') return 2
-  if (orbTone === 'down') return 4
-  return 3
 }
 
 export function LinePicker({ chain, text: t, side, close }: Props) {
@@ -43,56 +23,56 @@ export function LinePicker({ chain, text: t, side, close }: Props) {
   const front = side === 'front'
   const title = front ? t.pickFront : t.pickExit
   const selected = front ? chain.front : chain.exit
-  const list = chain.choices.filter(
-    (c) =>
-      c.exit !== front &&
-      [c.name, c.line?.location, c.ip, c.type].some((word) =>
-        word?.toLowerCase().includes(search.trim().toLowerCase()),
-      ),
-  )
+  const activeObservedIp = front ? chain.ips[0] : chain.ips[1]
 
-  const orbMeta = (item: (typeof list)[number]) => {
-    const isCurrent = item.name === selected
-    const changed = Boolean(
-      item.check?.ip && item.line?.ip && item.check.ip !== item.line.ip,
+  const filtered = chain.choices
+    .filter(
+      (c) =>
+        c.exit !== front &&
+        [c.name, c.line?.location, c.ip, c.type].some((word) =>
+          word?.toLowerCase().includes(search.trim().toLowerCase()),
+        ),
     )
-    const orbTone = item.checking
-      ? 'checking'
-      : changed
-        ? 'uncertain'
-        : item.offline
-          ? 'down'
-          : isCurrent
-            ? 'up'
-            : checkTone(item.check?.state)
-    const orbLabel = item.checking
-      ? t.checking
-      : changed
-        ? t.changed
-        : item.offline
-          ? t.offline
-          : isCurrent
-            ? t.enabled
-            : item.check
-              ? t[item.check.state]
-              : t.untested
-    return { isCurrent, orbTone, orbLabel }
+    .map((item) => {
+      const isCurrent = item.name === selected
+      const status = resolveLineStatus(
+        {
+          isCurrent,
+          line: item.line,
+          check: item.check,
+          checking: item.checking,
+          offline: item.offline,
+          liveDelay: isCurrent ? (chain.latency ?? item.liveDelay) : item.liveDelay,
+          observedIp: isCurrent ? activeObservedIp : undefined,
+        },
+        t,
+      )
+      return {
+        item,
+        status,
+        favorite: Boolean(item.line?.favorite),
+        stableId: item.line?.key ?? item.line?.profileId ?? item.name,
+      }
+    })
+
+  if (front) {
+    filtered.sort(
+      (a, b) =>
+        Number(b.status.isCurrent) - Number(a.status.isCurrent) ||
+        Number(a.item.offline) - Number(b.item.offline) ||
+        (!sort
+          ? 0
+          : (a.status.effectiveDelay ?? Infinity) -
+            (b.status.effectiveDelay ?? Infinity)) ||
+        a.stableId.localeCompare(b.stableId),
+    )
+  } else {
+    // E1 · UI-03: Shared comparator with Home Dashboard (default: favorite weight
+    // within same health group; delay sort removes favorite weight).
+    filtered.sort((a, b) =>
+      compareExitLines(a, b, { preferFavorites: !sort }),
+    )
   }
-
-  list.sort((a, b) => {
-    if (!front) {
-      const ma = orbMeta(a)
-      const mb = orbMeta(b)
-      const rankDiff =
-        orbRank(ma.orbTone, ma.isCurrent) - orbRank(mb.orbTone, mb.isCurrent)
-      if (rankDiff !== 0) return rankDiff
-    }
-    return (
-      Number(a.offline) - Number(b.offline) ||
-      (!sort ? Number(!!b.line?.favorite) - Number(!!a.line?.favorite) : 0) ||
-      (front && !sort ? 0 : (a.delay ?? Infinity) - (b.delay ?? Infinity))
-    )
-  })
 
   function choose(name?: string) {
     close()
@@ -157,15 +137,35 @@ export function LinePicker({ chain, text: t, side, close }: Props) {
                   <span>{!selected ? '✓' : ''}</span>
                 </button>
               )}
-              {list.map((item) => {
-                const { isCurrent, orbTone, orbLabel } = orbMeta(item)
+              {filtered.map(({ item, status }) => {
+                // E1 · UI-03: When IP changed, NEVER stitch new IP with stale risk/speed
+                // as a single current measurement; explicitly attribute historical scores.
+                const metaParts = status.ipChanged
+                  ? [
+                      item.type,
+                      status.displayIp,
+                      t.changed,
+                      status.historicalIp
+                        ? `旧 IP ${status.historicalIp}${status.historicalMeasured ? ` @ ${timeOf(status.historicalMeasured)}` : ''}`
+                        : '',
+                    ]
+                  : [
+                      item.type,
+                      status.displayIp,
+                      status.effectiveRisk != null
+                        ? t.risk + ' ' + status.effectiveRisk
+                        : '',
+                      status.effectiveSpeed != null
+                        ? status.effectiveSpeed.toFixed(1) + ' Mbps'
+                        : '',
+                    ]
                 return (
                   <button
                     type="button"
                     key={item.name}
-                    title={item.name}
-                    data-offline={item.offline}
-                    aria-pressed={isCurrent}
+                    title={`${item.name} (${status.orbLabel})`}
+                    data-offline={status.health === 'down'}
+                    aria-pressed={status.isCurrent}
                     onClick={() => choose(item.name)}
                   >
                     <span>
@@ -174,41 +174,31 @@ export function LinePicker({ chain, text: t, side, close }: Props) {
                           <span
                             className="line-dot"
                             role="img"
-                            aria-label={orbLabel}
-                            data-tip={orbLabel}
-                            data-current={isCurrent || undefined}
-                            data-tone={orbTone}
+                            aria-label={status.orbLabel}
+                            title={status.orbLabel}
+                            data-tip={status.orbLabel}
+                            data-current={status.isCurrent || undefined}
+                            data-tone={status.orbTone}
                           />
                         )}
                         {hopName(item.name, item.line?.location)}
                       </strong>
-                      <small>
-                        {[
-                          item.type,
-                          item.ip,
-                          item.line?.risk != null
-                            ? t.risk + ' ' + item.line.risk
-                            : '',
-                          item.line?.speed != null
-                            ? item.line.speed.toFixed(1) + ' Mbps'
-                            : '',
-                        ]
-                          .filter(Boolean)
-                          .join(' · ')}
-                      </small>
+                      <small>{metaParts.filter(Boolean).join(' · ')}</small>
                     </span>
-                    <span>
-                      {item.offline
+                    <span data-latency={latencyTier(status.effectiveDelay)}>
+                      {status.health === 'down'
                         ? t.offline
-                        : item.delay
-                          ? item.delay + ' ms'
-                          : '—'}{' '}
-                      {isCurrent ? '✓' : ''}
+                        : status.ipChanged
+                          ? t.changed
+                          : status.effectiveDelay != null
+                            ? status.effectiveDelay + ' ms'
+                            : '—'}{' '}
+                      {status.isCurrent ? '✓' : ''}
                     </span>
                   </button>
                 )
               })}
-              {!list.length && <p>{search ? t.noMatches : t.noMembers}</p>}
+              {!filtered.length && <p>{search ? t.noMatches : t.noMembers}</p>}
             </div>
           </>
         )}

@@ -9,6 +9,7 @@ import {
   getSharedLineEngineCoordinator,
   type FavoriteFeedback,
 } from '@/services/line-engine-bridge'
+import { resolveLineStatus, type ResolvedLineStatus } from '@/services/line-status'
 import { revalidateQueries } from '@/services/query-client'
 import { timeOf } from '@/utils/line-location'
 
@@ -17,11 +18,13 @@ export function LineDetails({
   line,
   text,
   check,
+  status,
   close,
 }: {
   line: LineRecord
   text: Labels
   check?: Check
+  status?: ResolvedLineStatus
   close: () => void
 }) {
   const archiveCtx = use(LineArchiveContext)
@@ -83,6 +86,7 @@ export function LineDetails({
         const sync = await coordinator.awaitMutationSync({
           baseUid: baseOverlay?.uid,
           baseRevision: baseOverlay?.revision,
+          targetOverlay: res.overlay,
           synced: Boolean(res.synced),
         })
         deferredToNextPoll = Boolean(sync.deferredToNextPoll)
@@ -132,17 +136,44 @@ export function LineDetails({
     }
   }
 
+  const resolvedStatus =
+    status ??
+    resolveLineStatus(
+      {
+        isCurrent: false,
+        line,
+        check,
+      },
+      text,
+    )
+  const historySuffix =
+    resolvedStatus.ipChanged && resolvedStatus.historicalIp
+      ? `（历史成绩 · 旧 IP ${resolvedStatus.historicalIp}${line.measured ? ` @ ${timeOf(line.measured)}` : ''}）`
+      : ''
+
   const rows = [
     [text.area, line.location],
     [text.cachedIp, line.ip || '—'],
     [text.protocol, 'OpenVPN · ' + line.protocol],
     [text.measured, timeOf(line.measured)],
-    [text.risk, line.risk ?? '—'],
-    [text.speed, line.speed === null ? '—' : line.speed.toFixed(1) + ' Mbps'],
-    [text.delay, line.delay === null ? '—' : line.delay + ' ms'],
+    [text.risk, line.risk == null ? '—' : `${line.risk}${historySuffix}`],
+    [
+      text.speed,
+      line.speed === null
+        ? '—'
+        : `${line.speed.toFixed(1)} Mbps${historySuffix}`,
+    ],
+    [
+      text.delay,
+      resolvedStatus.effectiveDelay !== null
+        ? `${resolvedStatus.effectiveDelay} ms`
+        : line.delay === null
+          ? '—'
+          : `${line.delay} ms${historySuffix}`,
+    ],
     [text.currentCheck, timeOf(check?.at)],
-    [text.checkedIp, check?.ip || '—'],
-    [text.status, check ? text[check.state] : text.untested],
+    [text.checkedIp, resolvedStatus.displayIp || check?.ip || '—'],
+    [text.status, resolvedStatus.orbLabel],
   ]
   return (
     <div className="line-detail">

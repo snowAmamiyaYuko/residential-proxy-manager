@@ -81,6 +81,7 @@ export interface ToggleFavoriteResult {
   key: string
   synced?: boolean
   keptForActiveChain?: boolean
+  overlay?: EngineOverlayStatus | null
   skipped?: string
   syncError?: string
 }
@@ -201,6 +202,7 @@ export interface LineEngineCoordinator {
   awaitMutationSync: (options: {
     baseUid?: string
     baseRevision?: number
+    targetOverlay?: EngineOverlayStatus | null
     synced: boolean
   }) => Promise<EngineSyncOutcome>
   runAction: (
@@ -369,6 +371,7 @@ export function createLineEngineCoordinator(
   async function awaitMutationSync(options: {
     baseUid?: string
     baseRevision?: number
+    targetOverlay?: EngineOverlayStatus | null
     synced: boolean
   }): Promise<EngineSyncOutcome> {
     if (disposed) {
@@ -395,6 +398,23 @@ export function createLineEngineCoordinator(
     const findAdvancedRefreshPromise = (): Promise<void> | null => {
       const cur = latest?.overlay
       if (!cur?.uid) return null
+      const target = options.targetOverlay
+      if (target?.uid) {
+        // When the mutation returned the exact committed `(uid, revision)`,
+        // only satisfy the wait once `latest.overlay` has reached at least
+        // that revision — preventing an interleaved unrelated `v1` publish from
+        // short-circuiting a `v2` wait during a transient `status()` failure.
+        const targetAdvanced =
+          options.baseUid === undefined ||
+          options.baseRevision === undefined ||
+          target.uid !== options.baseUid ||
+          target.revision > options.baseRevision
+        if (!targetAdvanced) return null
+        if (cur.uid === target.uid && cur.revision >= target.revision) {
+          return ensureRevisionRefresh(cur.uid, cur.revision)
+        }
+        return null
+      }
       if (
         options.baseUid &&
         cur.uid === options.baseUid &&

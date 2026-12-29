@@ -63,6 +63,9 @@
     &[data-tone=up]{color:var(--orb-up)}
     &[data-tone=down]{color:var(--orb-down)}
     &[data-tone=uncertain]{color:var(--orb-warn)}
+    &[data-current=true]{
+      &:before{box-shadow:var(--current-dot-ring)}
+    }
     &[data-current=true][data-tone=up]{
       color:var(--on-pink);
       &:before{
@@ -81,7 +84,7 @@
       transition:opacity .12s ease,transform .12s ease;
     }
     &:hover:before,&:focus-visible:before{transform:scale(1.22);box-shadow:var(--dot-rim),0 0 0 3px color-mix(in srgb,currentColor 28%,transparent)}
-    &[data-current=true][data-tone=up]:hover:before,&[data-current=true][data-tone=up]:focus-visible:before{transform:scale(1.22);box-shadow:var(--current-dot-ring)}
+    &[data-current=true]:hover:before,&[data-current=true]:focus-visible:before{transform:scale(1.22);box-shadow:var(--current-dot-ring)}
     &:hover:after,&:focus-visible:after{opacity:1;transform:translateY(-50%) translateX(0)}
   }
   @keyframes dot-breathe{
@@ -257,6 +260,9 @@
     &[data-tone=up]{color:var(--orb-up)}
     &[data-tone=down]{color:var(--orb-down)}
     &[data-tone=uncertain]{color:var(--orb-warn)}
+    &[data-current=true]{
+      &:before{box-shadow:var(--current-dot-ring)}
+    }
     &[data-current=true][data-tone=up]{
       color:var(--on-pink);
       &:before{
@@ -274,7 +280,7 @@
       opacity:0;pointer-events:none;z-index:20;
       transition:opacity .12s ease,transform .12s ease;
     }
-    &:hover:after{opacity:1;transform:translateY(-50%) translateX(0)}
+    &:hover:after,&:focus-visible:after{opacity:1;transform:translateY(-50%) translateX(0)}
   }
   .hop-results button{
     display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;text-align:left;
