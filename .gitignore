@@ -20,6 +20,9 @@ target
 
 # Local subscription state, private profiles and credentials
 /state/
+/data/
+**/ProxyManager-portable*/data/
+.portable
 /standalone-client/state/
 /standalone-client/native-test-build/
 **/subscription-service/state/

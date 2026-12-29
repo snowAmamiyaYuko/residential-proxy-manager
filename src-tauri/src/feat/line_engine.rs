@@ -89,11 +89,32 @@ fn find_host_script() -> Result<PathBuf> {
     bail!("未找到内置家宽引擎宿主脚本（resources/line-engine/native-engine-host.cjs）")
 }
 
-fn resolve_node_binary() -> PathBuf {
-    if let Ok(custom) = std::env::var("VFC_NODE_BIN") {
+const NODE_EXE_NAME: &str = if cfg!(windows) { "node.exe" } else { "node" };
+
+fn resolve_node_binary_from(
+    custom_env: Option<&str>,
+    resource_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+) -> PathBuf {
+    if let Some(custom) = custom_env {
         let p = PathBuf::from(custom);
         if p.is_file() {
             return p;
+        }
+    }
+    if let Some(res_dir) = resource_dir {
+        let bundled = res_dir.join("line-engine").join(NODE_EXE_NAME);
+        if bundled.is_file() {
+            return bundled;
+        }
+    }
+    if let Some(parent) = exe_dir {
+        let sibling = parent
+            .join("resources")
+            .join("line-engine")
+            .join(NODE_EXE_NAME);
+        if sibling.is_file() {
+            return sibling;
         }
     }
     #[cfg(windows)]
@@ -109,6 +130,15 @@ fn resolve_node_binary() -> PathBuf {
         }
     }
     PathBuf::from("node")
+}
+
+fn resolve_node_binary() -> PathBuf {
+    let custom = std::env::var("VFC_NODE_BIN").ok();
+    let res_dir = dirs::app_resources_dir().ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    resolve_node_binary_from(custom.as_deref(), res_dir.as_deref(), exe_dir.as_deref())
 }
 
 async fn write_stdin_json(stdin: &Mutex<ChildStdin>, payload: &Value) {
@@ -708,6 +738,48 @@ mod tests {
         assert!(!cand_tombstone.exists());
         assert_eq!(read_committed_overlay_revision(&live)?, Some(2));
         assert!(std::fs::read_to_string(&live)?.contains("\"removed\":true"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn prefers_custom_then_bundled_node_binary_for_portable_deployments() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("vfc-node-bin-test-{}", nanoid::nanoid!()));
+        let res_engine = tmp.join("res").join("line-engine");
+        let exe_engine = tmp.join("portable").join("resources").join("line-engine");
+        std::fs::create_dir_all(&res_engine)?;
+        std::fs::create_dir_all(&exe_engine)?;
+
+        let res_node = res_engine.join(NODE_EXE_NAME);
+        let exe_node = exe_engine.join(NODE_EXE_NAME);
+        let custom_node = tmp.join("custom-node.bin");
+        std::fs::write(&exe_node, b"exe-node")?;
+
+        // 1. Sibling `resources/line-engine/node(.exe)` works when resource_dir has none.
+        assert_eq!(
+            resolve_node_binary_from(None, Some(&tmp.join("res")), Some(&tmp.join("portable"))),
+            exe_node
+        );
+
+        // 2. Resource-dir bundled node takes precedence over exe sibling.
+        std::fs::write(&res_node, b"res-node")?;
+        assert_eq!(
+            resolve_node_binary_from(None, Some(&tmp.join("res")), Some(&tmp.join("portable"))),
+            res_node
+        );
+
+        // 3. Explicit `VFC_NODE_BIN` overrides bundled copies.
+        std::fs::write(&custom_node, b"custom-node")?;
+        let custom_str = custom_node.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_node_binary_from(
+                Some(&custom_str),
+                Some(&tmp.join("res")),
+                Some(&tmp.join("portable"))
+            ),
+            custom_node
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())

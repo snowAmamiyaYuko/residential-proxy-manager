@@ -5,6 +5,7 @@ use clash_verge_logging::{Type, logging};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 use tauri::Manager as _;
 
@@ -23,9 +24,46 @@ pub static VERGE_CONFIG: &str = "verge.yaml";
 pub static PROFILE_YAML: &str = "profiles.yaml";
 /// Marks that the one-shot raise of too-short auto-update intervals has already run.
 pub static UPDATE_INTERVAL_MIGRATED: &str = ".update-interval-migrated";
+/// Presence of `.portable` beside the executable switches all app, core, engine,
+/// and WebView2 data into `<exe_dir>/data` for true single-folder portability.
+pub static PORTABLE_MARKER: &str = ".portable";
+pub static PORTABLE_DATA_DIR: &str = "data";
 
-/// Uses the same platform data resolver as Tauri, including before its handle exists.
+static PORTABLE_HOME_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+pub(crate) fn resolve_portable_home_for_exe(exe_path: &Path) -> Option<PathBuf> {
+    let exe_dir = exe_path.parent()?;
+    if exe_dir.join(PORTABLE_MARKER).exists() {
+        Some(dunce::simplified(&exe_dir.join(PORTABLE_DATA_DIR)).to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn portable_home_dir() -> Option<&'static Path> {
+    PORTABLE_HOME_DIR
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| resolve_portable_home_for_exe(&exe))
+        })
+        .as_deref()
+}
+
+pub fn is_portable_mode() -> bool {
+    portable_home_dir().is_some()
+}
+
+pub fn portable_webview_data_dir() -> Option<PathBuf> {
+    portable_home_dir().map(|dir| dir.join("webview"))
+}
+
+/// Uses `<exe_dir>/data` when `.portable` sits beside the binary, otherwise the
+/// standard platform data directory (shared with Tauri before its handle exists).
 pub fn app_home_dir() -> Result<PathBuf> {
+    if let Some(dir) = portable_home_dir() {
+        return Ok(dir.to_path_buf());
+    }
     ::dirs::data_dir()
         .map(|root| root.join(APP_ID))
         .ok_or_else(|| anyhow::anyhow!("Failed to get the app home directory"))
@@ -83,6 +121,8 @@ pub fn clash_core_path(core: &str) -> Result<PathBuf> {
     let name = format!("{core}{}", std::env::consts::EXE_SUFFIX);
     if core == crate::config::IVerge::BUNDLED_CLASH_CORE {
         Ok(tauri::utils::platform::external_bin_dir()?.join(name))
+    } else if let Some(dir) = portable_home_dir() {
+        Ok(dir.join("cores").join(name))
     } else {
         ::dirs::data_dir()
             .map(|root| root.join(format!("{APP_ID}-cores")).join(name))
@@ -389,5 +429,34 @@ mod windows_pipe_name_tests {
             sidecar_pipe_name(&identity, true),
             format!(r"\\.\pipe\residential-proxy-mihomo-sidecar-dev-{owner_key}")
         );
+    }
+}
+
+#[cfg(test)]
+mod portable_mode_tests {
+    use super::{PORTABLE_DATA_DIR, PORTABLE_MARKER, resolve_portable_home_for_exe};
+    use anyhow::Result;
+
+    #[test]
+    fn resolves_portable_data_dir_only_when_marker_exists_beside_exe() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("vfc-portable-test-{}", nanoid::nanoid!()));
+        std::fs::create_dir_all(&tmp)?;
+        let exe_path = tmp.join("ProxyManager.exe");
+
+        // 1. Without `.portable` marker (even if a `data` directory happens to exist), stay non-portable.
+        assert_eq!(resolve_portable_home_for_exe(&exe_path), None);
+        std::fs::create_dir_all(tmp.join(PORTABLE_DATA_DIR))?;
+        assert_eq!(resolve_portable_home_for_exe(&exe_path), None);
+
+        // 2. With `.portable` marker beside executable, route all data into `<exe_dir>/data`.
+        std::fs::write(tmp.join(PORTABLE_MARKER), "")?;
+        let resolved = resolve_portable_home_for_exe(&exe_path);
+        assert_eq!(
+            resolved,
+            Some(dunce::simplified(&tmp.join(PORTABLE_DATA_DIR)).to_path_buf())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
     }
 }

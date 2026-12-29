@@ -551,6 +551,12 @@ pub fn init_scheme() -> Result<()> {
     use tauri::utils::platform::current_exe;
     use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
+    // Portable mode keeps all state inside `<exe_dir>/data` and avoids
+    // writing drive-specific executable paths into HKCU registry keys.
+    if crate::utils::dirs::is_portable_mode() {
+        return Ok(());
+    }
+
     #[cfg(debug_assertions)]
     const SCHEME: &str = "proxy-manager-dev";
     #[cfg(not(debug_assertions))]

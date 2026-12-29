@@ -3,7 +3,11 @@ use tauri::utils::config::Color;
 use tauri::webview::PageLoadEvent;
 use tauri::{Theme, WebviewWindow};
 
-use crate::{config::Config, core::handle, utils::resolve::window_script::build_window_initial_script};
+use crate::{
+    config::Config,
+    core::handle,
+    utils::{dirs, resolve::window_script::build_window_initial_script},
+};
 #[cfg(target_os = "macos")]
 use clash_verge_logging::logging;
 use clash_verge_logging::{Type, logging_error};
@@ -98,6 +102,11 @@ pub async fn build_new_window() -> Result<WebviewWindow, String> {
         logging_error!(Type::Window, window.show());
         logging_error!(Type::Window, window.set_focus());
     });
+
+    if let Some(webview_dir) = dirs::portable_webview_data_dir() {
+        let _ = std::fs::create_dir_all(&webview_dir);
+        builder = builder.data_directory(webview_dir);
+    }
 
     if let Some(theme) = resolved_theme {
         builder = builder.theme(Some(theme));

@@ -63,6 +63,7 @@ jobs:
         working-directory: ./src-tauri
         run: |
           cargo clippy-all
+          cargo test --all-features --target x86_64-pc-windows-msvc utils::dirs:: -- --nocapture
           cargo test --all-features --target x86_64-pc-windows-msvc feat::line_probe -- --nocapture
           cargo test --all-features --target x86_64-pc-windows-msvc feat::line_engine -- --nocapture
           cargo test --all-features --target x86_64-pc-windows-msvc enhance::overlay_tests -- --nocapture
@@ -104,6 +105,19 @@ jobs:
           if (Test-Path $resDir) {
             Copy-Item -Path $resDir -Destination (Join-Path $portableDir 'resources') -Recurse -Force
           }
+
+          # Bundle self-contained Node runtime into `resources\line-engine\node.exe`
+          # so the portable ZIP runs built-in line engine on a brand-new Windows PC
+          # with zero pre-installed Node.js.
+          $nodeExe = (Get-Command node -ErrorAction Stop).Source
+          $portableEngineDir = Join-Path $portableDir 'resources\line-engine'
+          New-Item -ItemType Directory -Force -Path $portableEngineDir | Out-Null
+          Copy-Item -Path $nodeExe -Destination (Join-Path $portableEngineDir 'node.exe') -Force
+
+          # Enable true single-folder portable mode: `.portable` marker + clean empty `data/`
+          # (zero personal data ever enters CI artifacts).
+          New-Item -ItemType File -Path (Join-Path $portableDir '.portable') -Force | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $portableDir 'data') | Out-Null
 
           $portableZip = Join-Path $outRoot 'ProxyManager-portable-win-x64.zip'
           Compress-Archive -Path "$portableDir\*" -DestinationPath $portableZip -Force
