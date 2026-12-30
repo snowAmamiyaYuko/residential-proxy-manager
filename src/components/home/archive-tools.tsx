@@ -84,7 +84,7 @@ function describeScreenOutcome(
   return `${prefix}${dlNote}：${tested}通过 ${screen.passed}（发布 ${screen.published}，清理劣质 ${screen.pruned}${skipText}）`
 }
 
-export function EnginePanel({
+function EnginePanel({
   onOpenRecent,
 }: {
   onOpenRecent: (keys?: string[]) => void

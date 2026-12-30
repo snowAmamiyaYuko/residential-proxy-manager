@@ -19,12 +19,18 @@ export function LineDetails({
   text,
   check,
   status,
+  readOnly = false,
+  readOnlyNote,
+  endpointLabel,
   close,
 }: {
   line: LineRecord
   text: Labels
   check?: Check
   status?: ResolvedLineStatus
+  readOnly?: boolean
+  readOnlyNote?: string
+  endpointLabel?: string
   close: () => void
 }) {
   const archiveCtx = use(LineArchiveContext)
@@ -55,7 +61,7 @@ export function LineDetails({
     : line.favorite
 
   const handleToggleFavorite = async () => {
-    if (!bridge?.toggleFavorite || busy) return
+    if (!bridge?.toggleFavorite || busy || readOnly) return
     const nextFavorite = !effectiveFavorite
     const seq = ++opSeqRef.current
     const coordinator = getSharedLineEngineCoordinator()
@@ -151,36 +157,45 @@ export function LineDetails({
       ? `（历史成绩 · 旧 IP ${resolvedStatus.historicalIp}${line.measured ? ` @ ${timeOf(line.measured)}` : ''}）`
       : ''
 
-  const rows = [
-    [text.area, line.location],
-    [text.cachedIp, line.ip || '—'],
-    [text.protocol, 'OpenVPN · ' + line.protocol],
-    [text.measured, timeOf(line.measured)],
-    [text.risk, line.risk == null ? '—' : `${line.risk}${historySuffix}`],
-    [
-      text.speed,
-      line.speed === null
-        ? '—'
-        : `${line.speed.toFixed(1)} Mbps${historySuffix}`,
-    ],
-    [
-      text.delay,
-      resolvedStatus.effectiveDelay !== null
-        ? `${resolvedStatus.effectiveDelay} ms`
-        : line.delay === null
-          ? '—'
-          : `${line.delay} ms${historySuffix}`,
-    ],
-    [text.currentCheck, timeOf(check?.at)],
-    [text.checkedIp, resolvedStatus.displayIp || check?.ip || '—'],
-    [text.status, resolvedStatus.orbLabel],
-  ]
+  const rows = readOnly
+    ? [
+        [text.area, line.location],
+        ...(endpointLabel ? [['节点端点', endpointLabel]] : []),
+        [text.currentCheck, timeOf(check?.at)],
+        [text.checkedIp, check?.ip || '—'],
+        [text.elapsed, check?.ms != null ? `${check.ms} ms` : '—'],
+        [text.status, resolvedStatus.orbLabel],
+      ]
+    : [
+        [text.area, line.location],
+        [text.cachedIp, line.ip || '—'],
+        [text.protocol, 'OpenVPN · ' + line.protocol],
+        [text.measured, timeOf(line.measured)],
+        [text.risk, line.risk == null ? '—' : `${line.risk}${historySuffix}`],
+        [
+          text.speed,
+          line.speed === null
+            ? '—'
+            : `${line.speed.toFixed(1)} Mbps${historySuffix}`,
+        ],
+        [
+          text.delay,
+          resolvedStatus.effectiveDelay !== null
+            ? `${resolvedStatus.effectiveDelay} ms`
+            : line.delay === null
+              ? '—'
+              : `${line.delay} ms${historySuffix}`,
+        ],
+        [text.currentCheck, timeOf(check?.at)],
+        [text.checkedIp, resolvedStatus.displayIp || check?.ip || '—'],
+        [text.status, resolvedStatus.orbLabel],
+      ]
   return (
     <div className="line-detail">
       <div>
         <strong>{text.detail}</strong>
         <span className="line-detail-actions">
-          {bridge?.toggleFavorite && (
+          {!readOnly && bridge?.toggleFavorite && (
             <button
               type="button"
               disabled={busy}
@@ -194,6 +209,7 @@ export function LineDetails({
           </button>
         </span>
       </div>
+      {readOnly && readOnlyNote && <p role="status">{readOnlyNote}</p>}
       {feedback && (
         <p role={feedback.tone === 'error' ? 'alert' : 'status'}>
           {feedback.text}
