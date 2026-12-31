@@ -324,6 +324,7 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
         line,
         check: latest.get(line.key),
         status: visibleStatusByKey.get(line.key) ?? statusForLine(line),
+        observedIp: line === active ? observedIp : undefined,
         readOnly: false as const,
         readOnlyNote: undefined,
         endpointLabel: undefined,
@@ -355,6 +356,7 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
           },
           t,
         ),
+        observedIp: isCurrent ? observedIp : undefined,
         readOnly: false as const,
         readOnlyNote: undefined,
         endpointLabel: undefined,
@@ -396,6 +398,7 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
         },
         t,
       ),
+      observedIp: isCurrentRuntime ? observedIp : undefined,
       readOnly: true as const,
       readOnlyNote: epShort
         ? `当前巡检记录的端点（${epShort}）与已归档收藏不匹配，仅展示本次巡检只读详情，不支持收藏操作。`
@@ -865,6 +868,7 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
               text={t}
               check={resolvedDetail.check}
               status={resolvedDetail.status}
+              observedIp={resolvedDetail.observedIp}
               readOnly={resolvedDetail.readOnly}
               readOnlyNote={resolvedDetail.readOnlyNote}
               endpointLabel={resolvedDetail.endpointLabel}

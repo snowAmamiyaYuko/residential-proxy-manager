@@ -165,7 +165,21 @@ async function httpsDownloadViaProxy({
   }
 }
 
-async function httpGetViaProxy({
+function parseRateLimitHeaders(headers = {}) {
+  const rlRaw = headers['x-rl'] ?? headers['x-ratelimit-remaining']
+  const ttlRaw = headers['x-ttl'] ?? headers['retry-after']
+  const remaining =
+    rlRaw !== undefined && Number.isFinite(Number(rlRaw))
+      ? Math.max(0, Math.floor(Number(rlRaw)))
+      : null
+  const retryAfterSec =
+    ttlRaw !== undefined && Number.isFinite(Number(ttlRaw))
+      ? Math.max(0, Math.ceil(Number(ttlRaw)))
+      : null
+  return { rateLimitRemaining: remaining, retryAfterSec }
+}
+
+async function httpGetViaProxyWithMeta({
   host,
   reqPath,
   proxyPort,
@@ -216,9 +230,18 @@ async function httpGetViaProxy({
         agent: false,
       },
       (res) => {
+        const rateLimit = parseRateLimitHeaders(res.headers)
         if (res.statusCode !== 200) {
           res.resume()
-          return finish(new Error(`${host} HTTP ${res.statusCode}`))
+          const err = new Error(`${host} HTTP ${res.statusCode}`)
+          err.statusCode = res.statusCode
+          if (rateLimit.rateLimitRemaining !== null) {
+            err.rateLimitRemaining = rateLimit.rateLimitRemaining
+          }
+          if (rateLimit.retryAfterSec !== null) {
+            err.retryAfterSec = rateLimit.retryAfterSec
+          }
+          return finish(err)
         }
         const chunks = []
         let bytes = 0
@@ -231,11 +254,101 @@ async function httpGetViaProxy({
         })
         res.on('error', (err) => finish(err))
         res.on('end', () =>
-          finish(null, Buffer.concat(chunks).toString('utf8')),
+          finish(null, {
+            body: Buffer.concat(chunks).toString('utf8'),
+            statusCode: res.statusCode,
+            headers: res.headers,
+            ...rateLimit,
+          }),
         )
       },
     )
     req.on('error', (err) => finish(err))
+  })
+}
+
+async function httpGetViaProxy(options) {
+  const res = await httpGetViaProxyWithMeta(options)
+  return res.body
+}
+
+/**
+ * Stage 0 lightweight TCP reachability pre-probe via the temporary front proxy's
+ * HTTP CONNECT tunnel. Immediately closes the socket upon HTTP 200 without
+ * sending TLS/OpenVPN payloads, eliminating dead TCP endpoints in seconds.
+ */
+async function tcpConnectViaProxy({
+  host,
+  port,
+  proxyPort,
+  authHeader,
+  timeout = 3000,
+  signal,
+}) {
+  const targetHost = String(host || '').trim()
+  const targetPort = Number(port)
+  if (!targetHost || !Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
+    return { reachable: false, reason: 'invalid_endpoint' }
+  }
+  const hostSpec = targetHost.includes(':') && !targetHost.startsWith('[')
+    ? `[${targetHost}]`
+    : targetHost
+  const authority = `${hostSpec}:${targetPort}`
+  const startedAt = Date.now()
+  return new Promise((resolve) => {
+    let settled = false
+    let req = null
+    let socket = null
+    let timer = null
+    const cleanup = () => {
+      if (timer) clearTimeout(timer)
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+      try {
+        socket?.destroy()
+      } catch {}
+      try {
+        req?.destroy()
+      } catch {}
+    }
+    const finish = (outcome) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(outcome)
+    }
+    const onAbort = () =>
+      finish({ reachable: false, aborted: true, reason: 'aborted' })
+    if (signal?.aborted) {
+      return finish({ reachable: false, aborted: true, reason: 'aborted' })
+    }
+    if (signal) signal.addEventListener('abort', onAbort, { once: true })
+
+    timer = setTimeout(
+      () => finish({ reachable: false, reason: 'timeout' }),
+      Math.max(500, Number(timeout) || 3000),
+    )
+    const headers = { Host: authority }
+    if (authHeader) headers['Proxy-Authorization'] = authHeader
+    req = http.request({
+      host: '127.0.0.1',
+      port: proxyPort,
+      method: 'CONNECT',
+      path: authority,
+      headers,
+      agent: false,
+    })
+    req.on('connect', (res, sock) => {
+      socket = sock
+      if (res.statusCode === 200) {
+        finish({ reachable: true, ms: Math.max(1, Date.now() - startedAt) })
+      } else {
+        finish({ reachable: false, reason: `http_${res.statusCode}` })
+      }
+    })
+    req.on('error', (err) => {
+      finish({ reachable: false, reason: err?.code || err?.message || 'error' })
+    })
+    req.end()
   })
 }
 
@@ -554,7 +667,9 @@ function loadCachedOvpnCandidates(profilesDir) {
 module.exports = {
   atomicWrite,
   httpGetViaProxy,
+  httpGetViaProxyWithMeta,
   httpsDownloadViaProxy,
+  tcpConnectViaProxy,
   normalizeOvpnText,
   parseOvpnToMihomoNode,
   parseVpnGateCsv,

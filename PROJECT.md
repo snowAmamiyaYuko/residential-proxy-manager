@@ -2,7 +2,16 @@
 
 ## 1. 接手先读这里
 
-**2026-12-19 续接开发 · 首页选线**　分支 `wip/home-chain`，稳定分支 `main` 仍为 `46d56ce`。用户已解除暂停并明确双 AI（Codex / Antigravity）交替协作与互审约定：**除 UI 外观改动需先出图并获用户同意外，UI 交互与后台代码可直接修改**。以本节为最新决定，优先于后面的旧版记录。
+**2026-12-31 最新基线（Batch A–F + N1–N4 + IP1 + 单文件夹真便携模式）**　分支 `wip/home-chain`，稳定分支 `main` 仍为 `46d56ce`。双 AI（Antigravity 执行 / Codex 独立复核）按 S1–S4 分级协作，已完成并关闭 **R-P0、Batch A（A1–A3）、Batch B（B1–B3）、Batch C（C1–C3）、Native Engine（N1–N4 + IP1）、Batch D（D1–D3）、单文件夹真便携模式、Batch E（E1–E3）**，并推进收口 **Batch F（F1 · P2-06、F2 · P2-09）+ Stage 0 代理内并发 TCP 预探活**。以本节为最新事实，优先于后文历史记录。
+
+- **原生 Tauri 桌面端 & 单文件夹真便携模式**：已在 GitHub Actions Windows MSVC 云端全绿通过 `cargo clippy-all`、`cargo test --all-features` 与 Release 打包（支持 `.portable` 标记自动将全部数据与 WebView2 偏好收归 `<exe_dir>\data\`、跳过 HKCU 协议注册表写入、优先使用内置 `resources\line-engine\node.exe`）。
+- **核心探针与筛选口径**：
+  - 统一延迟测速链接：`https://www.google.co.jp`；
+  - 非纯净度出口 IP 确认：主用 `http://ip-api.com/json/?fields=status,query`，限流/异常自动回退 `https://my.ippure.com/v1/info`（服务异常归类为未知，不误判离线）；
+  - 纯净度与风险体检：`https://my.ippure.com/v1/info`；中文地名补全：`ip-api.com?lang=zh-CN`（2048 条 / 24h 有界 LRU+TTL 缓存、同 IP 并发合并、429 / `X-Rl` 限流退避，失败保留 IPPure 地名，地名变更不破坏旧收藏键）；
+  - 筛选 Stage 0 预探活：对非收藏 TCP 候选先经临时前置代理以 16 并发 / 3s 短超时做 `CONNECT` 端口探活快速剔除死端口（收藏与 UDP 直通 `bench`，全失败时反测前置防误删），随后进入 4 关体检（延迟 → IPPure → 中文地理 → Cloudflare 测速）与原子发布；
+  - 独立端内核发现（F2）：按 `--mihomo` → `MIHOMO_BIN` → `standalone-client\core\mihomo.exe`（及自带便携内核）→ 旧目录只读兼容路径查找，显式指定缺失或内核不支持 OpenVPN 时在接管系统代理前直接中止报错。
+- **前端与双皮肤玻璃体系**：首页收藏表、选线弹窗与巡检详情共用统一 `resolveLineStatus` / `compareExitLines`、端点身份核验与只读巡检隔离；晴日花田 / 星海夜航双皮肤同步至 `:root` 覆盖全部二级页与 MUI Portal，信息区 / 首页卡表 / 二级页面（含工具箱历史表）三层透明度完全解耦（默认 `0% / 58% / 62%`）。
 
 - 用户已同意首页点击两个地名分别换 A、B，立即应用，保留另一端，失败尝试恢复。B 列表首项“不使用后置节点”只用 A。支持搜索排序、收藏优先、离线置后、双击收藏行切换 B、单击地名看详情。两地名下分别显示 A 和 A→B 实测出口 IP，保留小字延迟。移除类型列、当前链路标签，保留收藏和巡检记录。运行时左上角直接显示“少女祈祷中”，无彩色标志或悬停提示。
 - 首页选线、双出口展示、切换回退、巡检提示与本阶段交互/视觉打磨均已完成：

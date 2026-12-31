@@ -15,6 +15,7 @@ import { LineDetails } from './line-details'
 const SCREEN_STAGES: Record<string, string> = {
   entry: '准备前置入口',
   fetching: '拉取 VPN Gate 候选',
+  preprobing: '预筛端口探活',
   screening: '并发筛选与测速',
   publishing: '准备发布并等待配置锁',
   committing: '提交中（已进入不可取消提交阶段）',
@@ -69,6 +70,10 @@ function describeScreenOutcome(
   if (outcome === 'no_candidates') {
     return `${prefix}无可测候选${dlNote}`
   }
+  const preDropped =
+    typeof screen.preProbeDropped === 'number' && screen.preProbeDropped > 0
+      ? `预筛跳过 ${screen.preProbeDropped} 个不可达端口、`
+      : ''
   const tested = Number.isFinite(screen.totalTested)
     ? `测 ${screen.totalTested} 条、`
     : ''
@@ -81,7 +86,7 @@ function describeScreenOutcome(
             : screen.publishSkipped
       }`
     : ''
-  return `${prefix}${dlNote}：${tested}通过 ${screen.passed}（发布 ${screen.published}，清理劣质 ${screen.pruned}${skipText}）`
+  return `${prefix}${dlNote}：${preDropped}${tested}通过 ${screen.passed}（发布 ${screen.published}，清理劣质 ${screen.pruned}${skipText}）`
 }
 
 function EnginePanel({
@@ -227,8 +232,15 @@ function EnginePanel({
           <>
             {' · '}
             {SCREEN_STAGES[status.screen.stage] || status.screen.stage} (
-            {status.screen.done}/{status.screen.total}，通过{' '}
-            {status.screen.passed})
+            {status.screen.done}/{status.screen.total}
+            {status.screen.stage === 'preprobing'
+              ? `，已筛除 ${status.screen.preProbeDropped ?? 0} 个死端口`
+              : `，通过 ${status.screen.passed}${
+                  (status.screen.preProbeDropped ?? 0) > 0
+                    ? `，预筛剔除 ${status.screen.preProbeDropped}`
+                    : ''
+                }`}
+            )
           </>
         )}
         {!status.screen.running && status.screen.lastAt && (

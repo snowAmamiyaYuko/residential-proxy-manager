@@ -783,4 +783,46 @@ describe('Batch E1 · UI-03 component rendering invariants', () => {
       pickerActive.indexOf('日本 大阪'),
     )
   })
+
+  it('keeps clicked patrol check IP separate from live observedIp in LineDetails (Round 34 E1 memo)', () => {
+    const line = makeLine({
+      key: 'k-same-ep',
+      ip: '198.51.100.8',
+      risk: 5,
+      speed: 40,
+      delay: 90,
+    })
+    const historicalCheck: Check = {
+      at: 1798509600000,
+      key: 'k-same-ep',
+      state: 'ok',
+      ip: '198.51.100.8',
+      ms: 85,
+    }
+    const status = resolveLineStatus(
+      {
+        isCurrent: true,
+        line,
+        check: historicalCheck,
+        observedIp: '203.0.113.77',
+      },
+      zh,
+    )
+    const html = renderToStaticMarkup(
+      createElement(
+        LineArchiveContext,
+        { value: null },
+        createElement(LineDetails, {
+          line,
+          check: historicalCheck,
+          status,
+          observedIp: '203.0.113.77',
+          text: zh,
+          close: vi.fn(),
+        }),
+      ),
+    )
+    expect(html).toContain(`<dt>${zh.checkedIp}</dt><dd>198.51.100.8</dd>`)
+    expect(html).toContain('<dt>当前实测 IP</dt><dd>203.0.113.77</dd>')
+  })
 })

@@ -44,6 +44,9 @@ export interface LineEngineStatus {
     cancellable?: boolean
     done: number
     total: number
+    preProbeDone?: number
+    preProbeTotal?: number
+    preProbeDropped?: number
     totalTested?: number
     passed: number
     pruned: number

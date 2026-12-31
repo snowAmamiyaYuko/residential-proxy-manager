@@ -19,6 +19,7 @@ export function LineDetails({
   text,
   check,
   status,
+  observedIp,
   readOnly = false,
   readOnlyNote,
   endpointLabel,
@@ -28,6 +29,7 @@ export function LineDetails({
   text: Labels
   check?: Check
   status?: ResolvedLineStatus
+  observedIp?: string
   readOnly?: boolean
   readOnlyNote?: string
   endpointLabel?: string
@@ -157,12 +159,16 @@ export function LineDetails({
       ? `（历史成绩 · 旧 IP ${resolvedStatus.historicalIp}${line.measured ? ` @ ${timeOf(line.measured)}` : ''}）`
       : ''
 
+  const liveObservedIp = observedIp?.trim() || ''
+  // Round 34 E1 memo: Keep clicked patrol check IP strictly bound to `check?.ip`
+  // and render any live active-route observation separately as "当前实测 IP".
   const rows = readOnly
     ? [
         [text.area, line.location],
         ...(endpointLabel ? [['节点端点', endpointLabel]] : []),
         [text.currentCheck, timeOf(check?.at)],
         [text.checkedIp, check?.ip || '—'],
+        ...(liveObservedIp ? [['当前实测 IP', liveObservedIp]] : []),
         [text.elapsed, check?.ms != null ? `${check.ms} ms` : '—'],
         [text.status, resolvedStatus.orbLabel],
       ]
@@ -187,7 +193,8 @@ export function LineDetails({
               : `${line.delay} ms${historySuffix}`,
         ],
         [text.currentCheck, timeOf(check?.at)],
-        [text.checkedIp, resolvedStatus.displayIp || check?.ip || '—'],
+        [text.checkedIp, check?.ip || '—'],
+        ...(liveObservedIp ? [['当前实测 IP', liveObservedIp]] : []),
         [text.status, resolvedStatus.orbLabel],
       ]
   return (

@@ -3374,6 +3374,469 @@ async function testBatchE2ToolHistoryCompiledCssIsolation() {
   )
 }
 
+async function testBatchF1GeoCacheRateLimitAndStableIdentity() {
+  const { pathToFileURL } = require('node:url')
+  const {
+    createIpGeoCache,
+    screenCandidateWithDeps,
+    settleScreeningRound,
+  } = require('./runtime/line-engine.cjs')
+  const qualityLib = await import(
+    pathToFileURL(path.join(REPO_ROOT, 'src', 'services', 'quality-library.ts')).href
+  )
+  const composerLib = await import(
+    pathToFileURL(path.join(REPO_ROOT, 'src', 'services', 'profile-composer.ts')).href
+  )
+
+  // 1. Bounded LRU eviction (maxEntries=2), TTL expiry, and in-flight coalescing
+  let fakeNow = 1_770_000_000_000
+  let fetchCalls = 0
+  let releaseConcurrent = null
+  const responses = new Map([
+    ['198.51.100.1', { body: JSON.stringify({ status: 'success', countryCode: 'JP', regionName: '东京都', city: '港区' }), rateLimitRemaining: 40, retryAfterSec: 60 }],
+    ['198.51.100.2', { body: JSON.stringify({ status: 'success', countryCode: 'JP', regionName: '神奈川县', city: '横滨市' }), rateLimitRemaining: 39, retryAfterSec: 60 }],
+    ['198.51.100.3', { body: JSON.stringify({ status: 'success', countryCode: 'JP', regionName: '大阪府', city: '大阪市' }), rateLimitRemaining: 38, retryAfterSec: 60 }],
+  ])
+
+  const geoCache = createIpGeoCache({
+    maxEntries: 2,
+    ttlMs: 10_000,
+    nowFn: () => fakeNow,
+    fetchGeoFn: async (ip) => {
+      fetchCalls += 1
+      if (releaseConcurrent) {
+        const waiter = releaseConcurrent
+        releaseConcurrent = null
+        await waiter
+      }
+      return responses.get(ip)
+    },
+  })
+
+  // Concurrent deduplication: 5 parallel lookups for same IP -> ONLY 1 upstream call
+  let unlockCoalesced
+  releaseConcurrent = new Promise((r) => (unlockCoalesced = r))
+  const parallelPromises = Array.from({ length: 5 }, () =>
+    geoCache.lookup('198.51.100.1', 1080),
+  )
+  unlockCoalesced()
+  const parallelResults = await Promise.all(parallelPromises)
+  assert.equal(fetchCalls, 1, '5 concurrent lookups for same IP must coalesce into 1 call')
+  assert.equal(parallelResults.every((r) => r.geo?.city === '港区'), true)
+
+  // Cache hit promotes IP1; insert IP2; read IP1 (promotes); insert IP3 -> evicts IP2, keeps IP1!
+  assert.equal((await geoCache.lookup('198.51.100.2', 1080)).source, 'ip-api')
+  assert.equal(geoCache.size(), 2)
+  assert.equal((await geoCache.lookup('198.51.100.1', 1080)).source, 'cache')
+  assert.equal((await geoCache.lookup('198.51.100.3', 1080)).source, 'ip-api')
+  assert.equal(geoCache.size(), 2)
+  assert.equal((await geoCache.lookup('198.51.100.1', 1080)).source, 'cache', 'IP1 must stay in LRU')
+  assert.equal(fetchCalls, 3)
+
+  // TTL expiration: advance past 10s -> re-fetches IP1
+  fakeNow += 11_000
+  assert.equal((await geoCache.lookup('198.51.100.1', 1080)).source, 'ip-api')
+  assert.equal(fetchCalls, 4)
+
+  // 2. HTTP 429 & X-Rl=0 rate-limit backoff (zero request storm) + non-cached errors
+  let rlCalls = 0
+  let rlMode = '429'
+  const rlCache = createIpGeoCache({
+    maxEntries: 10,
+    ttlMs: 60_000,
+    nowFn: () => fakeNow,
+    fetchGeoFn: async () => {
+      rlCalls += 1
+      if (rlMode === '429') {
+        const err = new Error('ip-api.com HTTP 429')
+        err.statusCode = 429
+        err.retryAfterSec = 25
+        throw err
+      }
+      if (rlMode === 'xrl0') {
+        return {
+          body: JSON.stringify({ status: 'success', countryCode: 'JP', regionName: '东京都', city: '新宿区' }),
+          rateLimitRemaining: 0,
+          retryAfterSec: 15,
+        }
+      }
+      if (rlMode === 'invalid_json') return { body: '<html>502</html>' }
+      if (rlMode === 'missing_fields') return { body: JSON.stringify({ status: 'success' }) }
+      return {
+        body: JSON.stringify({ status: 'success', countryCode: 'JP', regionName: '东京都', city: '涩谷区' }),
+        rateLimitRemaining: 44,
+        retryAfterSec: 60,
+      }
+    },
+  })
+
+  const r429 = await rlCache.lookup('198.51.100.10', 1080)
+  assert.equal(r429.rateLimited, true)
+  assert.equal(r429.geo, null)
+  // During 25s backoff, 5 lookups make ZERO upstream calls
+  for (let i = 0; i < 5; i++) {
+    const blocked = await rlCache.lookup(`198.51.100.${20 + i}`, 1080)
+    assert.equal(blocked.source, 'rate_limited')
+  }
+  assert.equal(rlCalls, 1, 'rate-limit window must prevent request storms')
+
+  // Advance past 25s -> X-Rl=0 on HTTP 200 caches that result AND arms 15s backoff
+  fakeNow += 26_000
+  rlMode = 'xrl0'
+  const rx0 = await rlCache.lookup('198.51.100.11', 1080)
+  assert.equal(rx0.geo?.city, '新宿区')
+  const blockedAfterXrl0 = await rlCache.lookup('198.51.100.12', 1080)
+  assert.equal(blockedAfterXrl0.source, 'rate_limited')
+  assert.equal(rlCalls, 2)
+
+  // Invalid JSON / missing fields are NOT cached and recover once upstream recovers
+  fakeNow += 16_000
+  rlMode = 'invalid_json'
+  assert.equal((await rlCache.lookup('198.51.100.13', 1080)).geo, null)
+  rlMode = 'missing_fields'
+  assert.equal((await rlCache.lookup('198.51.100.13', 1080)).geo, null)
+  rlMode = 'ok'
+  const recovered = await rlCache.lookup('198.51.100.13', 1080)
+  assert.equal(recovered.geo?.city, '涩谷区')
+
+  // 3. Geo failure preserves IPPure geo & passes node without false rejection/pruning
+  const cond = qualityLib.createDefaultScreeningConditions()
+  const row = await screenCandidateWithDeps({
+    bench: { endpoint: { port: 1 }, benchNameOf: (n) => n.name },
+    slot: { name: 'S1', port: 1081 },
+    node: { name: 'OVPN TCP 198.51.100.55:1194 AABBCCDD', type: 'openvpn', proto: 'tcp', server: '198.51.100.55', port: 1194 },
+    frontName: 'HK-01',
+    entryPort: 1080,
+    cond,
+    mihomoApiFn: async (_ep, route) => (route.includes('/delay') ? { delay: 85 } : {}),
+    httpsDownloadFn: async ({ host }) => {
+      if (host === 'my.ippure.com') {
+        return JSON.stringify({
+          ip: '198.51.100.55',
+          fraudScore: 2,
+          isResidential: true,
+          countryCode: 'JP',
+          region: 'Tokyo',
+          city: 'Minato',
+        })
+      }
+      return JSON.stringify({ mbps: 42.5 })
+    },
+    lookupGeoFn: async () => null, // simulated ip-api failure/429
+    qualityLib,
+  })
+  assert.equal(row.Status, 'Passed')
+  assert.equal(row.Region, 'Tokyo')
+  assert.equal(row.City, 'Minato')
+
+  // 4. Updating city in newer round preserves existing stable-labels & favorite key!
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-f1-stable-id-'))
+  try {
+    const engDir = path.join(tmp, 'line-engine')
+    const cand = writeSyntheticCandidate(engDir, {
+      label: 'OVPN TCP | 30.0 Mbps | 住宅·风险2 | JP Tokyo | 198.51.100.55 | AABBCCDD',
+      server: '198.51.100.55',
+      port: 1194,
+      alsoFavorite: true,
+    })
+    const origLabels = JSON.parse(
+      fs.readFileSync(path.join(engDir, 'stable-labels.json'), 'utf8'),
+    )
+    const origLabel = origLabels[cand.profileId]
+    const origKey = sha256(origLabel)
+
+    let publishedRefs = []
+    await settleScreeningRound({
+      engineDir: engDir,
+      rows: [
+        {
+          Profile: cand.profileId,
+          Status: 'Passed',
+          ExitIP: '198.51.100.55',
+          FraudScore: 2,
+          Residential: true,
+          Mbps: 42.5,
+          DelayMs: 85,
+          Country: 'JP',
+          Region: '东京都',
+          City: '港区',
+          CheckedAt: new Date(fakeNow).toISOString(),
+        },
+      ],
+      byProfileId: new Map([
+        [
+          cand.profileId,
+          {
+            node: cand.node,
+            fullPath: path.join(engDir, 'profiles', cand.ovpnFile),
+          },
+        ],
+      ]),
+      conditions: cond,
+      onPublishExits: async (payload) => {
+        publishedRefs = payload?.refs || []
+        return { published: publishedRefs.length }
+      },
+      now: fakeNow,
+      qualityLib,
+      composerLib,
+    })
+    const afterLabels = JSON.parse(
+      fs.readFileSync(path.join(engDir, 'stable-labels.json'), 'utf8'),
+    )
+    assert.equal(afterLabels[cand.profileId], origLabel, 'city update must NOT overwrite existing stable-labels mapping')
+    assert.equal(
+      fs.existsSync(path.join(engDir, 'favorites', `${origKey}.json`)),
+      true,
+      'original favorite key file must remain intact',
+    )
+    assert.equal(publishedRefs[0]?.name, origLabel)
+    assert.equal(publishedRefs[0]?.refKey, origKey)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+
+  console.log(
+    '[PASS] Batch F1 (P2-06) bounded LRU/TTL geo cache, coalescing, 429/X-Rl backoff, fallback, and stable identity verified.',
+  )
+}
+
+async function testStage0TcpPreProbeAndFrontGuard() {
+  const http = require('node:http')
+  const net = require('node:net')
+  const { tcpConnectViaProxy } = require('./runtime/ovpn-feed.cjs')
+  const { preProbeScreeningCandidates } = require('./runtime/line-engine.cjs')
+
+  // 1. Real local HTTP CONNECT proxy test for tcpConnectViaProxy (reachable, refused, timeout)
+  const targetSrv = net.createServer((sock) => sock.end())
+  await new Promise((r) => targetSrv.listen(0, '127.0.0.1', r))
+  const openPort = targetSrv.address().port
+
+  const proxySrv = http.createServer((_req, res) => {
+    res.writeHead(405)
+    res.end()
+  })
+  proxySrv.on('connect', (req, clientSock) => {
+    const [h, p] = req.url.split(':')
+    const port = Number(p)
+    if (port === 19999) {
+      // Simulate blackhole hang (timeout)
+      return
+    }
+    if (port === 19998) {
+      clientSock.write('HTTP/1.1 502 Bad Gateway\r\n\r\n')
+      clientSock.destroy()
+      return
+    }
+    const upstream = net.connect(port, h, () => {
+      clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      upstream.pipe(clientSock)
+      clientSock.pipe(upstream)
+    })
+    upstream.on('error', () => {
+      clientSock.write('HTTP/1.1 502 Bad Gateway\r\n\r\n')
+      clientSock.destroy()
+    })
+  })
+  await new Promise((r) => proxySrv.listen(0, '127.0.0.1', r))
+  const proxyPort = proxySrv.address().port
+
+  try {
+    const rOpen = await tcpConnectViaProxy({ host: '127.0.0.1', port: openPort, proxyPort, timeout: 2000 })
+    assert.equal(rOpen.reachable, true)
+    const rRefused = await tcpConnectViaProxy({ host: '127.0.0.1', port: 19998, proxyPort, timeout: 2000 })
+    assert.equal(rRefused.reachable, false)
+    const rTimeout = await tcpConnectViaProxy({ host: '127.0.0.1', port: 19999, proxyPort, timeout: 500 })
+    assert.equal(rTimeout.reachable, false)
+    assert.equal(rTimeout.reason, 'timeout')
+  } finally {
+    proxySrv.close()
+    targetSrv.close()
+  }
+
+  // 2. Mixed TCP/UDP/favorite Stage 0 filtering + bounded concurrency + original order preservation
+  let inFlight = 0
+  let maxInFlight = 0
+  const nodes = [
+    { name: 'OVPN TCP FAV', type: 'openvpn', proto: 'tcp', server: '198.51.100.1', port: 1194 },
+    { name: 'OVPN TCP LIVE1', type: 'openvpn', proto: 'tcp', server: '198.51.100.2', port: 1194 },
+    { name: 'OVPN TCP DEAD1', type: 'openvpn', proto: 'tcp', server: '198.51.100.3', port: 1194 },
+    { name: 'OVPN UDP PASS', type: 'openvpn', proto: 'udp', server: '198.51.100.4', port: 1194 },
+    { name: 'OVPN TCP DEAD2', type: 'openvpn', proto: 'tcp', server: '198.51.100.5', port: 1194 },
+    { name: 'HTTPS LIVE2', type: 'http', tls: true, server: '198.51.100.6', port: 443 },
+  ]
+  const res = await preProbeScreeningCandidates({
+    nodes,
+    favoriteIds: new Set(['OVPN TCP FAV']),
+    proxyPort: 1080,
+    concurrency: 2,
+    timeoutMs: 1000,
+    connectFn: async ({ host }) => {
+      inFlight += 1
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      await new Promise((r) => setTimeout(r, 15))
+      inFlight -= 1
+      return { reachable: host === '198.51.100.2' || host === '198.51.100.6' }
+    },
+  })
+  assert.equal(maxInFlight <= 2, true)
+  assert.equal(res.probedCount, 4)
+  assert.equal(res.skippedFavorites, 1)
+  assert.equal(res.skippedUdp, 1)
+  assert.deepEqual(
+    res.survivors.map((n) => n.name),
+    ['OVPN TCP FAV', 'OVPN TCP LIVE1', 'OVPN UDP PASS', 'HTTPS LIVE2'],
+  )
+  assert.deepEqual(
+    res.dropped.map((n) => n.name),
+    ['OVPN TCP DEAD1', 'OVPN TCP DEAD2'],
+  )
+
+  // 3. Front-degraded safety guard: 100% TCP fail + verifyFrontFn throws -> keeps all candidates!
+  const degraded = await preProbeScreeningCandidates({
+    nodes,
+    favoriteIds: new Set(['OVPN TCP FAV']),
+    proxyPort: 1080,
+    concurrency: 2,
+    connectFn: async () => ({ reachable: false, reason: 'timeout' }),
+    verifyFrontFn: async () => {
+      throw new Error('front proxy unreachable')
+    },
+  })
+  assert.equal(degraded.frontDegraded, true)
+  assert.equal(degraded.dropped.length, 0)
+  assert.equal(degraded.survivors.length, nodes.length)
+
+  console.log(
+    '[PASS] Stage 0 front-proxy TCP CONNECT pre-probe, UDP/favorite passthrough, and front-degraded safety guard verified.',
+  )
+}
+
+async function testBatchF2CoreDiscoveryAndOpenVpnCapability() {
+  const {
+    parseArgs,
+    resolveMihomoBinary,
+    verifyMihomoOpenVpnCapability,
+  } = require('./runtime/desktop-client.cjs')
+
+  // 1. CLI parsing supports `--mihomo <path>` and `--mihomo=<path>` including spaces
+  const parsedSpace = parseArgs(['--mihomo', 'C:\\Program Files\\My Core\\mihomo.exe'])
+  assert.equal(parsedSpace.mihomoCli, 'C:\\Program Files\\My Core\\mihomo.exe')
+  const parsedEq = parseArgs(['--mihomo=D:\\Tools With Space\\verge-mihomo.exe'])
+  assert.equal(parsedEq.mihomoCli, 'D:\\Tools With Space\\verge-mihomo.exe')
+
+  // 2. Explicit CLI override succeeds when present & FAILS FAST when missing (never falls back to env/bundled)
+  const existingSet = new Set([
+    path.resolve('C:\\My Cores\\cli core.exe'),
+    path.resolve('C:\\My Cores\\env core.exe'),
+    path.resolve('C:\\Standalone\\core\\mihomo.exe'),
+    path.resolve('C:\\Legacy\\openvpn-subscription-mihomo.exe'),
+  ])
+  const exists = (p) => existingSet.has(path.resolve(p))
+
+  assert.deepEqual(
+    resolveMihomoBinary({
+      cliPath: 'C:\\My Cores\\cli core.exe',
+      envPath: 'C:\\My Cores\\env core.exe',
+      standaloneRoot: 'C:\\Standalone',
+      legacyPaths: ['C:\\Legacy\\openvpn-subscription-mihomo.exe'],
+      existsSync: exists,
+    }),
+    { path: path.resolve('C:\\My Cores\\cli core.exe'), source: 'cli' },
+  )
+  assert.throws(
+    () =>
+      resolveMihomoBinary({
+        cliPath: 'C:\\My Cores\\missing.exe',
+        envPath: 'C:\\My Cores\\env core.exe',
+        standaloneRoot: 'C:\\Standalone',
+        legacyPaths: ['C:\\Legacy\\openvpn-subscription-mihomo.exe'],
+        existsSync: exists,
+      }),
+    (err) => err.code === 'MIHOMO_EXPLICIT_NOT_FOUND',
+  )
+
+  // 3. MIHOMO_BIN env override succeeds & FAILS FAST when missing
+  assert.deepEqual(
+    resolveMihomoBinary({
+      envPath: 'C:\\My Cores\\env core.exe',
+      standaloneRoot: 'C:\\Standalone',
+      legacyPaths: ['C:\\Legacy\\openvpn-subscription-mihomo.exe'],
+      existsSync: exists,
+    }),
+    { path: path.resolve('C:\\My Cores\\env core.exe'), source: 'env' },
+  )
+  assert.throws(
+    () =>
+      resolveMihomoBinary({
+        envPath: 'C:\\My Cores\\missing-env.exe',
+        standaloneRoot: 'C:\\Standalone',
+        legacyPaths: ['C:\\Legacy\\openvpn-subscription-mihomo.exe'],
+        existsSync: exists,
+      }),
+    (err) => err.code === 'MIHOMO_ENV_NOT_FOUND',
+  )
+
+  // 4. Bundled core/mihomo.exe takes precedence over legacy; legacy-only succeeds cleanly
+  assert.deepEqual(
+    resolveMihomoBinary({
+      standaloneRoot: 'C:\\Standalone',
+      legacyPaths: ['C:\\Legacy\\openvpn-subscription-mihomo.exe'],
+      existsSync: exists,
+    }),
+    { path: path.resolve('C:\\Standalone\\core\\mihomo.exe'), source: 'bundled' },
+  )
+  assert.deepEqual(
+    resolveMihomoBinary({
+      standaloneRoot: 'C:\\EmptyStandalone',
+      legacyPaths: ['C:\\Legacy\\openvpn-subscription-mihomo.exe'],
+      existsSync: exists,
+    }),
+    { path: path.resolve('C:\\Legacy\\openvpn-subscription-mihomo.exe'), source: 'legacy' },
+  )
+
+  // 5. All missing throws actionable MIHOMO_NOT_FOUND
+  assert.throws(
+    () =>
+      resolveMihomoBinary({
+        standaloneRoot: 'C:\\EmptyStandalone',
+        legacyPaths: ['C:\\MissingLegacy\\mihomo.exe'],
+        existsSync: () => false,
+      }),
+    (err) => err.code === 'MIHOMO_NOT_FOUND' && err.message.includes('--mihomo'),
+  )
+
+  // 6. OpenVPN capability check: rejects unsupported core cleanly; passes real portable Mihomo!
+  assert.throws(
+    () =>
+      verifyMihomoOpenVpnCapability('C:\\Space Path\\old-clash.exe', {
+        execFileSyncFn: (_bin, args) => {
+          if (args[0] === '-v') return 'Clash v1.18.0'
+          const err = new Error('exit 1')
+          err.stderr = 'proxy 0: unsupported proxy type: openvpn'
+          throw err
+        },
+      }),
+    (err) => err.code === 'MIHOMO_OPENVPN_UNSUPPORTED',
+  )
+  const portableMihomo = path.join(
+    REPO_ROOT,
+    'standalone-client',
+    'native-test-build',
+    'ProxyManager-portable',
+    'verge-mihomo.exe',
+  )
+  if (fs.existsSync(portableMihomo)) {
+    const cap = verifyMihomoOpenVpnCapability(portableMihomo)
+    assert.equal(cap.ok, true)
+    assert.ok(cap.version.length > 0)
+  }
+
+  console.log(
+    '[PASS] Batch F2 (P2-09) Mihomo core discovery priority, space paths, fail-fast explicit override, and OpenVPN capability check verified.',
+  )
+}
+
 async function main() {
   await testN1OutOfRepoIsolatedBundle()
   await testN2RealSharedModulesAndProviders()
@@ -3389,7 +3852,10 @@ async function main() {
   await testBatchE3StatusCountCachingAndToggleOverlay()
   await testBatchE3DesktopSequentialWsPolling()
   await testBatchE2ToolHistoryCompiledCssIsolation()
-  console.log('[ALL PASS] Native host N1-N4, IP1, and Batch E2/E3 regression suite completed cleanly.')
+  await testBatchF1GeoCacheRateLimitAndStableIdentity()
+  await testStage0TcpPreProbeAndFrontGuard()
+  await testBatchF2CoreDiscoveryAndOpenVpnCapability()
+  console.log('[ALL PASS] Native host N1-N4, IP1, Batch E2/E3, Stage 0, and Batch F1/F2 regression suite completed cleanly.')
 }
 
 main().catch((err) => {

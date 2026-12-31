@@ -24,4 +24,18 @@ describe('lineLocation', () => {
     expect(lineLocation('JP', 'Gunma', 'Ota')).toBe('群马县太田市')
     expect(lineLocation('JP', 'Tokyo', 'Tokyo')).toBe('东京都')
   })
+
+  it('handles F1 · P2-06 required Japanese cities and unknown regions without duplication or fabrication', () => {
+    expect(lineLocation('JP', 'Tokyo', 'Tokyo')).toBe('东京都')
+    expect(lineLocation('JP', 'Tokyo', 'Minato')).toBe('东京都港区')
+    expect(lineLocation('JP', '东京都', '港区')).toBe('东京都港区')
+    expect(lineLocation('JP', 'Kanagawa', 'Yokohama')).toBe('神奈川县横滨市')
+    expect(lineLocation('JP', '神奈川县', '横滨市')).toBe('神奈川县横滨市')
+    expect(lineLocation('JP', 'UnknownPref', 'UnknownPref')).toBe('UnknownPref')
+    expect(lineLocation('JP', 'UnknownPref', 'UnknownCity')).toBe(
+      'UnknownPref · UnknownCity',
+    )
+    expect(lineLocation('JP', '', '')).toBe('JP')
+    expect(lineLocation('', '', '')).toBe('—')
+  })
 })

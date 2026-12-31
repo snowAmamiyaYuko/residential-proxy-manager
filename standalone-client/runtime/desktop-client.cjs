@@ -50,10 +50,24 @@ const {
 const { loadTrustedFileProviders } = require('./provider-loader.cjs')
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..')
-const DEFAULT_MIHOMO =
-  'C:\\Users\\AmamiyaYuko\\Documents\\Codex\\2026-11-23\\markdown-1-c-users-amamiyayuko-documents\\outputs\\OpenVPN-Portable\\subscription-service\\state\\core\\openvpn-subscription-mihomo.exe'
-const DEFAULT_ARCHIVE_STATE_DIR =
-  'C:\\Users\\AmamiyaYuko\\Documents\\Codex\\2026-11-23\\markdown-1-c-users-amamiyayuko-documents\\outputs\\OpenVPN-Portable\\subscription-service\\state'
+const STANDALONE_ROOT = path.resolve(__dirname, '..')
+const LEGACY_OPENVPN_STATE_DIR = path.join(
+  os.homedir(),
+  'Documents',
+  'Codex',
+  '2026-11-23',
+  'markdown-1-c-users-amamiyayuko-documents',
+  'outputs',
+  'OpenVPN-Portable',
+  'subscription-service',
+  'state',
+)
+const LEGACY_MIHOMO_BIN = path.join(
+  LEGACY_OPENVPN_STATE_DIR,
+  'core',
+  'openvpn-subscription-mihomo.exe',
+)
+const DEFAULT_ARCHIVE_STATE_DIR = LEGACY_OPENVPN_STATE_DIR
 const DEFAULT_DIST_DIR = path.join(REPO_ROOT, 'dist')
 const JS_YAML_PATH = path.join(
   REPO_ROOT,
@@ -152,13 +166,173 @@ function findDesktopAppHost() {
   return candidates.find((p) => fs.existsSync(p)) || ''
 }
 
+/**
+ * F2 · P2-09: Deterministic Mihomo binary discovery with zero-copy fallback:
+ * 1. Explicit CLI `--mihomo` (or `options.mihomo`) — fail-fast if missing (never silently fall back)
+ * 2. Environment `MIHOMO_BIN` — fail-fast if missing (never silently fall back)
+ * 3. Client bundled `core/mihomo.exe` / `core/verge-mihomo.exe` / portable build `verge-mihomo.exe`
+ * 4. Read-only legacy compatibility path (`OpenVPN-Portable/.../openvpn-subscription-mihomo.exe`)
+ */
+function resolveMihomoBinary({
+  cliPath = '',
+  envPath = '',
+  standaloneRoot = STANDALONE_ROOT,
+  legacyPaths = [LEGACY_MIHOMO_BIN],
+  existsSync = fs.existsSync,
+} = {}) {
+  const cleanCli = typeof cliPath === 'string' ? cliPath.trim() : ''
+  if (cleanCli) {
+    const resolved = path.resolve(cleanCli)
+    if (existsSync(resolved)) {
+      return { path: resolved, source: 'cli' }
+    }
+    const err = new Error(
+      `指定的 Mihomo 内核不存在（--mihomo）：${resolved}。为避免悄悄运行其他版本，已中止启动（未修改系统代理或用户订阅）。`,
+    )
+    err.code = 'MIHOMO_EXPLICIT_NOT_FOUND'
+    throw err
+  }
+
+  const cleanEnv = typeof envPath === 'string' ? envPath.trim() : ''
+  if (cleanEnv) {
+    const resolved = path.resolve(cleanEnv)
+    if (existsSync(resolved)) {
+      return { path: resolved, source: 'env' }
+    }
+    const err = new Error(
+      `环境变量 MIHOMO_BIN 指定的内核不存在：${resolved}。为避免悄悄运行其他版本，已中止启动（未修改系统代理或用户订阅）。`,
+    )
+    err.code = 'MIHOMO_ENV_NOT_FOUND'
+    throw err
+  }
+
+  const bundledCandidates = [
+    path.join(standaloneRoot, 'core', 'mihomo.exe'),
+    path.join(standaloneRoot, 'core', 'verge-mihomo.exe'),
+    path.join(
+      standaloneRoot,
+      'native-test-build',
+      'ProxyManager-portable',
+      'verge-mihomo.exe',
+    ),
+  ]
+  for (const candidate of bundledCandidates) {
+    if (existsSync(candidate)) {
+      return { path: candidate, source: 'bundled' }
+    }
+  }
+
+  const legacyList = Array.isArray(legacyPaths) ? legacyPaths : []
+  for (const candidate of legacyList) {
+    if (candidate && existsSync(candidate)) {
+      return { path: candidate, source: 'legacy' }
+    }
+  }
+
+  const searched = [...bundledCandidates, ...legacyList.filter(Boolean)]
+  const err = new Error(
+    `找不到可用的 Mihomo 内核（已按顺序查找：${searched.join(' ; ')}）。请通过 --mihomo <路径>、设置环境变量 MIHOMO_BIN，或将内核放入 ${path.join(standaloneRoot, 'core', 'mihomo.exe')} 后重试（当前未修改系统代理或用户订阅）。`,
+  )
+  err.code = 'MIHOMO_NOT_FOUND'
+  throw err
+}
+
+/**
+ * F2 · P2-09: Verifies BEFORE taking over system proxy or modifying profiles
+ * that the discovered binary is executable and supports the `openvpn` proxy type.
+ */
+function verifyMihomoOpenVpnCapability(
+  mihomoBin,
+  { execFileSyncFn = execFileSync } = {},
+) {
+  let versionOut = ''
+  try {
+    versionOut = String(
+      execFileSyncFn(mihomoBin, ['-v'], {
+        encoding: 'utf8',
+        windowsHide: true,
+        stdio: 'pipe',
+        timeout: 8000,
+      }) || '',
+    ).trim()
+  } catch (err) {
+    const detail = String(
+      err?.stderr || err?.stdout || err?.message || err,
+    ).trim()
+    const outErr = new Error(
+      `Mihomo 内核无法执行（${mihomoBin}）：${detail}。请检查内核文件完整性或通过 --mihomo / MIHOMO_BIN 指定有效内核（当前未修改系统代理或用户订阅）。`,
+    )
+    outErr.code = 'MIHOMO_UNEXECUTABLE'
+    throw outErr
+  }
+
+  const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-ovpn-cap-'))
+  const probeFile = path.join(probeDir, 'ovpn-capability.yaml')
+  try {
+    fs.writeFileSync(
+      probeFile,
+      [
+        'mixed-port: 0',
+        'proxies:',
+        '  - name: ovpn-cap-check',
+        '    type: openvpn',
+        '    server: 192.0.2.1',
+        '    port: 1194',
+        '    proto: tcp',
+        '    ca: ""',
+        '    cert: ""',
+        '    key: ""',
+        'proxy-groups:',
+        '  - name: Proxy',
+        '    type: select',
+        '    proxies: [ovpn-cap-check]',
+        'rules:',
+        '  - MATCH,Proxy',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    try {
+      execFileSyncFn(mihomoBin, ['-t', '-d', probeDir, '-f', probeFile], {
+        encoding: 'utf8',
+        windowsHide: true,
+        stdio: 'pipe',
+        timeout: 8000,
+      })
+      return { ok: true, version: versionOut }
+    } catch (err) {
+      const combined = `${String(err?.stdout || '')}\n${String(err?.stderr || '')}\n${String(err?.message || '')}`
+      if (/unsupport(?:ed)? proxy type|unknown proxy type/i.test(combined)) {
+        const outErr = new Error(
+          `所选内核不支持 OpenVPN 代理能力（${mihomoBin}）。请改用支持 OpenVPN 的 Mihomo Meta v1.19+ 内核或通过 --mihomo / MIHOMO_BIN 指定（当前未修改系统代理或用户订阅）。`,
+        )
+        outErr.code = 'MIHOMO_OPENVPN_UNSUPPORTED'
+        throw outErr
+      }
+      // OpenVPN-capable Mihomo enters the OpenVPN parser and validates inline <ca> block
+      if (/openvpn/i.test(combined) && /<ca>|ca|cert|key|config/i.test(combined)) {
+        return { ok: true, version: versionOut }
+      }
+      const outErr = new Error(
+        `无法确认内核 OpenVPN 能力（${mihomoBin}）：${combined.trim().slice(0, 300)}。请检查内核版本或通过 --mihomo / MIHOMO_BIN 指定支持 OpenVPN 的 Mihomo Meta 内核（当前未修改系统代理或用户订阅）。`,
+      )
+      outErr.code = 'MIHOMO_OPENVPN_UNSUPPORTED'
+      throw outErr
+    }
+  } finally {
+    fs.rmSync(probeDir, { recursive: true, force: true })
+  }
+}
+
 function parseArgs(argv) {
-  const rootDir = path.resolve(__dirname, '..')
+  const rootDir = STANDALONE_ROOT
   const opts = {
     stateDir: path.join(rootDir, 'state'),
     clashDir: DEFAULT_CLASH_VERGE_DIR,
     archiveDir: process.env.ARCHIVE_STATE_DIR || DEFAULT_ARCHIVE_STATE_DIR,
-    mihomo: process.env.MIHOMO_BIN || DEFAULT_MIHOMO,
+    mihomoCli: '',
+    mihomoEnv: process.env.MIHOMO_BIN || '',
+    mihomo: '',
     distDir: process.env.UI_DIST_DIR || DEFAULT_DIST_DIR,
     reimport: false,
     noWindow: false,
@@ -174,6 +348,9 @@ function parseArgs(argv) {
     else if (argv[i] === '--clash-dir' && argv[i + 1]) opts.clashDir = argv[++i]
     else if (argv[i] === '--archive-dir' && argv[i + 1])
       opts.archiveDir = argv[++i]
+    else if (argv[i] === '--mihomo' && argv[i + 1]) opts.mihomoCli = argv[++i]
+    else if (argv[i].startsWith('--mihomo='))
+      opts.mihomoCli = argv[i].slice('--mihomo='.length)
   }
   return opts
 }
@@ -1079,9 +1256,15 @@ function buildDesktopClientScript(csrfToken, sessionHeaderName) {
 
 async function startDesktopClient(options = {}) {
   const opts = { ...parseArgs([]), ...options }
-  if (!fs.existsSync(opts.mihomo)) {
-    throw new Error(`找不到独立 Mihomo 内核: ${opts.mihomo}`)
-  }
+  const resolvedCore = resolveMihomoBinary({
+    cliPath: opts.mihomo || opts.mihomoCli || '',
+    envPath: opts.mihomo || opts.mihomoCli ? '' : opts.mihomoEnv || '',
+    standaloneRoot: STANDALONE_ROOT,
+    legacyPaths: [LEGACY_MIHOMO_BIN],
+  })
+  opts.mihomo = resolvedCore.path
+  opts.mihomoSource = resolvedCore.source
+  verifyMihomoOpenVpnCapability(opts.mihomo)
   if (!fs.existsSync(opts.distDir)) {
     throw new Error(`找不到前端构建目录: ${opts.distDir}`)
   }
@@ -3410,6 +3593,9 @@ if (require.main === module) {
 
 module.exports = {
   startDesktopClient,
+  parseArgs,
+  resolveMihomoBinary,
+  verifyMihomoOpenVpnCapability,
   buildDesktopClientScript,
   readArchiveSnapshot,
   collectProbeSecrets,
