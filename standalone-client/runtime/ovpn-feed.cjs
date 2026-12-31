@@ -5,7 +5,7 @@ const path = require('node:path')
 const net = require('node:net')
 const http = require('node:http')
 const tls = require('node:tls')
-const { createHash, randomUUID } = require('node:crypto')
+const { createHash, randomBytes, randomUUID } = require('node:crypto')
 
 const DEFAULT_CIPHERS = 'AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-128-CBC'
 const PASS_THROUGH = new Set([
@@ -273,38 +273,80 @@ async function httpGetViaProxy(options) {
 }
 
 /**
- * Stage 0 lightweight TCP reachability pre-probe via the temporary front proxy's
- * HTTP CONNECT tunnel. Immediately closes the socket upon HTTP 200 without
- * sending TLS/OpenVPN payloads, eliminating dead TCP endpoints in seconds.
+ * Builds a 16-byte OpenVPN TCP P_CONTROL_HARD_RESET_CLIENT_V2 packet:
+ * 2-byte big-endian length (14) + opcode (7 << 3 = 0x38) + 8-byte session ID
+ * + 1-byte ack count (0) + 4-byte packet ID (0).
  */
-async function tcpConnectViaProxy({
+function buildOvpnTcpHardResetClientV2() {
+  const buf = Buffer.alloc(16)
+  buf.writeUInt16BE(14, 0)
+  buf[2] = 0x38
+  randomBytes(8).copy(buf, 3)
+  buf[11] = 0
+  buf.writeUInt32BE(0, 12)
+  return buf
+}
+
+/**
+ * Stage 0 protocol-verified TCP reachability pre-probe through a real Mihomo
+ * mixed-port HTTP CONNECT tunnel.
+ *
+ * Because Mihomo's local mixed-port answers `HTTP/1.1 200 Connection Established`
+ * optimistically BEFORE dialing upstream, a bare HTTP 200 does NOT prove the
+ * upstream front connected to the target. Instead we verify an authentic remote
+ * protocol response:
+ * - `openvpn-tcp`: writes a 16-byte P_CONTROL_HARD_RESET_CLIENT_V2 and requires
+ *   a valid OpenVPN server control packet reply (opcode 8 / 2 / 4, len 14..1500).
+ * - `https`: performs a real TLS handshake (`tls.connect`) over the tunnel and
+ *   requires `secureConnect` from the remote HTTPS proxy.
+ *
+ * Three-way classification:
+ * - `reachable`: authentic remote protocol reply received.
+ * - `rejected`: non-200 CONNECT, non-matching protocol payload, or explicit
+ *   socket EOF/close/error BEFORE timeout (e.g. Mihomo closes on upstream 502).
+ * - `unknown`: timeout elapsed while tunnel remained open with 0 bytes (e.g.
+ *   upstream front/target hanging); callers MUST NOT false-drop `unknown`.
+ */
+async function probeEndpointViaProxy({
   host,
   port,
+  protocol = 'openvpn-tcp',
   proxyPort,
   authHeader,
-  timeout = 3000,
+  timeout = 4500,
   signal,
 }) {
   const targetHost = String(host || '').trim()
   const targetPort = Number(port)
-  if (!targetHost || !Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
-    return { reachable: false, reason: 'invalid_endpoint' }
+  if (
+    !targetHost ||
+    !Number.isInteger(targetPort) ||
+    targetPort < 1 ||
+    targetPort > 65535
+  ) {
+    return { status: 'rejected', reachable: false, reason: 'invalid_endpoint' }
   }
-  const hostSpec = targetHost.includes(':') && !targetHost.startsWith('[')
-    ? `[${targetHost}]`
-    : targetHost
+  const hostSpec =
+    targetHost.includes(':') && !targetHost.startsWith('[')
+      ? `[${targetHost}]`
+      : targetHost
   const authority = `${hostSpec}:${targetPort}`
   const startedAt = Date.now()
+
   return new Promise((resolve) => {
     let settled = false
     let req = null
-    let socket = null
+    let rawSocket = null
+    let tlsSocket = null
     let timer = null
     const cleanup = () => {
       if (timer) clearTimeout(timer)
       if (signal && onAbort) signal.removeEventListener('abort', onAbort)
       try {
-        socket?.destroy()
+        tlsSocket?.destroy()
+      } catch {}
+      try {
+        rawSocket?.destroy()
       } catch {}
       try {
         req?.destroy()
@@ -317,15 +359,24 @@ async function tcpConnectViaProxy({
       resolve(outcome)
     }
     const onAbort = () =>
-      finish({ reachable: false, aborted: true, reason: 'aborted' })
-    if (signal?.aborted) {
-      return finish({ reachable: false, aborted: true, reason: 'aborted' })
-    }
+      finish({
+        status: 'aborted',
+        reachable: false,
+        aborted: true,
+        reason: 'aborted',
+      })
+    if (signal?.aborted) return onAbort()
     if (signal) signal.addEventListener('abort', onAbort, { once: true })
 
     timer = setTimeout(
-      () => finish({ reachable: false, reason: 'timeout' }),
-      Math.max(500, Number(timeout) || 3000),
+      () =>
+        finish({
+          status: 'unknown',
+          reachable: false,
+          reason: 'timeout',
+          ms: Math.max(1, Date.now() - startedAt),
+        }),
+      Math.max(400, Number(timeout) || 4500),
     )
     const headers = { Host: authority }
     if (authHeader) headers['Proxy-Authorization'] = authHeader
@@ -337,19 +388,107 @@ async function tcpConnectViaProxy({
       headers,
       agent: false,
     })
-    req.on('connect', (res, sock) => {
-      socket = sock
-      if (res.statusCode === 200) {
-        finish({ reachable: true, ms: Math.max(1, Date.now() - startedAt) })
-      } else {
-        finish({ reachable: false, reason: `http_${res.statusCode}` })
+    req.on('connect', (res, sock, head) => {
+      rawSocket = sock
+      if (res.statusCode !== 200) {
+        return finish({
+          status: 'rejected',
+          reachable: false,
+          reason: `http_${res.statusCode}`,
+        })
+      }
+      if (head && head.length) sock.unshift(head)
+
+      if (protocol === 'https') {
+        const sni = net.isIP(targetHost) ? undefined : targetHost
+        tlsSocket = tls.connect({
+          socket: sock,
+          ...(sni ? { servername: sni } : {}),
+          rejectUnauthorized: false,
+        })
+        tlsSocket.once('secureConnect', () => {
+          finish({
+            status: 'reachable',
+            reachable: true,
+            ms: Math.max(1, Date.now() - startedAt),
+          })
+        })
+        tlsSocket.on('error', (err) => {
+          finish({
+            status: 'rejected',
+            reachable: false,
+            reason: err?.code || err?.message || 'tls_error',
+          })
+        })
+        tlsSocket.on('close', () => {
+          finish({ status: 'rejected', reachable: false, reason: 'tls_closed' })
+        })
+        return
+      }
+
+      // Default: OpenVPN TCP P_CONTROL_HARD_RESET_CLIENT_V2 handshake probe
+      let received = Buffer.alloc(0)
+      sock.on('data', (chunk) => {
+        received = Buffer.concat([received, chunk])
+        if (received.length >= 3) {
+          const pktLen = received.readUInt16BE(0)
+          const opcode = received[2] >> 3
+          if (
+            pktLen >= 14 &&
+            pktLen <= 1500 &&
+            (opcode === 8 || opcode === 2 || opcode === 4)
+          ) {
+            finish({
+              status: 'reachable',
+              reachable: true,
+              opcode,
+              ms: Math.max(1, Date.now() - startedAt),
+            })
+          } else {
+            finish({
+              status: 'rejected',
+              reachable: false,
+              reason: 'non_ovpn_reply',
+            })
+          }
+        }
+      })
+      sock.on('end', () => {
+        finish({ status: 'rejected', reachable: false, reason: 'eof' })
+      })
+      sock.on('close', () => {
+        finish({ status: 'rejected', reachable: false, reason: 'closed' })
+      })
+      sock.on('error', (err) => {
+        finish({
+          status: 'rejected',
+          reachable: false,
+          reason: err?.code || err?.message || 'socket_error',
+        })
+      })
+      try {
+        sock.write(buildOvpnTcpHardResetClientV2())
+      } catch (err) {
+        finish({
+          status: 'rejected',
+          reachable: false,
+          reason: err?.code || err?.message || 'write_error',
+        })
       }
     })
     req.on('error', (err) => {
-      finish({ reachable: false, reason: err?.code || err?.message || 'error' })
+      finish({
+        status: 'rejected',
+        reachable: false,
+        reason: err?.code || err?.message || 'connect_error',
+      })
     })
     req.end()
   })
+}
+
+async function tcpConnectViaProxy(options) {
+  return probeEndpointViaProxy({ protocol: 'openvpn-tcp', ...options })
 }
 
 function normalizeOvpnText(text, advertisedIp = '', advertisedName = '') {
@@ -669,6 +808,8 @@ module.exports = {
   httpGetViaProxy,
   httpGetViaProxyWithMeta,
   httpsDownloadViaProxy,
+  buildOvpnTcpHardResetClientV2,
+  probeEndpointViaProxy,
   tcpConnectViaProxy,
   normalizeOvpnText,
   parseOvpnToMihomoNode,

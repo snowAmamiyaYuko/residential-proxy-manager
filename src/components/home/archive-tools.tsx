@@ -68,12 +68,25 @@ function describeScreenOutcome(
     return `${prefix}执行失败${dlNote}${screen.lastError ? `：${screen.lastError}` : ''}`
   }
   if (outcome === 'no_candidates') {
+    if (
+      typeof screen.preProbeDropped === 'number' &&
+      screen.preProbeDropped > 0
+    ) {
+      return `${prefix}${dlNote}：预筛跳过 ${screen.preProbeDropped} 个明确拒绝端口，无剩余候选可测`
+    }
     return `${prefix}无可测候选${dlNote}`
   }
-  const preDropped =
-    typeof screen.preProbeDropped === 'number' && screen.preProbeDropped > 0
-      ? `预筛跳过 ${screen.preProbeDropped} 个不可达端口、`
-      : ''
+  const preNotes: string[] = []
+  if (
+    typeof screen.preProbeDropped === 'number' &&
+    screen.preProbeDropped > 0
+  ) {
+    preNotes.push(`预筛跳过 ${screen.preProbeDropped} 个不可达端口`)
+  }
+  if (screen.preProbeFrontDegraded) {
+    preNotes.push('前置探活降级已保底保留全部候选')
+  }
+  const preDropped = preNotes.length ? `${preNotes.join('、')}、` : ''
   const tested = Number.isFinite(screen.totalTested)
     ? `测 ${screen.totalTested} 条、`
     : ''

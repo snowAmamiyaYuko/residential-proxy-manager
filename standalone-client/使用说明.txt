@@ -9,12 +9,12 @@
 2. 仓库内独立运行端（standalone-client）
    - 双击「代理管理.cmd」启动独立无地址栏桌面窗口（固定本地源端口 17899），状态保存在 `standalone-client\state\`（已由 `.gitignore` 严格隔离）。
    - 如需重新从原版 Clash Verge 只读同步订阅：双击「重新导入Clash配置.cmd」。
-   - **Mihomo 内核发现优先级（零拷贝，显式指定缺失时立即报错绝不静默降级）**：
-     1) 命令行显式参数：`--mihomo "D:\path\to\mihomo.exe"`（支持带空格路径，透传给两个 `.cmd` 脚本）；
-     2) 环境变量：`MIHOMO_BIN`；
+   - **Mihomo 内核发现优先级（零拷贝，显式指定缺失或为空时立即报错绝不静默降级）**：
+     1) 命令行显式参数：`--mihomo "D:\path\to\mihomo.exe"`（支持带空格路径，透传给两个 `.cmd` 脚本；单独传 `--mihomo`、`--mihomo=` 或全空白将直接报错中止）；
+     2) 环境变量：`MIHOMO_BIN`（已设置但为空或路径不存在时直接报错中止）；
      3) 客户端自带目录：`standalone-client\core\mihomo.exe`、`standalone-client\core\verge-mihomo.exe` 或 `standalone-client\native-test-build\ProxyManager-portable\verge-mihomo.exe`；
      4) 旧程序只读兼容路径：`%USERPROFILE%\Documents\Codex\...\OpenVPN-Portable\subscription-service\state\core\openvpn-subscription-mihomo.exe`。
-   - 启动前自动校验内核可执行性与 OpenVPN 代理能力；若内核缺失或不支持 OpenVPN，会在接管系统代理或修改任何配置前给出明确提示并中止。
+   - 启动前使用临时自签名离线 OpenVPN 合成配置执行 `mihomo -v` 与 `mihomo -t`（仅退出码 0 视为通过）；若内核缺失、不可执行或不支持 OpenVPN，会在接管系统代理或修改任何配置前给出明确提示并中止。
 
 二、日常上网与首页选线
 ----------------------
@@ -33,12 +33,12 @@
 点击顶部「工具箱」进入后台引擎控制区（所有探活与测速均在临时隔离端口的独立 Mihomo 内核中运行，不干扰当前上网）：
 1. 延迟与 IP 查询口径：
    - 统一延迟测速目标：`https://www.google.co.jp`；
-   - 非纯净度出口 IP 确认：主用 `http://ip-api.com/json/?fields=status,query`，限流或异常时自动回退 `https://my.ippure.com/v1/info`（服务异常记为未知，不误杀为离线）；
-   - 中文地理归属：`ip-api.com?lang=zh-CN`，内置有界 LRU+TTL 缓存（2048 条 / 24h）、同 IP 并发合并与 429 / `X-Rl` 限流退避，失败时自动保留 IPPure 地名；地名更新不影响已有收藏键与历史引用。
+   - 非纯净度出口 IP 确认：主用 `http://ip-api.com/json/?fields=status,query`，限流或异常时自动回退 `https://my.ippure.com/v1/info`（按出口/前置路径独立追踪限流窗口，窗口期内跳过受限主查直连实时备查，不复用旧 IP，双查均受限时记为未知不误杀离线）；
+   - 中文地理归属：`ip-api.com?lang=zh-CN`，内置有界 LRU+TTL 缓存（2048 条 / 24h）、同 IP 并发合并与按路径作用域隔离的 429 / `X-Rl=0` 限流退避（完整遵循服务端重试秒数，缺省退避 60s），失败时自动保留 IPPure 地名；地名更新不影响已有收藏键与历史引用。
 2. 一键巡检与定时巡检：
    - 点击「立即巡检」启动双前置交叉复核巡检（不同主机前置复核 + 前置反测防误杀）；巡检绝不因掉线自动删除收藏；发现 IP 漂移会自动作废旧质量分并在下次筛选强制重测。
-3. 拉取并筛选新线路（含 Stage 0 预筛加速）：
-   - **Stage 0 预筛端口探活**：对非收藏的 TCP 候选先通过临时前置代理以 16 并发 / 3 秒短超时执行轻量 `CONNECT` 端口探活，快速踢掉死端口（收藏与 UDP 候选直通正式筛选；若前置异常则自动保底不误删）；
+3. 拉取并筛选新线路（含 Stage 0 协议校验预筛）：
+   - **Stage 0 预筛端口探活**：当前拉取与筛选加载本地 `.ovpn` 候选，对非收藏 TCP 候选经临时前置代理以 16 并发 / 4.5 秒超时发送 OpenVPN TCP 握手探测包（`P_CONTROL_HARD_RESET_CLIENT_V2`），仅把收到明确拒绝/提前断连的死端口剔除；超时无回执标为「未决」不误淘汰，直接保留交由正式筛选（收藏与 UDP 候选直通 `bench`；若无一可达且前置反测失败则按原顺序保底保留全部候选；HTTPS 出口协议探活仅保留为底层辅助能力，尚未接入自动拉取）；
    - **四关体检流水线**：`google.co.jp` 冷热延迟 → `my.ippure.com` 住宅与风险分初筛（不达标跳过测速）→ `ip-api.com` 中文省市补全 → Cloudflare 真实下载测速；
    - **原子发布与保护**：进入提交阶段前校验订阅未切换/未被手工修改；活动使用中出口受保护不静默断线；非收藏通过节点默认进入 30 天冷却池（手动收藏自动解冻），仅对确认违反核心质量条件的非收藏缓存执行清理。
 4. 收藏与引擎参数：

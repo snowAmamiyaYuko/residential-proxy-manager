@@ -16,7 +16,7 @@ const {
   httpGetViaProxyWithMeta,
   httpsDownloadViaProxy,
   loadCachedOvpnCandidates,
-  tcpConnectViaProxy,
+  probeEndpointViaProxy,
 } = require('./ovpn-feed.cjs')
 const {
   buildFavoriteRef,
@@ -203,7 +203,7 @@ async function selectLiveEntryWithDeps(
       let entry
       try {
         entry = await startEntryFn(front, signal)
-        await checkIpFn(entry.port, signal)
+        await checkIpFn(entry.port, signal, front)
         return entry
       } catch (err) {
         if (entry && typeof entry.dispose === 'function') {
@@ -1063,38 +1063,118 @@ function readExcludedIdentitiesForEngine(engineDir, qualityLib) {
 }
 
 /**
+ * F1 · P2-06: Per-egress-scope rate-limit tracker decoupled from geo caching.
+ * - Scopes backoff windows by egress path (`front:<host>` / `exit:<ep>` / custom)
+ *   so rate-limiting on one front/exit NEVER suppresses independent exits.
+ * - Honors explicit `Retry-After` / `X-Ttl` seconds up to `maxRetryAfterSec`
+ *   (default 3600s, never cutting 600s down to 300s).
+ * - Applies conservative `defaultRetryAfterSec` (60s) when `X-Rl=0` or `429`
+ *   arrives without a retry-after header.
+ */
+function createServiceRateLimiter({
+  defaultRetryAfterSec = 60,
+  maxRetryAfterSec = 3600,
+  maxScopes = 2048,
+  nowFn = () => Date.now(),
+} = {}) {
+  const scopes = new Map() // scopeKey -> { until, reason }
+
+  function normScope(scopeKey) {
+    return typeof scopeKey === 'string' && scopeKey.trim()
+      ? scopeKey.trim().toLowerCase()
+      : 'default'
+  }
+
+  function pruneExpired(now) {
+    for (const [k, v] of scopes) {
+      if (v.until <= now) scopes.delete(k)
+    }
+  }
+
+  function isLimited(scopeKey = 'default') {
+    const k = normScope(scopeKey)
+    const entry = scopes.get(k)
+    if (!entry) return false
+    const now = nowFn()
+    if (entry.until <= now) {
+      scopes.delete(k)
+      return false
+    }
+    return true
+  }
+
+  function getLimitInfo(scopeKey = 'default') {
+    const k = normScope(scopeKey)
+    const entry = scopes.get(k)
+    if (!entry) return null
+    const now = nowFn()
+    if (entry.until <= now) {
+      scopes.delete(k)
+      return null
+    }
+    return { until: entry.until, remainingMs: entry.until - now, reason: entry.reason }
+  }
+
+  function recordLimit(scopeKey = 'default', retryAfterSec = null, reason = 'rate_limited') {
+    const k = normScope(scopeKey)
+    const now = nowFn()
+    const sec =
+      typeof retryAfterSec === 'number' &&
+      Number.isFinite(retryAfterSec) &&
+      retryAfterSec > 0
+        ? Math.min(maxRetryAfterSec, Math.max(1, Math.ceil(retryAfterSec)))
+        : defaultRetryAfterSec
+    const until = now + sec * 1000
+    const existing = scopes.get(k)
+    if (!existing || until > existing.until) {
+      scopes.delete(k)
+      scopes.set(k, { until, reason })
+    }
+    if (scopes.size > maxScopes) {
+      pruneExpired(now)
+      while (scopes.size > maxScopes) {
+        const oldest = scopes.keys().next().value
+        if (oldest === undefined) break
+        scopes.delete(oldest)
+      }
+    }
+    return until
+  }
+
+  return {
+    isLimited,
+    getLimitInfo,
+    recordLimit,
+    clear: () => scopes.clear(),
+  }
+}
+
+/**
  * F1 · P2-06: Bounded LRU + TTL geolocation cache for `ip-api.com?lang=zh-CN`
- * with in-flight request deduplication and rate-limit (`429` / `X-Rl=0` / `X-Ttl`)
- * backoff. Strictly resolves region/city metadata for an ALREADY-OBSERVED IP;
- * NEVER caches failures or substitutes for live exit IP observation.
+ * with in-flight request deduplication and decoupled per-scope rate-limit
+ * backoff (`429` / `X-Rl=0` with or without `X-Ttl`). Strictly resolves
+ * region/city metadata for an ALREADY-OBSERVED IP; NEVER caches failures or
+ * substitutes for live exit IP observation.
  */
 function createIpGeoCache({
   maxEntries = 2048,
   ttlMs = 24 * 60 * 60 * 1000,
   defaultRateLimitSec = 60,
   nowFn = () => Date.now(),
+  rateLimiter = null,
   fetchGeoFn,
 } = {}) {
   const limit = Math.max(1, Math.floor(Number(maxEntries) || 2048))
   const ttl = Math.max(1000, Number(ttlMs) || 24 * 60 * 60 * 1000)
+  const limiter =
+    rateLimiter ||
+    createServiceRateLimiter({ defaultRetryAfterSec: defaultRateLimitSec, nowFn })
   const cache = new Map() // ip -> { geo, expiresAt }
   const inFlight = new Map() // ip -> Promise<{ geo, source, rateLimited }>
-  let rateLimitedUntil = 0
 
   function normalizeKey(ip) {
     const trimmed = String(ip || '').trim()
     return net.isIP(trimmed) ? trimmed.toLowerCase() : ''
-  }
-
-  function applyRateLimitWindow(retryAfterSec, now) {
-    const sec =
-      typeof retryAfterSec === 'number' &&
-      Number.isFinite(retryAfterSec) &&
-      retryAfterSec > 0
-        ? Math.min(300, Math.max(1, Math.ceil(retryAfterSec)))
-        : defaultRateLimitSec
-    const until = now + sec * 1000
-    if (until > rateLimitedUntil) rateLimitedUntil = until
   }
 
   function getCached(key, now) {
@@ -1120,7 +1200,7 @@ function createIpGeoCache({
     }
   }
 
-  async function lookup(exitIp, proxyPort, signal) {
+  async function lookup(exitIp, proxyPort, signal, { scopeKey = 'default' } = {}) {
     const key = normalizeKey(exitIp)
     if (!key) return { geo: null, source: 'invalid_ip', rateLimited: false }
     const now = nowFn()
@@ -1128,7 +1208,7 @@ function createIpGeoCache({
     if (cached) {
       return { geo: cached, source: 'cache', rateLimited: false }
     }
-    if (now < rateLimitedUntil) {
+    if (limiter.isLimited(scopeKey)) {
       return { geo: null, source: 'rate_limited', rateLimited: true }
     }
     if (inFlight.has(key)) {
@@ -1138,11 +1218,8 @@ function createIpGeoCache({
       try {
         const res = await fetchGeoFn(key, proxyPort, signal)
         const doneAt = nowFn()
-        if (
-          res?.rateLimitRemaining === 0 &&
-          typeof res?.retryAfterSec === 'number'
-        ) {
-          applyRateLimitWindow(res.retryAfterSec, doneAt)
+        if (res?.rateLimitRemaining === 0) {
+          limiter.recordLimit(scopeKey, res?.retryAfterSec ?? null, 'x-rl-zero')
         }
         const parsed =
           typeof res?.body === 'string'
@@ -1173,7 +1250,7 @@ function createIpGeoCache({
         const status = err?.statusCode
         const is429 = status === 429 || /HTTP 429/i.test(String(err?.message || ''))
         if (is429) {
-          applyRateLimitWindow(err?.retryAfterSec, nowFn())
+          limiter.recordLimit(scopeKey, err?.retryAfterSec ?? null, 'http-429')
           return { geo: null, source: 'rate_limited', rateLimited: true }
         }
         return { geo: null, source: 'error', rateLimited: false }
@@ -1188,22 +1265,29 @@ function createIpGeoCache({
   return {
     lookup,
     size: () => cache.size,
-    getRateLimitedUntil: () => rateLimitedUntil,
+    getRateLimitedUntil: (scopeKey = 'default') =>
+      limiter.getLimitInfo(scopeKey)?.until ?? 0,
     clear: () => {
       cache.clear()
-      rateLimitedUntil = 0
+      limiter.clear()
     },
   }
 }
 
 /**
- * Stage 0 fast TCP pre-filter through the temporary `entry` front proxy:
- * - Concurrently tests non-favorite TCP candidates (`openvpn` tcp / `http` tls)
- *   with a short CONNECT timeout to eliminate unreachable endpoints before
- *   spawning `bench` OpenVPN handshakes.
+ * Stage 0 protocol-verified TCP pre-filter through the temporary `entry` front proxy:
+ * - Probes non-favorite TCP candidates using real protocol handshakes
+ *   (`openvpn-tcp` P_CONTROL_HARD_RESET_CLIENT_V2 or `https` TLS ClientHello)
+ *   so an optimistic local Mihomo `200 Connection Established` is NEVER mistaken
+ *   for an upstream connection.
+ * - Three-way classification:
+ *   * `reachable`: authentic remote protocol reply -> keep in `survivors`, count `reachableCount`.
+ *   * `rejected`: explicit EOF/close/non-200/non-matching reply before timeout -> drop into `dropped`.
+ *   * `unknown`: timeout without explicit close -> DO NOT false-drop; keep in `survivors`, count `unknownCount`.
  * - Passes favorites and UDP candidates directly to `survivors`.
- * - If every probed TCP candidate fails, verifies front health so a degraded
- *   front proxy never falsely drops candidates.
+ * - If every probed TCP candidate failed with explicit rejection (or none reachable
+ *   and at least one dropped), verifies front health; if degraded, returns ALL
+ *   input nodes in exact original order (`frontDegraded: true`).
  * - Never deletes `.ovpn` files or creates cooldowns (non-decisive pre-filter).
  */
 async function preProbeScreeningCandidates({
@@ -1211,12 +1295,14 @@ async function preProbeScreeningCandidates({
   favoriteIds = new Set(),
   proxyPort,
   concurrency = 16,
-  timeoutMs = 3000,
+  timeoutMs = 4500,
   signal,
-  connectFn = tcpConnectViaProxy,
+  probeFn = probeEndpointViaProxy,
+  connectFn = null,
   verifyFrontFn = null,
   onProgress = null,
 }) {
+  const activeProbeFn = typeof connectFn === 'function' ? connectFn : probeFn
   const toProbe = []
   const passthrough = []
   let skippedFavorites = 0
@@ -1229,24 +1315,25 @@ async function preProbeScreeningCandidates({
       passthrough.push(node)
       continue
     }
-    const isTcp =
-      (node?.type === 'openvpn' &&
-        String(node?.proto || '').toLowerCase().startsWith('tcp')) ||
-      (node?.type === 'http' && node?.tls === true)
-    if (!isTcp || !node?.server || !node?.port) {
+    const isOvpnTcp =
+      node?.type === 'openvpn' &&
+      String(node?.proto || '').toLowerCase().startsWith('tcp')
+    const isHttps = node?.type === 'http' && node?.tls === true
+    if ((!isOvpnTcp && !isHttps) || !node?.server || !node?.port) {
       skippedUdp += 1
       passthrough.push(node)
       continue
     }
-    toProbe.push(node)
+    toProbe.push({ node, protocol: isHttps ? 'https' : 'openvpn-tcp' })
   }
 
   if (toProbe.length === 0) {
     return {
-      survivors: passthrough,
+      survivors: [...(nodes || [])],
       dropped: [],
       probedCount: 0,
       reachableCount: 0,
+      unknownCount: 0,
       skippedFavorites,
       skippedUdp,
       frontDegraded: false,
@@ -1257,52 +1344,75 @@ async function preProbeScreeningCandidates({
     1,
     Math.min(24, Math.floor(Number(concurrency) || 16), toProbe.length),
   )
-  const reachableFlags = new Array(toProbe.length).fill(false)
+  const outcomes = new Array(toProbe.length).fill('unknown')
   let cursor = 0
   let done = 0
   let droppedCount = 0
+  let reachableCount = 0
+  let unknownCount = 0
 
   const workers = Array.from({ length: workerCount }, async () => {
     while (cursor < toProbe.length) {
       signal?.throwIfAborted?.()
       const idx = cursor++
-      const node = toProbe[idx]
-      let ok = false
+      const { node, protocol } = toProbe[idx]
+      let status = 'unknown'
       try {
-        const res = await connectFn({
+        const res = await activeProbeFn({
           host: node.server,
           port: node.port,
+          protocol,
           proxyPort,
           timeout: timeoutMs,
           signal,
         })
-        if (res?.aborted) signal?.throwIfAborted?.()
-        ok = Boolean(res?.reachable)
+        if (res?.aborted || res?.status === 'aborted') {
+          signal?.throwIfAborted?.()
+        }
+        if (res?.status === 'reachable' || res?.status === 'rejected' || res?.status === 'unknown') {
+          status = res.status
+        } else if (res?.reachable === true) {
+          status = 'reachable'
+        } else if (res?.reason === 'timeout') {
+          status = 'unknown'
+        } else {
+          status = 'rejected'
+        }
       } catch (err) {
         if (signal?.aborted) throw err
-        ok = false
+        status = 'unknown'
       }
-      reachableFlags[idx] = ok
+      outcomes[idx] = status
       done += 1
-      if (!ok) droppedCount += 1
-      onProgress?.({ done, total: toProbe.length, dropped: droppedCount })
+      if (status === 'reachable') reachableCount += 1
+      else if (status === 'rejected') droppedCount += 1
+      else unknownCount += 1
+      onProgress?.({
+        done,
+        total: toProbe.length,
+        dropped: droppedCount,
+        reachable: reachableCount,
+        unknown: unknownCount,
+      })
     }
   })
   await Promise.all(workers)
   signal?.throwIfAborted?.()
 
-  const reachableNodes = []
+  const droppedSet = new Set()
   const droppedNodes = []
   for (let i = 0; i < toProbe.length; i++) {
-    if (reachableFlags[i]) reachableNodes.push(toProbe[i])
-    else droppedNodes.push(toProbe[i])
+    if (outcomes[i] === 'rejected') {
+      droppedSet.add(toProbe[i].node)
+      droppedNodes.push(toProbe[i].node)
+    }
   }
 
-  // Safety guard: if 100% of probed TCP nodes failed, verify front proxy is still
-  // alive before dropping them so a dead front never wipes the whole candidate pool.
-  let frontDegraded = false
+  // Safety guard: if 0 probed nodes proved reachable and at least one was dropped,
+  // verify front proxy health before dropping anything so a dead front never wipes
+  // the candidate pool. Preserve exact original input order on fallback!
   if (
-    reachableNodes.length === 0 &&
+    reachableCount === 0 &&
     droppedNodes.length > 0 &&
     typeof verifyFrontFn === 'function'
   ) {
@@ -1310,12 +1420,12 @@ async function preProbeScreeningCandidates({
       await verifyFrontFn(proxyPort, signal)
     } catch (err) {
       if (signal?.aborted) throw err
-      frontDegraded = true
       return {
-        survivors: [...passthrough, ...toProbe],
+        survivors: [...(nodes || [])],
         dropped: [],
         probedCount: toProbe.length,
         reachableCount: 0,
+        unknownCount: toProbe.length,
         skippedFavorites,
         skippedUdp,
         frontDegraded: true,
@@ -1323,17 +1433,17 @@ async function preProbeScreeningCandidates({
     }
   }
 
-  // Preserve original relative ordering across passthrough + reachable nodes
-  const keptSet = new Set([...passthrough, ...reachableNodes])
-  const survivors = (nodes || []).filter((n) => keptSet.has(n))
+  // Preserve original relative ordering; keep passthrough + reachable + unknown
+  const survivors = (nodes || []).filter((n) => !droppedSet.has(n))
   return {
     survivors,
     dropped: droppedNodes,
     probedCount: toProbe.length,
-    reachableCount: reachableNodes.length,
+    reachableCount,
+    unknownCount,
     skippedFavorites,
     skippedUdp,
-    frontDegraded,
+    frontDegraded: false,
   }
 }
 
@@ -2009,43 +2119,106 @@ async function readPublicIpWithDeps(
   port,
   signal,
   {
-    httpGetFn = httpGetViaProxy,
+    httpGetFn = null,
+    httpGetWithMetaFn = null,
     httpsDownloadFn = httpsDownloadViaProxy,
+    rateLimiter = null,
+    scopeKey = 'default',
+    returnMeta = false,
   } = {},
 ) {
   // Primary: ip-api.com (free JSON endpoint uses HTTP; HTTPS returns 403 on free tier).
   let primaryErr = null
-  try {
-    const text = await httpGetFn({
-      host: 'ip-api.com',
-      reqPath: '/json/?fields=status,query',
-      proxyPort: port,
-      timeout: 9000,
-      maxBytes: 32768,
-      signal,
-    })
-    let parsed
+  let primarySkippedRateLimit = false
+  if (rateLimiter?.isLimited?.(scopeKey)) {
+    primarySkippedRateLimit = true
+    const err = new Error('ip-api.com HTTP 429 (rate-limit backoff active)')
+    err.statusCode = 429
+    err.hadLookupServiceError = true
+    primaryErr = err
+  } else {
     try {
-      parsed = JSON.parse(text)
-    } catch {
-      const err = new Error('Invalid IP lookup JSON')
+      let text = ''
+      if (typeof httpGetWithMetaFn === 'function') {
+        const res = await httpGetWithMetaFn({
+          host: 'ip-api.com',
+          reqPath: '/json/?fields=status,query',
+          proxyPort: port,
+          timeout: 9000,
+          maxBytes: 32768,
+          signal,
+        })
+        if (res?.rateLimitRemaining === 0) {
+          rateLimiter?.recordLimit?.(
+            scopeKey,
+            res?.retryAfterSec ?? null,
+            'x-rl-zero',
+          )
+        }
+        text = String(res?.body ?? '')
+      } else if (typeof httpGetFn === 'function') {
+        text = await httpGetFn({
+          host: 'ip-api.com',
+          reqPath: '/json/?fields=status,query',
+          proxyPort: port,
+          timeout: 9000,
+          maxBytes: 32768,
+          signal,
+        })
+      } else {
+        const res = await httpGetViaProxyWithMeta({
+          host: 'ip-api.com',
+          reqPath: '/json/?fields=status,query',
+          proxyPort: port,
+          timeout: 9000,
+          maxBytes: 32768,
+          signal,
+        })
+        if (res?.rateLimitRemaining === 0) {
+          rateLimiter?.recordLimit?.(
+            scopeKey,
+            res?.retryAfterSec ?? null,
+            'x-rl-zero',
+          )
+        }
+        text = String(res?.body ?? '')
+      }
+      let parsed
+      try {
+        parsed = JSON.parse(text)
+      } catch {
+        const err = new Error('Invalid IP lookup JSON')
+        err.code = 'INVALID_IP_REPLY'
+        throw err
+      }
+      const ip =
+        parsed?.status === 'success' && typeof parsed?.query === 'string'
+          ? parsed.query.trim()
+          : ''
+      if (net.isIP(ip)) {
+        return returnMeta
+          ? { ip, source: 'ip-api', primaryRateLimited: false }
+          : ip
+      }
+      const err = new Error('Missing exit IP')
       err.code = 'INVALID_IP_REPLY'
-      throw err
+      primaryErr = err
+    } catch (err) {
+      signal?.throwIfAborted?.()
+      const is429 =
+        err?.statusCode === 429 || /HTTP 429/i.test(String(err?.message || ''))
+      if (is429) {
+        rateLimiter?.recordLimit?.(
+          scopeKey,
+          err?.retryAfterSec ?? null,
+          'http-429',
+        )
+      }
+      primaryErr = err
     }
-    const ip =
-      parsed?.status === 'success' && typeof parsed?.query === 'string'
-        ? parsed.query.trim()
-        : ''
-    if (net.isIP(ip)) return ip
-    const err = new Error('Missing exit IP')
-    err.code = 'INVALID_IP_REPLY'
-    primaryErr = err
-  } catch (err) {
-    signal?.throwIfAborted?.()
-    primaryErr = err
   }
 
-  // Fallback: IPPure (HTTPS) when ip-api.com fails or rate-limits a node.
+  // Fallback: IPPure (HTTPS) when ip-api.com fails or is in rate-limit backoff.
   let fallbackErr = null
   try {
     const text = await httpsDownloadFn({
@@ -2065,7 +2238,15 @@ async function readPublicIpWithDeps(
       throw err
     }
     const ip = typeof parsed?.ip === 'string' ? parsed.ip.trim() : ''
-    if (net.isIP(ip)) return ip
+    if (net.isIP(ip)) {
+      return returnMeta
+        ? {
+            ip,
+            source: 'ippure',
+            primaryRateLimited: primarySkippedRateLimit || primaryErr?.statusCode === 429,
+          }
+        : ip
+    }
     const err = new Error('Missing exit IP')
     err.code = 'INVALID_IP_REPLY'
     fallbackErr = err
@@ -2085,8 +2266,11 @@ async function readPublicIpWithDeps(
   out.code = combined.code
   out.primaryError = primaryErr
   out.fallbackError = fallbackErr
+  out.primarySkippedRateLimit = primarySkippedRateLimit
   out.hadLookupServiceError =
-    isIpLookupServiceError(primaryErr) || isIpLookupServiceError(fallbackErr)
+    primarySkippedRateLimit ||
+    isIpLookupServiceError(primaryErr) ||
+    isIpLookupServiceError(fallbackErr)
   throw out
 }
 
@@ -2793,17 +2977,22 @@ function createLineEngine({
     }
   }
 
-  async function readPublicIp(port, signal) {
+  const ipApiRateLimiter = createServiceRateLimiter({ nowFn })
+
+  async function readPublicIp(port, signal, scopeKey = 'default') {
     return readPublicIpWithDeps(port, signal, {
-      httpGetFn: httpGetViaProxy,
+      httpGetWithMetaFn: httpGetViaProxyWithMeta,
       httpsDownloadFn: httpsDownloadViaProxy,
+      rateLimiter: ipApiRateLimiter,
+      scopeKey,
     })
   }
 
   async function selectLiveEntry(fronts, signal) {
     return selectLiveEntryWithDeps(fronts, signal, {
       startEntryFn: startEntryCore,
-      checkIpFn: readPublicIp,
+      checkIpFn: (port, sig, front) =>
+        readPublicIp(port, sig, front ? `front:${hostOf(front)}` : 'entry'),
       batchSize: 8,
       maxAttempts: 24,
     })
@@ -2822,7 +3011,8 @@ function createLineEngine({
     })
     let lookupError = false
     try {
-      const ip = await readPublicIp(slot.port, signal)
+      const nodeScope = `exit:${nodeEndpointKey(node, composerLib) || node.name}`
+      const ip = await readPublicIp(slot.port, signal, nodeScope)
       const ipObservedAt = Date.now()
       // Tunnel is now established; measure real latency to DELAY_URL (google.co.jp).
       let ms
@@ -2900,7 +3090,7 @@ function createLineEngine({
       // Verify front A is still healthy; never blame B when A failed
       if ([...results.values()].some((v) => v.missed)) {
         try {
-          await readPublicIp(entry.port, signal)
+          await readPublicIp(entry.port, signal, `front:${entry.host}`)
         } catch (err) {
           if (signal.aborted) throw err
           for (const [name, val] of results) {
@@ -3090,6 +3280,7 @@ function createLineEngine({
     maxEntries: 2048,
     ttlMs: 24 * 60 * 60 * 1000,
     nowFn,
+    rateLimiter: ipApiRateLimiter,
     fetchGeoFn: (exitIp, proxyPort, signal) =>
       httpGetViaProxyWithMeta({
         host: 'ip-api.com',
@@ -3103,11 +3294,11 @@ function createLineEngine({
 
   /**
    * Resolves Chinese regionName + city via ip-api.com (HTTP free endpoint with lang=zh-CN),
-   * backed by bounded LRU+TTL cache, in-flight deduplication, and 429/X-Rl backoff (F1 · P2-06).
+   * backed by bounded LRU+TTL cache, in-flight deduplication, and scoped 429/X-Rl backoff (F1 · P2-06).
    * Falls back cleanly to null so IPPure geo (or unknown) is preserved without failing a node.
    */
-  async function lookupIpApiGeo(exitIp, proxyPort, signal) {
-    const res = await ipGeoCache.lookup(exitIp, proxyPort, signal)
+  async function lookupIpApiGeo(exitIp, proxyPort, signal, scopeKey = 'geo-entry') {
+    const res = await ipGeoCache.lookup(exitIp, proxyPort, signal, { scopeKey })
     return res.geo
   }
 
@@ -3119,6 +3310,7 @@ function createLineEngine({
     entryPort,
     cond,
     signal,
+    frontScope = 'geo-entry',
   ) {
     return screenCandidateWithDeps({
       bench,
@@ -3130,7 +3322,7 @@ function createLineEngine({
       signal,
       mihomoApiFn: mihomoApi,
       httpsDownloadFn: httpsDownloadViaProxy,
-      lookupGeoFn: lookupIpApiGeo,
+      lookupGeoFn: (ip, p, sig) => lookupIpApiGeo(ip, p, sig, frontScope),
       qualityLib,
     })
   }
@@ -3165,6 +3357,8 @@ function createLineEngine({
       preProbeDone: 0,
       preProbeTotal: 0,
       preProbeDropped: 0,
+      preProbeUnknown: 0,
+      preProbeFrontDegraded: false,
       totalTested: 0,
       passed: 0,
       pruned: 0,
@@ -3294,24 +3488,28 @@ function createLineEngine({
           const limitedRaw =
             cond.maxProfiles > 0 ? toTest.slice(0, cond.maxProfiles) : toTest
 
-          // Stage 0: Fast front-proxy TCP CONNECT pre-filter for non-favorite TCP
-          // candidates before spawning full OpenVPN handshakes in bench Mihomo.
+          // Stage 0: Protocol-verified front-proxy TCP pre-filter for non-favorite
+          // TCP candidates before spawning full OpenVPN handshakes in bench Mihomo.
           screenState.stage = 'preprobing'
           screenState.preProbeDone = 0
           screenState.preProbeTotal = 0
           screenState.preProbeDropped = 0
+          screenState.preProbeUnknown = 0
+          screenState.preProbeFrontDegraded = false
           const preProbe = await preProbeScreeningCandidates({
             nodes: limitedRaw,
             favoriteIds: favIds,
             proxyPort: entry.port,
             concurrency: 16,
-            timeoutMs: 3000,
+            timeoutMs: 4500,
             signal,
-            verifyFrontFn: readPublicIp,
-            onProgress: ({ done, total, dropped }) => {
+            verifyFrontFn: (p, sig) =>
+              readPublicIp(p, sig, `front:${entry.host}`),
+            onProgress: ({ done, total, dropped, unknown }) => {
               screenState.preProbeDone = done
               screenState.preProbeTotal = total
               screenState.preProbeDropped = dropped
+              screenState.preProbeUnknown = unknown
               screenState.done = done
               screenState.total = total
             },
@@ -3319,10 +3517,12 @@ function createLineEngine({
           screenState.preProbeDone = preProbe.probedCount
           screenState.preProbeTotal = preProbe.probedCount
           screenState.preProbeDropped = preProbe.dropped.length
+          screenState.preProbeUnknown = preProbe.unknownCount
+          screenState.preProbeFrontDegraded = Boolean(preProbe.frontDegraded)
           if (preProbe.probedCount > 0) {
             writeLog(
               'INFO',
-              `Stage 0 TCP pre-probe finished: probed=${preProbe.probedCount}, reachable=${preProbe.reachableCount}, dropped=${preProbe.dropped.length}, skippedFav=${preProbe.skippedFavorites}, skippedUdp=${preProbe.skippedUdp}${preProbe.frontDegraded ? ' (front degraded; kept all)' : ''}`,
+              `Stage 0 TCP pre-probe finished: probed=${preProbe.probedCount}, reachable=${preProbe.reachableCount}, unknown=${preProbe.unknownCount}, dropped=${preProbe.dropped.length}, skippedFav=${preProbe.skippedFavorites}, skippedUdp=${preProbe.skippedUdp}${preProbe.frontDegraded ? ' (front degraded; kept all)' : ''}`,
             )
           }
 
@@ -3353,6 +3553,7 @@ function createLineEngine({
                   entry.port,
                   cond,
                   signal,
+                  `front:${entry.host}`,
                 )
                 rows.push(row)
                 screenState.done = rows.length
@@ -3426,6 +3627,14 @@ function createLineEngine({
             lastSuccessAt: screenState.lastAt,
             status: settled.roundOutcome,
             total: totalTested,
+            ...(screenState.preProbeTotal > 0
+              ? {
+                  preProbeTotal: screenState.preProbeTotal,
+                  preProbeDropped: screenState.preProbeDropped,
+                  preProbeUnknown: screenState.preProbeUnknown,
+                  preProbeFrontDegraded: screenState.preProbeFrontDegraded,
+                }
+              : {}),
             passed: settled.freshPassedRows.length,
             pruned: settled.pruned,
             published: screenState.published,
@@ -4176,6 +4385,7 @@ module.exports = {
   readExcludedIdentitiesForEngine,
   checkDiskFavoriteIdentityConflict,
   buildEnginePublishPlan,
+  createServiceRateLimiter,
   createIpGeoCache,
   preProbeScreeningCandidates,
   screenCandidateWithDeps,

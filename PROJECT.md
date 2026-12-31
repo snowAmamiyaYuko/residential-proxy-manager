@@ -7,10 +7,10 @@
 - **原生 Tauri 桌面端 & 单文件夹真便携模式**：已在 GitHub Actions Windows MSVC 云端全绿通过 `cargo clippy-all`、`cargo test --all-features` 与 Release 打包（支持 `.portable` 标记自动将全部数据与 WebView2 偏好收归 `<exe_dir>\data\`、跳过 HKCU 协议注册表写入、优先使用内置 `resources\line-engine\node.exe`）。
 - **核心探针与筛选口径**：
   - 统一延迟测速链接：`https://www.google.co.jp`；
-  - 非纯净度出口 IP 确认：主用 `http://ip-api.com/json/?fields=status,query`，限流/异常自动回退 `https://my.ippure.com/v1/info`（服务异常归类为未知，不误判离线）；
-  - 纯净度与风险体检：`https://my.ippure.com/v1/info`；中文地名补全：`ip-api.com?lang=zh-CN`（2048 条 / 24h 有界 LRU+TTL 缓存、同 IP 并发合并、429 / `X-Rl` 限流退避，失败保留 IPPure 地名，地名变更不破坏旧收藏键）；
-  - 筛选 Stage 0 预探活：对非收藏 TCP 候选先经临时前置代理以 16 并发 / 3s 短超时做 `CONNECT` 端口探活快速剔除死端口（收藏与 UDP 直通 `bench`，全失败时反测前置防误删），随后进入 4 关体检（延迟 → IPPure → 中文地理 → Cloudflare 测速）与原子发布；
-  - 独立端内核发现（F2）：按 `--mihomo` → `MIHOMO_BIN` → `standalone-client\core\mihomo.exe`（及自带便携内核）→ 旧目录只读兼容路径查找，显式指定缺失或内核不支持 OpenVPN 时在接管系统代理前直接中止报错。
+  - 非纯净度出口 IP 确认：主用 `http://ip-api.com/json/?fields=status,query`，限流/异常自动回退 `https://my.ippure.com/v1/info`（独立 `createServiceRateLimiter` 按出口/前置路径作用域退避，窗口期内跳过受限主查直连实时备查、不复用旧 IP；主备均受限时归类为未知不误判离线）；
+  - 纯净度与风险体检：`https://my.ippure.com/v1/info`；中文地名补全：`ip-api.com?lang=zh-CN`（2048 条 / 24h 有界 LRU+TTL 缓存、同 IP 并发合并、按路径作用域隔离的 429 / `X-Rl=0` 限流退避，完整遵循 `Retry-After`/`X-Ttl`、缺省 60s，失败保留 IPPure 地名，地名变更不破坏旧收藏键）；
+  - 筛选 Stage 0 协议校验预探活：当前筛选加载 `.ovpn` 候选，对非收藏 TCP 候选经临时前置代理以 16 并发 / 4.5s 超时执行 OpenVPN TCP `P_CONTROL_HARD_RESET_CLIENT_V2` 握手探测（不把本地 mixed-port 的乐观 200 当成目标可达），仅剔除明确拒绝/提前断连节点，超时未决与收藏/UDP 均保留交由 `bench` 4 关体检（全无可达且前置反测异常时按原顺序保底保留全部候选；HTTPS 仅支持于底层探活辅助函数，暂未接入自动拉取）；
+  - 独立端内核发现（F2）：按 `--mihomo` → `MIHOMO_BIN` → `standalone-client\core\mihomo.exe`（及自带便携内核）→ 旧目录只读兼容路径查找，显式指定缺失或为空时 fail-fast 绝不回退；启动前使用离线临时自签名 OpenVPN 配置运行 `mihomo -v` 与 `mihomo -t`（仅退出码 0 通过），不通过时在接管系统代理前中止报错。
 - **前端与双皮肤玻璃体系**：首页收藏表、选线弹窗与巡检详情共用统一 `resolveLineStatus` / `compareExitLines`、端点身份核验与只读巡检隔离；晴日花田 / 星海夜航双皮肤同步至 `:root` 覆盖全部二级页与 MUI Portal，信息区 / 首页卡表 / 二级页面（含工具箱历史表）三层透明度完全解耦（默认 `0% / 58% / 62%`）。
 
 - 用户已同意首页点击两个地名分别换 A、B，立即应用，保留另一端，失败尝试恢复。B 列表首项“不使用后置节点”只用 A。支持搜索排序、收藏优先、离线置后、双击收藏行切换 B、单击地名看详情。两地名下分别显示 A 和 A→B 实测出口 IP，保留小字延迟。移除类型列、当前链路标签，保留收藏和巡检记录。运行时左上角直接显示“少女祈祷中”，无彩色标志或悬停提示。

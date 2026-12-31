@@ -47,6 +47,8 @@ export interface LineEngineStatus {
     preProbeDone?: number
     preProbeTotal?: number
     preProbeDropped?: number
+    preProbeUnknown?: number
+    preProbeFrontDegraded?: boolean
     totalTested?: number
     passed: number
     pruned: number

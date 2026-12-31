@@ -21,11 +21,17 @@ const {
 } = require('./import-clash.cjs')
 const {
   createLineEngine,
+  createServiceRateLimiter,
   readExcludedFavoriteKeysForEngine,
   readExcludedIdentitiesForEngine,
+  readPublicIpWithDeps,
   resolveNodeIdentity,
 } = require('./line-engine.cjs')
-const { httpGetViaProxy, httpsDownloadViaProxy } = require('./ovpn-feed.cjs')
+const {
+  httpGetViaProxy,
+  httpGetViaProxyWithMeta,
+  httpsDownloadViaProxy,
+} = require('./ovpn-feed.cjs')
 const {
   DEFAULT_MAX_BODY_BYTES,
   LARGE_BODY_MAX_BYTES,
@@ -175,13 +181,23 @@ function findDesktopAppHost() {
  */
 function resolveMihomoBinary({
   cliPath = '',
+  cliProvided = false,
   envPath = '',
+  envProvided = false,
   standaloneRoot = STANDALONE_ROOT,
   legacyPaths = [LEGACY_MIHOMO_BIN],
   existsSync = fs.existsSync,
 } = {}) {
-  const cleanCli = typeof cliPath === 'string' ? cliPath.trim() : ''
-  if (cleanCli) {
+  const hasCli = Boolean(cliProvided) || (typeof cliPath === 'string' && cliPath.length > 0)
+  if (hasCli) {
+    const cleanCli = typeof cliPath === 'string' ? cliPath.trim() : ''
+    if (!cleanCli) {
+      const err = new Error(
+        '参数 --mihomo 缺少有效内核路径。为避免悄悄运行其他版本，已中止启动（未修改系统代理或用户订阅）。',
+      )
+      err.code = 'MIHOMO_EXPLICIT_INVALID'
+      throw err
+    }
     const resolved = path.resolve(cleanCli)
     if (existsSync(resolved)) {
       return { path: resolved, source: 'cli' }
@@ -193,8 +209,16 @@ function resolveMihomoBinary({
     throw err
   }
 
-  const cleanEnv = typeof envPath === 'string' ? envPath.trim() : ''
-  if (cleanEnv) {
+  const hasEnv = Boolean(envProvided) || (typeof envPath === 'string' && envPath.length > 0)
+  if (hasEnv) {
+    const cleanEnv = typeof envPath === 'string' ? envPath.trim() : ''
+    if (!cleanEnv) {
+      const err = new Error(
+        '环境变量 MIHOMO_BIN 为空。为避免悄悄运行其他版本，已中止启动（未修改系统代理或用户订阅）。',
+      )
+      err.code = 'MIHOMO_ENV_INVALID'
+      throw err
+    }
     const resolved = path.resolve(cleanEnv)
     if (existsSync(resolved)) {
       return { path: resolved, source: 'env' }
@@ -237,9 +261,78 @@ function resolveMihomoBinary({
   throw err
 }
 
+function derLen(len) {
+  if (len < 128) return Buffer.from([len])
+  const bytes = []
+  let n = len
+  while (n > 0) {
+    bytes.unshift(n & 0xff)
+    n >>= 8
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes])
+}
+
+function derSeq(...parts) {
+  const body = Buffer.concat(parts)
+  return Buffer.concat([Buffer.from([0x30]), derLen(body.length), body])
+}
+
+function derSet(...parts) {
+  const body = Buffer.concat(parts)
+  return Buffer.concat([Buffer.from([0x31]), derLen(body.length), body])
+}
+
+function derInt(val) {
+  let b = Buffer.isBuffer(val) ? val : Buffer.from([val])
+  if (b[0] & 0x80) b = Buffer.concat([Buffer.from([0x00]), b])
+  return Buffer.concat([Buffer.from([0x02]), derLen(b.length), b])
+}
+
+function derBitStr(buf) {
+  const body = Buffer.concat([Buffer.from([0x00]), buf])
+  return Buffer.concat([Buffer.from([0x03]), derLen(body.length), body])
+}
+
+function derOid(bytes) {
+  return Buffer.concat([Buffer.from([0x06]), derLen(bytes.length), Buffer.from(bytes)])
+}
+
+function derUtf8(str) {
+  const b = Buffer.from(str, 'utf8')
+  return Buffer.concat([Buffer.from([0x0c]), derLen(b.length), b])
+}
+
+function derUtcTime(str) {
+  const b = Buffer.from(str, 'ascii')
+  return Buffer.concat([Buffer.from([0x17]), derLen(b.length), b])
+}
+
+function generateEphemeralSelfSignedPem() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', {
+    namedCurve: 'prime256v1',
+  })
+  const spki = publicKey.export({ type: 'spki', format: 'der' })
+  const keyPem = privateKey.export({ type: 'pkcs8', format: 'pem' })
+  const ecdsaSha256 = derSeq(derOid([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]))
+  const cn = derSeq(
+    derSet(derSeq(derOid([0x55, 0x04, 0x03]), derUtf8('ovpn-cap-check.invalid'))),
+  )
+  const validity = derSeq(derUtcTime('240101000000Z'), derUtcTime('350101000000Z'))
+  const tbs = derSeq(derInt(1), ecdsaSha256, cn, validity, cn, spki)
+  const sig = crypto.sign('sha256', tbs, privateKey)
+  const certDer = derSeq(tbs, ecdsaSha256, derBitStr(sig))
+  const certPem =
+    '-----BEGIN CERTIFICATE-----\n' +
+    certDer.toString('base64').match(/.{1,64}/g).join('\n') +
+    '\n-----END CERTIFICATE-----\n'
+  return { certPem, keyPem }
+}
+
 /**
  * F2 · P2-09: Verifies BEFORE taking over system proxy or modifying profiles
- * that the discovered binary is executable and supports the `openvpn` proxy type.
+ * that the discovered binary is executable AND passes `mihomo -t` with exit
+ * code 0 on a valid, self-contained, offline synthetic OpenVPN config (ephemeral
+ * self-signed ECDSA cert, zero filename/stderr heuristics).
  */
 function verifyMihomoOpenVpnCapability(
   mihomoBin,
@@ -266,26 +359,38 @@ function verifyMihomoOpenVpnCapability(
     throw outErr
   }
 
-  const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-ovpn-cap-'))
-  const probeFile = path.join(probeDir, 'ovpn-capability.yaml')
+  const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-core-cap-'))
+  const probeFile = path.join(probeDir, 'probe.yaml')
   try {
+    const { certPem, keyPem } = generateEphemeralSelfSignedPem()
+    const indent = (s) =>
+      s
+        .trim()
+        .split(/\r?\n/)
+        .map((line) => `      ${line}`)
+        .join('\n')
     fs.writeFileSync(
       probeFile,
       [
         'mixed-port: 0',
         'proxies:',
-        '  - name: ovpn-cap-check',
+        '  - name: core-cap-check',
         '    type: openvpn',
         '    server: 192.0.2.1',
         '    port: 1194',
         '    proto: tcp',
-        '    ca: ""',
-        '    cert: ""',
-        '    key: ""',
+        '    cipher: AES-128-CBC',
+        '    auth: SHA1',
+        '    ca: |',
+        indent(certPem),
+        '    cert: |',
+        indent(certPem),
+        '    key: |',
+        indent(keyPem),
         'proxy-groups:',
         '  - name: Proxy',
         '    type: select',
-        '    proxies: [ovpn-cap-check]',
+        '    proxies: [core-cap-check]',
         'rules:',
         '  - MATCH,Proxy',
         '',
@@ -301,20 +406,13 @@ function verifyMihomoOpenVpnCapability(
       })
       return { ok: true, version: versionOut }
     } catch (err) {
-      const combined = `${String(err?.stdout || '')}\n${String(err?.stderr || '')}\n${String(err?.message || '')}`
-      if (/unsupport(?:ed)? proxy type|unknown proxy type/i.test(combined)) {
-        const outErr = new Error(
-          `所选内核不支持 OpenVPN 代理能力（${mihomoBin}）。请改用支持 OpenVPN 的 Mihomo Meta v1.19+ 内核或通过 --mihomo / MIHOMO_BIN 指定（当前未修改系统代理或用户订阅）。`,
-        )
-        outErr.code = 'MIHOMO_OPENVPN_UNSUPPORTED'
-        throw outErr
-      }
-      // OpenVPN-capable Mihomo enters the OpenVPN parser and validates inline <ca> block
-      if (/openvpn/i.test(combined) && /<ca>|ca|cert|key|config/i.test(combined)) {
-        return { ok: true, version: versionOut }
-      }
+      const detail = String(
+        err?.stderr || err?.stdout || err?.message || err,
+      )
+        .trim()
+        .slice(0, 300)
       const outErr = new Error(
-        `无法确认内核 OpenVPN 能力（${mihomoBin}）：${combined.trim().slice(0, 300)}。请检查内核版本或通过 --mihomo / MIHOMO_BIN 指定支持 OpenVPN 的 Mihomo Meta 内核（当前未修改系统代理或用户订阅）。`,
+        `所选内核未通过 OpenVPN 能力校验（${mihomoBin}）：${detail}。请改用支持 OpenVPN 的 Mihomo Meta v1.19+ 内核或通过 --mihomo / MIHOMO_BIN 指定（当前未修改系统代理或用户订阅）。`,
       )
       outErr.code = 'MIHOMO_OPENVPN_UNSUPPORTED'
       throw outErr
@@ -324,16 +422,19 @@ function verifyMihomoOpenVpnCapability(
   }
 }
 
-function parseArgs(argv) {
+function parseArgs(argv, env = process.env) {
   const rootDir = STANDALONE_ROOT
+  const envProvided = Object.prototype.hasOwnProperty.call(env || {}, 'MIHOMO_BIN')
   const opts = {
     stateDir: path.join(rootDir, 'state'),
     clashDir: DEFAULT_CLASH_VERGE_DIR,
-    archiveDir: process.env.ARCHIVE_STATE_DIR || DEFAULT_ARCHIVE_STATE_DIR,
+    archiveDir: (env && env.ARCHIVE_STATE_DIR) || DEFAULT_ARCHIVE_STATE_DIR,
     mihomoCli: '',
-    mihomoEnv: process.env.MIHOMO_BIN || '',
+    mihomoCliProvided: false,
+    mihomoEnv: envProvided ? String(env.MIHOMO_BIN ?? '') : '',
+    mihomoEnvProvided: envProvided,
     mihomo: '',
-    distDir: process.env.UI_DIST_DIR || DEFAULT_DIST_DIR,
+    distDir: (env && env.UI_DIST_DIR) || DEFAULT_DIST_DIR,
     reimport: false,
     noWindow: false,
     noSysProxy: false,
@@ -348,9 +449,17 @@ function parseArgs(argv) {
     else if (argv[i] === '--clash-dir' && argv[i + 1]) opts.clashDir = argv[++i]
     else if (argv[i] === '--archive-dir' && argv[i + 1])
       opts.archiveDir = argv[++i]
-    else if (argv[i] === '--mihomo' && argv[i + 1]) opts.mihomoCli = argv[++i]
-    else if (argv[i].startsWith('--mihomo='))
+    else if (argv[i] === '--mihomo') {
+      opts.mihomoCliProvided = true
+      if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) {
+        opts.mihomoCli = argv[++i]
+      } else {
+        opts.mihomoCli = ''
+      }
+    } else if (argv[i].startsWith('--mihomo=')) {
+      opts.mihomoCliProvided = true
       opts.mihomoCli = argv[i].slice('--mihomo='.length)
+    }
   }
   return opts
 }
@@ -648,7 +757,9 @@ async function runDualHopProbeProcess({
       }
       stage = 'query_ip'
       const results = await Promise.all(
-        ports.map((p) => queryIpFn(p, authHeader)),
+        ports.map((p, idx) =>
+          queryIpFn(p, authHeader, `probe:${idx}:${p}`),
+        ),
       )
       stage = 'ok'
       return isCancelled() || timedOut ? [] : results
@@ -726,39 +837,26 @@ async function runDualHopProbeProcess({
   }
 }
 
-async function queryPublicIpThroughProbe(proxyPort, authHeader) {
-  // Primary: ip-api.com (free JSON endpoint uses HTTP).
+const probeIpApiRateLimiter = createServiceRateLimiter()
+
+async function queryPublicIpThroughProbe(
+  proxyPort,
+  authHeader,
+  scopeKey = 'probe',
+) {
   try {
-    const text = await httpGetViaProxy({
-      host: 'ip-api.com',
-      reqPath: '/json/?fields=status,query',
-      proxyPort,
-      authHeader,
-      timeout: 8000,
-      maxBytes: 32768,
+    const ip = await readPublicIpWithDeps(proxyPort, undefined, {
+      httpGetWithMetaFn: (opts) =>
+        httpGetViaProxyWithMeta({ ...opts, authHeader, timeout: 8000 }),
+      httpsDownloadFn: (opts) =>
+        httpsDownloadViaProxy({ ...opts, authHeader, timeout: 8000 }),
+      rateLimiter: probeIpApiRateLimiter,
+      scopeKey,
     })
-    const parsed = JSON.parse(String(text || '').trim())
-    const ip =
-      parsed?.status === 'success' && typeof parsed?.query === 'string'
-        ? parsed.query.trim()
-        : ''
-    if (net.isIP(ip)) return ip
-  } catch {}
-  // Fallback: IPPure (HTTPS) when ip-api.com is rate-limited or unreachable on some exits.
-  try {
-    const text = await httpsDownloadViaProxy({
-      host: 'my.ippure.com',
-      reqPath: '/v1/info',
-      proxyPort,
-      authHeader,
-      timeout: 8000,
-      maxBytes: 65536,
-    })
-    const parsed = JSON.parse(String(text || '').trim())
-    const ip = typeof parsed?.ip === 'string' ? parsed.ip.trim() : ''
-    if (net.isIP(ip)) return ip
-  } catch {}
-  return ''
+    return typeof ip === 'string' && net.isIP(ip) ? ip : ''
+  } catch {
+    return ''
+  }
 }
 
 const ARCHIVE_REPORT_RE = /^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_[a-f0-9]{6}$/
@@ -1256,9 +1354,17 @@ function buildDesktopClientScript(csrfToken, sessionHeaderName) {
 
 async function startDesktopClient(options = {}) {
   const opts = { ...parseArgs([]), ...options }
+  const explicitFromOptions = Object.prototype.hasOwnProperty.call(
+    options || {},
+    'mihomo',
+  )
+  const cliProvided = explicitFromOptions || Boolean(opts.mihomoCliProvided)
+  const cliPath = explicitFromOptions ? options.mihomo : opts.mihomoCli
   const resolvedCore = resolveMihomoBinary({
-    cliPath: opts.mihomo || opts.mihomoCli || '',
-    envPath: opts.mihomo || opts.mihomoCli ? '' : opts.mihomoEnv || '',
+    cliPath,
+    cliProvided,
+    envPath: cliProvided ? '' : opts.mihomoEnv,
+    envProvided: cliProvided ? false : Boolean(opts.mihomoEnvProvided),
     standaloneRoot: STANDALONE_ROOT,
     legacyPaths: [LEGACY_MIHOMO_BIN],
   })
