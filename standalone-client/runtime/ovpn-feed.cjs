@@ -339,6 +339,7 @@ async function probeEndpointViaProxy({
     let rawSocket = null
     let tlsSocket = null
     let timer = null
+    let receivedOvpnBytes = 0
     const cleanup = () => {
       if (timer) clearTimeout(timer)
       if (signal && onAbort) signal.removeEventListener('abort', onAbort)
@@ -373,7 +374,8 @@ async function probeEndpointViaProxy({
         finish({
           status: 'unknown',
           reachable: false,
-          reason: 'timeout',
+          reason:
+            receivedOvpnBytes > 0 ? 'ovpn_incomplete_timeout' : 'timeout',
           ms: Math.max(1, Date.now() - startedAt),
         }),
       Math.max(400, Number(timeout) || 4500),
@@ -426,11 +428,16 @@ async function probeEndpointViaProxy({
         return
       }
 
-      // Default: OpenVPN TCP P_CONTROL_HARD_RESET_CLIENT_V2 handshake probe
+      // Default: OpenVPN TCP P_CONTROL_HARD_RESET_CLIENT_V2 handshake probe.
+      // Wait for the full declared TCP frame (2-byte length prefix + pktLen payload)
+      // before classifying the endpoint as reachable; truncated prefix + close is
+      // rejected, and partial prefix + timeout remains unknown (never false reachable).
       let received = Buffer.alloc(0)
+      let expectedFrameLen = 0
       sock.on('data', (chunk) => {
         received = Buffer.concat([received, chunk])
-        if (received.length >= 3) {
+        receivedOvpnBytes = received.length
+        if (received.length >= 3 && expectedFrameLen === 0) {
           const pktLen = received.readUInt16BE(0)
           const opcode = received[2] >> 3
           if (
@@ -438,26 +445,40 @@ async function probeEndpointViaProxy({
             pktLen <= 1500 &&
             (opcode === 8 || opcode === 2 || opcode === 4)
           ) {
-            finish({
-              status: 'reachable',
-              reachable: true,
-              opcode,
-              ms: Math.max(1, Date.now() - startedAt),
-            })
+            expectedFrameLen = 2 + pktLen
           } else {
             finish({
               status: 'rejected',
               reachable: false,
               reason: 'non_ovpn_reply',
             })
+            return
           }
+        }
+        if (expectedFrameLen > 0 && received.length >= expectedFrameLen) {
+          const opcode = received[2] >> 3
+          finish({
+            status: 'reachable',
+            reachable: true,
+            opcode,
+            frameLen: expectedFrameLen,
+            ms: Math.max(1, Date.now() - startedAt),
+          })
         }
       })
       sock.on('end', () => {
-        finish({ status: 'rejected', reachable: false, reason: 'eof' })
+        finish({
+          status: 'rejected',
+          reachable: false,
+          reason: received.length > 0 ? 'ovpn_truncated_frame' : 'eof',
+        })
       })
       sock.on('close', () => {
-        finish({ status: 'rejected', reachable: false, reason: 'closed' })
+        finish({
+          status: 'rejected',
+          reachable: false,
+          reason: received.length > 0 ? 'ovpn_truncated_frame' : 'closed',
+        })
       })
       sock.on('error', (err) => {
         finish({

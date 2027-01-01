@@ -3733,8 +3733,300 @@ async function testBatchF1GeoCacheRateLimitAndStableIdentity() {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 
+  // 6. Independent desktop-client dual-hop probe cross-call rate-limit scope (Round 37):
+  //    Verify through ACTUAL runDualHopProbeProcess + queryPublicIpThroughProbeDetailed
+  //    that rotating ephemeral local listener ports on the same real path shares ONE
+  //    backoff window (1 ip-api call / 6 live IPPure distinct IPs), while front vs exit
+  //    and distinct paths remain isolated, window expiry recovers, and fallback failure
+  //    preserves service-error evidence.
+  {
+    const net = require('node:net')
+    const {
+      runDualHopProbeProcess,
+      buildProbeScopeKeys,
+      queryPublicIpThroughProbeDetailed,
+    } = require('./runtime/desktop-client.cjs')
+
+    const reservePort = () =>
+      new Promise((res, rej) => {
+        const s = net.createServer()
+        s.listen(0, '127.0.0.1', () => {
+          const p = s.address().port
+          s.close(() => res(p))
+        })
+        s.on('error', rej)
+      })
+
+    const mockChildScript = [
+      'const net = require("node:net");',
+      'let raw = "";',
+      'process.stdin.on("data", (c) => { raw += c.toString("utf8"); });',
+      'process.stdin.on("end", () => {',
+      '  const cfg = JSON.parse(raw);',
+      '  const srvs = (cfg.listeners || []).map((l) => {',
+      '    const s = net.createServer((sock) => { sock.on("error", () => {}); });',
+      '    s.listen(l.port, "127.0.0.1");',
+      '    return s;',
+      '  });',
+      '  process.on("SIGTERM", () => { for (const s of srvs) try { s.close(); } catch {} process.exit(0); });',
+      '});',
+    ].join('\n')
+
+    const makeProbeCfg = (ports, frontHost, exitHost, secretPwd) => ({
+      'allow-lan': false,
+      mode: 'rule',
+      authentication: [`probe:${secretPwd}`],
+      listeners: [
+        { name: 'input-0', type: 'mixed', listen: '127.0.0.1', port: ports[0], proxy: 'hop-0' },
+        { name: 'input-1', type: 'mixed', listen: '127.0.0.1', port: ports[1], proxy: 'hop-1' },
+      ],
+      proxies: [
+        { name: 'hop-0', type: 'trojan', server: frontHost, port: 443, password: secretPwd },
+        { name: 'hop-1', type: 'openvpn', server: exitHost, port: 1194, 'dialer-proxy': 'hop-0', ca: 'SECRET_CA' },
+      ],
+      rules: ['MATCH,REJECT'],
+    })
+
+    // Scope keys must be deterministic across ephemeral port changes, separate front vs exit,
+    // separate distinct paths, and contain zero secrets or port numbers.
+    const keysA1 = buildProbeScopeKeys(
+      makeProbeCfg([41001, 41002], 'front-a.example', '198.51.100.11', 'SUPER_SECRET_PWD'),
+      [41001, 41002],
+      ['Front-A', 'Exit-A'],
+    )
+    const keysA2 = buildProbeScopeKeys(
+      makeProbeCfg([49001, 49002], 'front-a.example', '198.51.100.11', 'ANOTHER_SECRET_PWD'),
+      [49001, 49002],
+      ['Front-A', 'Exit-A'],
+    )
+    const keysB = buildProbeScopeKeys(
+      makeProbeCfg([49003, 49004], 'front-b.example', '198.51.100.22', 'SUPER_SECRET_PWD'),
+      [49003, 49004],
+      ['Front-B', 'Exit-B'],
+    )
+    assert.deepEqual(keysA1, keysA2, 'same path with different ephemeral ports & passwords must keep identical scope keys')
+    assert.notEqual(keysA1[0], keysA1[1], 'front hop and full dual-hop exit must have distinct scopes')
+    assert.notEqual(keysA1[0], keysB[0], 'distinct front paths must have distinct scopes')
+    assert.notEqual(keysA1[1], keysB[1], 'distinct exit paths must have distinct scopes')
+    for (const k of [...keysA1, ...keysB]) {
+      assert.ok(!k.includes('SUPER_SECRET_PWD') && !k.includes('41001') && !k.includes('49001'))
+    }
+
+    let probeNow = 900_000_000
+    const probeLimiter = createServiceRateLimiter({ nowFn: () => probeNow })
+    const primaryHitsByScope = new Map()
+    const fallbackHitsByScope = new Map()
+    let ipSeq = 1
+    let forceFallbackTimeout = false
+    const lastDetailedErrors = []
+
+    const probeQueryFn = async (proxyPort, authHeader, scopeKey) => {
+      const detailed = await queryPublicIpThroughProbeDetailed(
+        proxyPort,
+        authHeader,
+        scopeKey,
+        {
+          rateLimiter: probeLimiter,
+          httpGetWithMetaFn: async () => {
+            primaryHitsByScope.set(scopeKey, (primaryHitsByScope.get(scopeKey) || 0) + 1)
+            const err = new Error('HTTP 429')
+            err.statusCode = 429
+            err.retryAfterSec = 25
+            throw err
+          },
+          httpsDownloadFn: async () => {
+            fallbackHitsByScope.set(scopeKey, (fallbackHitsByScope.get(scopeKey) || 0) + 1)
+            if (forceFallbackTimeout) {
+              throw new Error('Request timeout')
+            }
+            const nextIp = `203.0.113.${ipSeq++}`
+            return Buffer.from(JSON.stringify({ ip: nextIp }))
+          },
+        },
+      )
+      if (detailed.error) lastDetailedErrors.push({ scopeKey, error: detailed.error })
+      return detailed.ip
+    }
+
+    const probeTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-f1-probe-'))
+    try {
+      // Case 1: Same path A, 6 consecutive calls with 6 DIFFERENT pairs of ephemeral ports
+      const frontIps = []
+      const exitIps = []
+      const seenPorts = new Set()
+      for (let i = 0; i < 6; i++) {
+        const p0 = await reservePort()
+        const p1 = await reservePort()
+        seenPorts.add(`${p0}:${p1}`)
+        const runDir = fs.mkdtempSync(path.join(probeTmp, `run-${i}-`))
+        const cfg = makeProbeCfg([p0, p1], 'front-a.example', '198.51.100.11', `pwd-${i}`)
+        const runRes = await runDualHopProbeProcess({
+          binary: process.execPath,
+          args: ['-e', mockChildScript],
+          probeDir: runDir,
+          probeCfg: cfg,
+          ports: [p0, p1],
+          authHeader: 'Basic dGVzdDp0ZXN0',
+          queryIpFn: probeQueryFn,
+          timeoutMs: 8000,
+          portWaitMs: 4000,
+        })
+        assert.equal(runRes.ok, true)
+        assert.equal(runRes.results.length, 2)
+        frontIps.push(runRes.results[0])
+        exitIps.push(runRes.results[1])
+      }
+      const keyFrontA = keysA1[0]
+      const keyExitA = keysA1[1]
+      // Note: buildProbeScopeKeys inside runDualHopProbeProcess uses cfg without selectedNodes,
+      // so verify directly from actual map keys recorded by probeQueryFn!
+      assert.equal(primaryHitsByScope.size, 2, 'exactly 2 distinct scopes (front A + exit A)')
+      for (const [sk, hits] of primaryHitsByScope.entries()) {
+        assert.equal(hits, 1, `same path across 6 fresh ephemeral ports must call ip-api only once (${sk})`)
+        assert.equal(fallbackHitsByScope.get(sk), 6, `must call live IPPure 6 times (${sk})`)
+      }
+      assert.equal(new Set(frontIps).size, 6, 'front hop must get 6 distinct fresh IPs')
+      assert.equal(new Set(exitIps).size, 6, 'exit hop must get 6 distinct fresh IPs')
+      assert.ok(seenPorts.size >= 2, 'ephemeral local ports must vary across calls')
+      assert.ok(keyFrontA.startsWith('probe:front:') && keyExitA.startsWith('probe:exit:'))
+
+      // Case 2: Distinct path B during path A backoff window must NOT be suppressed
+      {
+        const p0 = await reservePort()
+        const p1 = await reservePort()
+        const runDir = fs.mkdtempSync(path.join(probeTmp, 'run-b-'))
+        const cfgB = makeProbeCfg([p0, p1], 'front-b.example', '198.51.100.22', 'pwd-b')
+        const resB = await runDualHopProbeProcess({
+          binary: process.execPath,
+          args: ['-e', mockChildScript],
+          probeDir: runDir,
+          probeCfg: cfgB,
+          ports: [p0, p1],
+          authHeader: 'Basic dGVzdDp0ZXN0',
+          queryIpFn: probeQueryFn,
+          timeoutMs: 8000,
+          portWaitMs: 4000,
+        })
+        assert.equal(resB.ok, true)
+        assert.equal(primaryHitsByScope.size, 4, 'path B front + exit must independently hit ip-api')
+      }
+
+      // Case 3: Fallback also fails during path A backoff window -> 0 ip-api calls & retains service-error evidence
+      {
+        forceFallbackTimeout = true
+        lastDetailedErrors.length = 0
+        const beforePrimaryTotal = [...primaryHitsByScope.values()].reduce((a, b) => a + b, 0)
+        const p0 = await reservePort()
+        const p1 = await reservePort()
+        const runDir = fs.mkdtempSync(path.join(probeTmp, 'run-fb-fail-'))
+        const cfgA = makeProbeCfg([p0, p1], 'front-a.example', '198.51.100.11', 'pwd-fail')
+        const resFail = await runDualHopProbeProcess({
+          binary: process.execPath,
+          args: ['-e', mockChildScript],
+          probeDir: runDir,
+          probeCfg: cfgA,
+          ports: [p0, p1],
+          authHeader: 'Basic dGVzdDp0ZXN0',
+          queryIpFn: probeQueryFn,
+          timeoutMs: 8000,
+          portWaitMs: 4000,
+        })
+        assert.equal(resFail.ok, true)
+        assert.deepEqual(resFail.results, ['', ''])
+        const afterPrimaryTotal = [...primaryHitsByScope.values()].reduce((a, b) => a + b, 0)
+        assert.equal(afterPrimaryTotal, beforePrimaryTotal, 'must NOT call ip-api while in backoff')
+        assert.equal(lastDetailedErrors.length, 2)
+        for (const item of lastDetailedErrors) {
+          assert.equal(item.error.primarySkippedRateLimit, true)
+          assert.equal(item.error.hadLookupServiceError, true)
+        }
+        forceFallbackTimeout = false
+      }
+
+      // Case 4: Window expiry (+25,001ms) recovers primary lookup on path A with a fresh port pair
+      {
+        probeNow += 25_001
+        const beforePrimaryTotal = [...primaryHitsByScope.values()].reduce((a, b) => a + b, 0)
+        const p0 = await reservePort()
+        const p1 = await reservePort()
+        const runDir = fs.mkdtempSync(path.join(probeTmp, 'run-recover-'))
+        const cfgA = makeProbeCfg([p0, p1], 'front-a.example', '198.51.100.11', 'pwd-recover')
+        const resRec = await runDualHopProbeProcess({
+          binary: process.execPath,
+          args: ['-e', mockChildScript],
+          probeDir: runDir,
+          probeCfg: cfgA,
+          ports: [p0, p1],
+          authHeader: 'Basic dGVzdDp0ZXN0',
+          queryIpFn: probeQueryFn,
+          timeoutMs: 8000,
+          portWaitMs: 4000,
+        })
+        assert.equal(resRec.ok, true)
+        const afterPrimaryTotal = [...primaryHitsByScope.values()].reduce((a, b) => a + b, 0)
+        assert.equal(afterPrimaryTotal, beforePrimaryTotal + 2, 'after window expiry both front A and exit A must resume ip-api lookup')
+      }
+    } finally {
+      fs.rmSync(probeTmp, { recursive: true, force: true })
+    }
+  }
+
   console.log(
-    '[PASS] Batch F1 (P2-06) bounded LRU/TTL geo cache, coalescing, 429/X-Rl backoff, fallback, and stable identity verified.',
+    '[PASS] Batch F1 (P2-06) bounded LRU/TTL geo cache, coalescing, 429/X-Rl backoff, probe cross-call scope, fallback, and stable identity verified.',
+  )
+}
+
+function resolveVerifyMihomoBin({
+  env = process.env,
+  repoRoot = REPO_ROOT,
+  includePortableFallback = true,
+  existsSync = fs.existsSync,
+} = {}) {
+  const envVal = env && typeof env.VERIFY_MIHOMO_BIN === 'string' ? env.VERIFY_MIHOMO_BIN.trim() : ''
+  if (envVal) {
+    const resolved = path.resolve(envVal)
+    assert.ok(
+      existsSync(resolved),
+      `VERIFY_MIHOMO_BIN points to missing binary: ${resolved}`,
+    )
+    return { path: resolved, source: 'env:VERIFY_MIHOMO_BIN' }
+  }
+
+  const candidates = [
+    {
+      path: path.join(repoRoot, 'src-tauri', 'sidecar', 'verge-mihomo-x86_64-pc-windows-msvc.exe'),
+      source: 'prebuild:sidecar-msvc',
+    },
+    {
+      path: path.join(repoRoot, 'src-tauri', 'sidecar', 'verge-mihomo.exe'),
+      source: 'prebuild:sidecar',
+    },
+    {
+      path: path.join(repoRoot, 'standalone-client', 'core', 'mihomo.exe'),
+      source: 'standalone:core',
+    },
+    {
+      path: path.join(repoRoot, 'standalone-client', 'core', 'verge-mihomo.exe'),
+      source: 'standalone:core-verge',
+    },
+  ]
+  if (includePortableFallback) {
+    candidates.push({
+      path: path.join(
+        repoRoot,
+        'standalone-client',
+        'native-test-build',
+        'ProxyManager-portable',
+        'verge-mihomo.exe',
+      ),
+      source: 'dev:portable-fallback',
+    })
+  }
+  for (const c of candidates) {
+    if (existsSync(c.path)) return c
+  }
+  assert.fail(
+    `Real Mihomo binary required for Stage 0 & F2 verification (set VERIFY_MIHOMO_BIN or run pnpm run prebuild). Checked: ${candidates.map((c) => c.path).join(' ; ')}`,
   )
 }
 
@@ -3742,17 +4034,50 @@ async function testStage0TcpPreProbeAndFrontGuard() {
   const http = require('node:http')
   const net = require('node:net')
   const { probeEndpointViaProxy } = require('./runtime/ovpn-feed.cjs')
-  const { preProbeScreeningCandidates } = require('./runtime/line-engine.cjs')
+  const { preProbeScreeningCandidates, createLineEngine } = require('./runtime/line-engine.cjs')
 
-  // 1. End-to-end test THROUGH REAL portable verge-mihomo.exe mixed-port + controllable local HTTP Entry-Front!
-  const portableMihomo = path.join(
-    REPO_ROOT,
-    'standalone-client',
-    'native-test-build',
-    'ProxyManager-portable',
-    'verge-mihomo.exe',
-  )
-  assert.ok(fs.existsSync(portableMihomo), 'Real portable verge-mihomo.exe required for Stage 0 mixed-port test')
+  // 0. Clean-checkout CI binary lookup contract:
+  //    When local ProxyManager-portable is absent and ONLY prebuilt sidecar exists,
+  //    Stage 0 & F2 must resolve and use the prebuilt sidecar; missing binary must fail fast.
+  const resolvedCore = resolveVerifyMihomoBin()
+  const cleanRepoTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-clean-ci-repo-'))
+  try {
+    const fakeSidecar = path.join(
+      cleanRepoTmp,
+      'src-tauri',
+      'sidecar',
+      'verge-mihomo-x86_64-pc-windows-msvc.exe',
+    )
+    fs.mkdirSync(path.dirname(fakeSidecar), { recursive: true })
+    fs.copyFileSync(resolvedCore.path, fakeSidecar)
+    const ciResolved = resolveVerifyMihomoBin({
+      env: {},
+      repoRoot: cleanRepoTmp,
+      includePortableFallback: false,
+    })
+    assert.equal(ciResolved.path, fakeSidecar)
+    assert.equal(ciResolved.source, 'prebuild:sidecar-msvc')
+
+    const emptyRepoTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-empty-ci-repo-'))
+    try {
+      assert.throws(() =>
+        resolveVerifyMihomoBin({
+          env: {},
+          repoRoot: emptyRepoTmp,
+          includePortableFallback: false,
+        }),
+      )
+    } finally {
+      fs.rmSync(emptyRepoTmp, { recursive: true, force: true })
+    }
+  } finally {
+    fs.rmSync(cleanRepoTmp, { recursive: true, force: true })
+  }
+
+  // 1. End-to-end test THROUGH REAL Mihomo mixed-port + controllable local HTTP Entry-Front
+  //    covering: full frame, 3x502 reject, 0B hang, fragmented full frame, truncated prefix+close,
+  //    and partial prefix+timeout (never false reachable!).
+  const realMihomoBin = resolvedCore.path
 
   const reservePort = () =>
     new Promise((res, rej) => {
@@ -3764,47 +4089,92 @@ async function testStage0TcpPreProbeAndFrontGuard() {
       s.on('error', rej)
     })
 
-  // Mock OpenVPN TCP server replying P_CONTROL_HARD_RESET_SERVER_V2 (opcode 8)
-  const ovpnServer = net.createServer((sock) => {
-    sock.on('error', () => {})
-    sock.once('data', (d) => {
-      if (d.length >= 3 && (d[2] >> 3) === 7) {
-        const reply = Buffer.alloc(16)
-        reply.writeUInt16BE(14, 0)
-        reply[2] = 0x40 // P_CONTROL_HARD_RESET_SERVER_V2
-        crypto.randomBytes(8).copy(reply, 3)
-        reply[11] = 0
-        reply.writeUInt32BE(0, 12)
-        sock.write(reply)
-      }
+  const makeValidOvpnReply = () => {
+    const reply = Buffer.alloc(16)
+    reply.writeUInt16BE(14, 0)
+    reply[2] = 0x40 // P_CONTROL_HARD_RESET_SERVER_V2
+    crypto.randomBytes(8).copy(reply, 3)
+    reply[11] = 0
+    reply.writeUInt32BE(0, 12)
+    return reply
+  }
+
+  // Mock OpenVPN TCP servers for full, fragmented, truncated+close, and partial+hang frames
+  const makeOvpnMockServer = (mode) =>
+    net.createServer((sock) => {
+      sock.on('error', () => {})
+      sock.once('data', (d) => {
+        if (d.length < 3 || (d[2] >> 3) !== 7) return
+        const full = makeValidOvpnReply()
+        if (mode === 'full') {
+          sock.write(full)
+        } else if (mode === 'fragmented') {
+          // Send 3-byte prefix, wait 140ms, send 6 bytes, wait 140ms, send final 7 bytes
+          sock.write(full.subarray(0, 3))
+          setTimeout(() => {
+            if (!sock.destroyed) sock.write(full.subarray(3, 9))
+          }, 140)
+          setTimeout(() => {
+            if (!sock.destroyed) sock.write(full.subarray(9, 16))
+          }, 280)
+        } else if (mode === 'truncated-close') {
+          // Only 3-byte prefix claiming 14-byte payload, then immediate close
+          sock.end(full.subarray(0, 3))
+        } else if (mode === 'partial-hang') {
+          // Only 3-byte prefix, keep socket open until client timeout
+          sock.write(full.subarray(0, 3))
+        }
+      })
     })
-  })
-  await new Promise((r) => ovpnServer.listen(0, '127.0.0.1', r))
-  const ovpnServerPort = ovpnServer.address().port
+
+  const ovpnFullSrv = makeOvpnMockServer('full')
+  const ovpnFragSrv = makeOvpnMockServer('fragmented')
+  const ovpnTruncSrv = makeOvpnMockServer('truncated-close')
+  const ovpnPartialHangSrv = makeOvpnMockServer('partial-hang')
+  await Promise.all([
+    new Promise((r) => ovpnFullSrv.listen(0, '127.0.0.1', r)),
+    new Promise((r) => ovpnFragSrv.listen(0, '127.0.0.1', r)),
+    new Promise((r) => ovpnTruncSrv.listen(0, '127.0.0.1', r)),
+    new Promise((r) => ovpnPartialHangSrv.listen(0, '127.0.0.1', r)),
+  ])
+  const ovpnPorts = {
+    full: ovpnFullSrv.address().port,
+    frag: ovpnFragSrv.address().port,
+    trunc: ovpnTruncSrv.address().port,
+    partialHang: ovpnPartialHangSrv.address().port,
+  }
 
   // Controllable upstream HTTP front proxy
   const frontSrv = http.createServer((_req, res) => {
     res.writeHead(405)
     res.end()
   })
+  const pipeTarget = (clientSock, targetPort) => {
+    const up = net.connect(targetPort, '127.0.0.1', () => {
+      clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      up.pipe(clientSock)
+      clientSock.pipe(up)
+    })
+    up.on('error', () => {
+      try { clientSock.destroy() } catch {}
+    })
+  }
   frontSrv.on('connect', (req, clientSock) => {
     clientSock.on('error', () => {})
     const p = Number(req.url.split(':')[1])
     if (p === 19101) {
-      // Allow -> real OpenVPN TCP target
-      const up = net.connect(ovpnServerPort, '127.0.0.1', () => {
-        clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-        up.pipe(clientSock)
-        clientSock.pipe(up)
-      })
-      up.on('error', () => {
-        try { clientSock.destroy() } catch {}
-      })
+      pipeTarget(clientSock, ovpnPorts.full)
     } else if (p >= 19102 && p <= 19104) {
       // Explicit 502 reject (3 separate candidates)
       clientSock.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n')
     } else if (p === 19105) {
       // Hang: accept TCP, never reply to CONNECT
+    } else if (p === 19106) {
+      pipeTarget(clientSock, ovpnPorts.frag)
+    } else if (p === 19107) {
+      pipeTarget(clientSock, ovpnPorts.trunc)
+    } else if (p === 19108) {
+      pipeTarget(clientSock, ovpnPorts.partialHang)
     }
   })
   await new Promise((r) => frontSrv.listen(0, '127.0.0.1', r))
@@ -3832,7 +4202,7 @@ async function testStage0TcpPreProbeAndFrontGuard() {
     ].join('\n'),
     'utf8',
   )
-  const mihomoProc = spawn(portableMihomo, ['-d', mihomoTmp, '-f', cfgPath], {
+  const mihomoProc = spawn(realMihomoBin, ['-d', mihomoTmp, '-f', cfgPath], {
     stdio: 'ignore',
     windowsHide: true,
   })
@@ -3856,6 +4226,40 @@ async function testStage0TcpPreProbeAndFrontGuard() {
     }
     assert.ok(ready, 'Real Mihomo mixed-port entry failed to start')
 
+    // Direct frame-completeness controls through real Mihomo mixed-port
+    const fragRes = await probeEndpointViaProxy({
+      host: '198.51.100.1',
+      port: 19106,
+      protocol: 'openvpn-tcp',
+      proxyPort: mixedPort,
+      timeout: 3000,
+    })
+    assert.equal(fragRes.status, 'reachable', 'fragmented full frame must succeed once all 16 bytes arrive')
+    assert.equal(fragRes.frameLen, 16)
+    assert.ok(fragRes.ms >= 220, `must wait for final fragment before declaring reachable (got ${fragRes.ms}ms)`)
+
+    const truncRes = await probeEndpointViaProxy({
+      host: '198.51.100.1',
+      port: 19107,
+      protocol: 'openvpn-tcp',
+      proxyPort: mixedPort,
+      timeout: 3000,
+    })
+    assert.equal(truncRes.status, 'rejected', '3-byte prefix followed by close must be rejected, NEVER reachable')
+    assert.equal(truncRes.reachable, false)
+    assert.equal(truncRes.reason, 'ovpn_truncated_frame')
+
+    const partialHangRes = await probeEndpointViaProxy({
+      host: '198.51.100.1',
+      port: 19108,
+      protocol: 'openvpn-tcp',
+      proxyPort: mixedPort,
+      timeout: 900,
+    })
+    assert.equal(partialHangRes.status, 'unknown', '3-byte prefix held open until timeout must be unknown, NEVER reachable')
+    assert.equal(partialHangRes.reachable, false)
+    assert.equal(partialHangRes.reason, 'ovpn_incomplete_timeout')
+
     const realNodes = [
       { name: 'OVPN TCP FAV', type: 'openvpn', proto: 'tcp', server: '198.51.100.1', port: 19102 },
       { name: 'OVPN TCP ALLOW', type: 'openvpn', proto: 'tcp', server: '198.51.100.1', port: 19101 },
@@ -3864,6 +4268,8 @@ async function testStage0TcpPreProbeAndFrontGuard() {
       { name: 'OVPN TCP REJ2', type: 'openvpn', proto: 'tcp', server: '198.51.100.1', port: 19103 },
       { name: 'OVPN TCP HANG', type: 'openvpn', proto: 'tcp', server: '198.51.100.1', port: 19105 },
       { name: 'OVPN TCP REJ3', type: 'openvpn', proto: 'tcp', server: '198.51.100.1', port: 19104 },
+      { name: 'OVPN TCP TRUNC', type: 'openvpn', proto: 'tcp', server: '198.51.100.1', port: 19107 },
+      { name: 'OVPN TCP PARTIAL', type: 'openvpn', proto: 'tcp', server: '198.51.100.1', port: 19108 },
     ]
     const realRes = await preProbeScreeningCandidates({
       nodes: realNodes,
@@ -3872,17 +4278,17 @@ async function testStage0TcpPreProbeAndFrontGuard() {
       concurrency: 6,
       timeoutMs: 4200,
     })
-    assert.equal(realRes.probedCount, 5)
-    assert.equal(realRes.reachableCount, 1, 'ONLY allow target with real OVPN reply may count as reachable')
-    assert.equal(realRes.unknownCount, 1, 'hanging target must be unknown (NOT reachable and NOT dropped)')
-    assert.equal(realRes.dropped.length, 3, 'all 3 explicit 502 rejects must be dropped (0/3 false reachable!)')
+    assert.equal(realRes.probedCount, 7)
+    assert.equal(realRes.reachableCount, 1, 'ONLY allow target with complete 16-byte OVPN reply may count as reachable')
+    assert.equal(realRes.unknownCount, 2, '0B hang + partial-prefix hang must be unknown (NOT reachable and NOT dropped)')
+    assert.equal(realRes.dropped.length, 4, 'all 3 explicit 502 rejects + truncated frame must be dropped')
     assert.deepEqual(
       realRes.dropped.map((n) => n.name),
-      ['OVPN TCP REJ1', 'OVPN TCP REJ2', 'OVPN TCP REJ3'],
+      ['OVPN TCP REJ1', 'OVPN TCP REJ2', 'OVPN TCP REJ3', 'OVPN TCP TRUNC'],
     )
     assert.deepEqual(
       realRes.survivors.map((n) => n.name),
-      ['OVPN TCP FAV', 'OVPN TCP ALLOW', 'OVPN UDP PASS', 'OVPN TCP HANG'],
+      ['OVPN TCP FAV', 'OVPN TCP ALLOW', 'OVPN UDP PASS', 'OVPN TCP HANG', 'OVPN TCP PARTIAL'],
     )
 
     // Abort mid-flight on hanging target resolves promptly as aborted
@@ -3901,7 +4307,10 @@ async function testStage0TcpPreProbeAndFrontGuard() {
     try { mihomoProc.kill() } catch {}
     await new Promise((r) => setTimeout(r, 250))
     frontSrv.close()
-    ovpnServer.close()
+    ovpnFullSrv.close()
+    ovpnFragSrv.close()
+    ovpnTruncSrv.close()
+    ovpnPartialHangSrv.close()
     fs.rmSync(mihomoTmp, { recursive: true, force: true })
   }
 
@@ -3930,8 +4339,58 @@ async function testStage0TcpPreProbeAndFrontGuard() {
     'frontDegraded fallback must preserve exact original input order',
   )
 
+  // 3. Restart restoration of preProbe* counts in line-engine screenState
+  const { pathToFileURL } = require('node:url')
+  const qualityLib = await import(
+    pathToFileURL(path.join(REPO_ROOT, 'src', 'services', 'quality-library.ts')).href
+  )
+  const composerLib = await import(
+    pathToFileURL(path.join(REPO_ROOT, 'src', 'services', 'profile-composer.ts')).href
+  )
+  const restartTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-stage0-restart-'))
+  try {
+    fs.writeFileSync(
+      path.join(restartTmp, 'last-screen.json'),
+      JSON.stringify({
+        version: 3,
+        status: 'no_candidates',
+        lastAt: Date.now() - 5000,
+        total: 0,
+        preProbeTotal: 8,
+        preProbeDropped: 8,
+        preProbeUnknown: 0,
+        preProbeFrontDegraded: false,
+        passed: 0,
+        pruned: 0,
+        published: 0,
+        lastPassedHistoryState: 'none',
+      }),
+      'utf8',
+    )
+    const eng = createLineEngine({
+      engineDir: restartTmp,
+      mihomoBin: realMihomoBin,
+      qualityLib,
+      composerLib,
+      getActiveConfig: () => ({ proxies: [], 'proxy-groups': [], rules: [] }),
+      onPublishExits: async () => ({ published: 0 }),
+    })
+    try {
+      const st = eng.getStatus()
+      assert.equal(st.screen.lastStatus, 'no_candidates')
+      assert.equal(st.screen.preProbeTotal, 8)
+      assert.equal(st.screen.preProbeDropped, 8)
+      assert.equal(st.screen.preProbeUnknown, 0)
+      assert.equal(st.screen.preProbeFrontDegraded, false)
+    } finally {
+      await eng.dispose()
+    }
+  } finally {
+    fs.rmSync(restartTmp, { recursive: true, force: true })
+  }
+
   console.log(
-    '[PASS] Stage 0 protocol-verified probe through REAL Mihomo mixed-port (allow/3x502 reject/hang unknown/abort/front-degraded order) verified.',
+    `[PASS] Stage 0 protocol-verified full-frame probe through REAL Mihomo (${resolvedCore.source}) + CI clean-checkout + restart preProbe restore verified.`,
   )
 }
 
@@ -3940,7 +4399,18 @@ async function testBatchF2CoreDiscoveryAndOpenVpnCapability() {
     parseArgs,
     resolveMihomoBinary,
     verifyMihomoOpenVpnCapability,
+    startDesktopClient,
   } = require('./runtime/desktop-client.cjs')
+
+  // 0. parseArgs MUST NOT create placeholder own property `mihomo` (Round 36 regression guard!)
+  const parsedDefault = parseArgs([], {})
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(parsedDefault, 'mihomo'),
+    false,
+    'parseArgs must not emit placeholder own property mihomo',
+  )
+  assert.equal(parsedDefault.mihomoCliProvided, false)
+  assert.equal(parsedDefault.mihomoEnvProvided, false)
 
   // 1. CLI parsing supports `--mihomo <path>` and `--mihomo=<path>` including spaces,
   //    AND marks explicit presence even when value is missing/empty/whitespace!
@@ -4110,21 +4580,232 @@ async function testBatchF2CoreDiscoveryAndOpenVpnCapability() {
       )
     }
   }
-  const portableMihomo = path.join(
-    REPO_ROOT,
-    'standalone-client',
-    'native-test-build',
-    'ProxyManager-portable',
-    'verge-mihomo.exe',
-  )
-  if (fs.existsSync(portableMihomo)) {
-    const cap = verifyMihomoOpenVpnCapability(portableMihomo)
-    assert.equal(cap.ok, true)
-    assert.ok(cap.version.length > 0)
+
+  // 7. End-to-end REAL main-entry test via startDesktopClient(parseArgs(argv, env))!
+  //    Uses the shared CI/dev Mihomo binary (works on clean CI checkout with zero portable dir!)
+  const resolvedCore = resolveVerifyMihomoBin()
+  const cap = verifyMihomoOpenVpnCapability(resolvedCore.path)
+  assert.equal(cap.ok, true)
+  assert.ok(cap.version.length > 0)
+
+  const entryTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-f2-main-entry-'))
+  try {
+    const tmpStandaloneRoot = path.join(entryTmp, 'standalone-with-core')
+    const bundledCore = path.join(tmpStandaloneRoot, 'core', 'mihomo.exe')
+    fs.mkdirSync(path.dirname(bundledCore), { recursive: true })
+    fs.copyFileSync(resolvedCore.path, bundledCore)
+
+    const emptyStandaloneRoot = path.join(entryTmp, 'standalone-empty')
+    fs.mkdirSync(emptyStandaloneRoot, { recursive: true })
+
+    const tmpDistDir = path.join(entryTmp, 'dist')
+    fs.mkdirSync(tmpDistDir, { recursive: true })
+    fs.writeFileSync(path.join(tmpDistDir, 'index.html'), '<!doctype html><html></html>', 'utf8')
+
+    const tmpClashDir = path.join(entryTmp, 'clash-verge')
+    const tmpClashProfilesDir = path.join(tmpClashDir, 'profiles')
+    fs.mkdirSync(tmpClashProfilesDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(tmpClashProfilesDir, 'p1.yaml'),
+      [
+        'proxies:',
+        '  - { name: JP-01, type: http, server: 127.0.0.1, port: 18080 }',
+        'proxy-groups:',
+        '  - { name: Proxy, type: select, proxies: [JP-01, DIRECT] }',
+        'rules:',
+        '  - MATCH,Proxy',
+      ].join('\n'),
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(tmpClashDir, 'profiles.yaml'),
+      [
+        'current: p1',
+        'items:',
+        '  - uid: p1',
+        '    type: local',
+        '    name: TestSub',
+        '    file: p1.yaml',
+      ].join('\n'),
+      'utf8',
+    )
+
+    const tmpArchiveDir = path.join(entryTmp, 'archive')
+    fs.mkdirSync(tmpArchiveDir, { recursive: true })
+
+    // Positive matrix (6 real main-entry invocations: default, --reimport, --mihomo space,
+    // --mihomo=eq, MIHOMO_BIN env, programmatic options.mihomo)
+    const positiveCases = [
+      {
+        label: 'default',
+        argv: [],
+        env: { UI_DIST_DIR: tmpDistDir },
+        extra: { standaloneRoot: tmpStandaloneRoot, legacyPaths: [] },
+        expectedSource: 'bundled',
+        expectedPath: path.resolve(bundledCore),
+      },
+      {
+        label: 'reimport',
+        argv: ['--reimport'],
+        env: { UI_DIST_DIR: tmpDistDir },
+        extra: { standaloneRoot: tmpStandaloneRoot, legacyPaths: [] },
+        expectedSource: 'bundled',
+        expectedPath: path.resolve(bundledCore),
+      },
+      {
+        label: 'cli-space',
+        argv: ['--mihomo', resolvedCore.path],
+        env: { UI_DIST_DIR: tmpDistDir },
+        extra: { standaloneRoot: emptyStandaloneRoot, legacyPaths: [] },
+        expectedSource: 'cli',
+        expectedPath: path.resolve(resolvedCore.path),
+      },
+      {
+        label: 'cli-equals',
+        argv: [`--mihomo=${resolvedCore.path}`],
+        env: { UI_DIST_DIR: tmpDistDir },
+        extra: { standaloneRoot: emptyStandaloneRoot, legacyPaths: [] },
+        expectedSource: 'cli',
+        expectedPath: path.resolve(resolvedCore.path),
+      },
+      {
+        label: 'env-only',
+        argv: [],
+        env: { UI_DIST_DIR: tmpDistDir, MIHOMO_BIN: resolvedCore.path },
+        extra: { standaloneRoot: emptyStandaloneRoot, legacyPaths: [] },
+        expectedSource: 'env',
+        expectedPath: path.resolve(resolvedCore.path),
+      },
+      {
+        label: 'programmatic-mihomo',
+        argv: [],
+        env: { UI_DIST_DIR: tmpDistDir },
+        extra: {
+          mihomo: resolvedCore.path,
+          standaloneRoot: emptyStandaloneRoot,
+          legacyPaths: [],
+        },
+        expectedSource: 'cli',
+        expectedPath: path.resolve(resolvedCore.path),
+      },
+    ]
+
+    for (const tc of positiveCases) {
+      const stateDir = path.join(entryTmp, `state-pos-${tc.label}`)
+      const parsed = parseArgs(
+        [
+          ...tc.argv,
+          '--no-window',
+          '--no-sysproxy',
+          '--state',
+          stateDir,
+          '--clash-dir',
+          tmpClashDir,
+          '--archive-dir',
+          tmpArchiveDir,
+        ],
+        tc.env,
+      )
+      const app = await startDesktopClient({ ...parsed, ...tc.extra })
+      try {
+        assert.equal(app.mihomoSource, tc.expectedSource, `positive case ${tc.label} source`)
+        assert.equal(app.mihomoPath, tc.expectedPath, `positive case ${tc.label} path`)
+        assert.ok(app.mihomoVersion && app.mihomoVersion !== 'unknown', `positive case ${tc.label} version`)
+      } finally {
+        await app.shutdown()
+      }
+    }
+
+    // Negative matrix through the SAME startDesktopClient(parseArgs(argv, env)) entry:
+    // Every failure MUST happen BEFORE stateDir creation, subscription import, or proxy setup!
+    // Use process.execPath (real Windows .exe): `-v` exits 0, `-t` exits non-zero -> MIHOMO_OPENVPN_UNSUPPORTED.
+    const realNonOpenVpnExe = process.execPath
+
+    const negativeCases = [
+      {
+        label: 'cli-bare',
+        argv: ['--mihomo'],
+        env: { UI_DIST_DIR: tmpDistDir, MIHOMO_BIN: resolvedCore.path },
+        extra: { standaloneRoot: tmpStandaloneRoot, legacyPaths: [] },
+        expectedCode: 'MIHOMO_EXPLICIT_INVALID',
+      },
+      {
+        label: 'cli-empty-eq',
+        argv: ['--mihomo='],
+        env: { UI_DIST_DIR: tmpDistDir, MIHOMO_BIN: resolvedCore.path },
+        extra: { standaloneRoot: tmpStandaloneRoot, legacyPaths: [] },
+        expectedCode: 'MIHOMO_EXPLICIT_INVALID',
+      },
+      {
+        label: 'cli-whitespace',
+        argv: ['--mihomo', '   '],
+        env: { UI_DIST_DIR: tmpDistDir, MIHOMO_BIN: resolvedCore.path },
+        extra: { standaloneRoot: tmpStandaloneRoot, legacyPaths: [] },
+        expectedCode: 'MIHOMO_EXPLICIT_INVALID',
+      },
+      {
+        label: 'env-empty',
+        argv: [],
+        env: { UI_DIST_DIR: tmpDistDir, MIHOMO_BIN: '' },
+        extra: { standaloneRoot: tmpStandaloneRoot, legacyPaths: [] },
+        expectedCode: 'MIHOMO_ENV_INVALID',
+      },
+      {
+        label: 'cli-missing-file',
+        argv: ['--mihomo', path.join(entryTmp, 'no-such-core.exe')],
+        env: { UI_DIST_DIR: tmpDistDir, MIHOMO_BIN: resolvedCore.path },
+        extra: { standaloneRoot: tmpStandaloneRoot, legacyPaths: [] },
+        expectedCode: 'MIHOMO_EXPLICIT_NOT_FOUND',
+      },
+      {
+        label: 'cli-nonzero-capability',
+        argv: ['--mihomo', realNonOpenVpnExe],
+        env: { UI_DIST_DIR: tmpDistDir },
+        extra: { standaloneRoot: tmpStandaloneRoot, legacyPaths: [] },
+        expectedCode: 'MIHOMO_OPENVPN_UNSUPPORTED',
+      },
+      {
+        label: 'programmatic-empty',
+        argv: [],
+        env: { UI_DIST_DIR: tmpDistDir, MIHOMO_BIN: resolvedCore.path },
+        extra: { mihomo: '', standaloneRoot: tmpStandaloneRoot, legacyPaths: [] },
+        expectedCode: 'MIHOMO_EXPLICIT_INVALID',
+      },
+    ]
+
+    for (const nc of negativeCases) {
+      const negStateDir = path.join(entryTmp, `state-neg-${nc.label}`)
+      const parsed = parseArgs(
+        [
+          ...nc.argv,
+          '--no-window',
+          '--no-sysproxy',
+          '--state',
+          negStateDir,
+          '--clash-dir',
+          tmpClashDir,
+          '--archive-dir',
+          tmpArchiveDir,
+        ],
+        nc.env,
+      )
+      await assert.rejects(
+        () => startDesktopClient({ ...parsed, ...nc.extra }),
+        (err) => err && err.code === nc.expectedCode,
+        `negative case ${nc.label} must fail with ${nc.expectedCode}`,
+      )
+      assert.equal(
+        fs.existsSync(negStateDir),
+        false,
+        `negative case ${nc.label} must abort BEFORE creating stateDir / importing subscriptions / touching proxy`,
+      )
+    }
+  } finally {
+    fs.rmSync(entryTmp, { recursive: true, force: true })
   }
 
   console.log(
-    '[PASS] Batch F2 (P2-09) strict empty-arg/env fail-fast, path-independent exit-0 OpenVPN capability check, and real Mihomo verification passed.',
+    `[PASS] Batch F2 (P2-09) real startDesktopClient(parseArgs) 6-positive/7-negative matrix, path-independent exit-0 OpenVPN check, and real Mihomo (${resolvedCore.source}) verified.`,
   )
 }
 

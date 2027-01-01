@@ -2661,6 +2661,18 @@ function createLineEngine({
     totalTested: initLastFailedOrCancelled
       ? Number(savedLastScreenInit?.total || 0)
       : Number(savedLastScreenInit?.total || 0),
+    preProbeTotal: initLastFailedOrCancelled
+      ? 0
+      : Number(savedLastScreenInit?.preProbeTotal || 0),
+    preProbeDropped: initLastFailedOrCancelled
+      ? 0
+      : Number(savedLastScreenInit?.preProbeDropped || 0),
+    preProbeUnknown: initLastFailedOrCancelled
+      ? 0
+      : Number(savedLastScreenInit?.preProbeUnknown || 0),
+    preProbeFrontDegraded: initLastFailedOrCancelled
+      ? false
+      : Boolean(savedLastScreenInit?.preProbeFrontDegraded),
     passed: initLastFailedOrCancelled
       ? 0
       : Number(savedLastScreenInit?.passed || 0),

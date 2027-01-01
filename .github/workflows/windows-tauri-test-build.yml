@@ -54,6 +54,8 @@ jobs:
         run: pnpm run arch:check
 
       - name: Prebuild Windows Sidecar & Resources
+        env:
+          VERIFY_MIHOMO_BIN: ${{ github.workspace }}\src-tauri\sidecar\verge-mihomo-x86_64-pc-windows-msvc.exe
         run: |
           pnpm run prebuild x86_64-pc-windows-msvc
           node scripts/prepare-line-engine-bundle.mjs

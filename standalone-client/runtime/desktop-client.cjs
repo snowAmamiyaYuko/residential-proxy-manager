@@ -433,7 +433,6 @@ function parseArgs(argv, env = process.env) {
     mihomoCliProvided: false,
     mihomoEnv: envProvided ? String(env.MIHOMO_BIN ?? '') : '',
     mihomoEnvProvided: envProvided,
-    mihomo: '',
     distDir: (env && env.UI_DIST_DIR) || DEFAULT_DIST_DIR,
     reimport: false,
     noWindow: false,
@@ -655,12 +654,111 @@ function sweepOwnedStaleCandidateFiles(coreHomeDir, writeLog) {
   return removed
 }
 
+/**
+ * Derive stable, non-sensitive rate-limit scope keys for each hop in a dual-hop
+ * probe so repeated probes of the same real path share a backoff window even
+ * when each invocation allocates fresh ephemeral local listener ports, while
+ * front hop vs full dual-hop exit (and distinct paths) stay isolated.
+ */
+function buildNonSensitiveProxyDescriptor(proxyObj, fallbackName = '') {
+  if (!proxyObj || typeof proxyObj !== 'object') {
+    return { name: String(fallbackName || '').trim() }
+  }
+  const type = String(proxyObj.type || '').trim().toLowerCase()
+  const server = String(proxyObj.server || '').trim().toLowerCase()
+  const port = Number(proxyObj.port || 0) || 0
+  const sni = String(
+    proxyObj.servername || proxyObj.sni || proxyObj.host || '',
+  )
+    .trim()
+    .toLowerCase()
+  const network = String(proxyObj.network || proxyObj.proto || '')
+    .trim()
+    .toLowerCase()
+  return {
+    name: String(proxyObj.name || fallbackName || '').trim(),
+    type,
+    server,
+    port,
+    ...(sni ? { sni } : {}),
+    ...(network ? { network } : {}),
+  }
+}
+
+function buildProbeScopeKeys(probeCfg, ports = [], selectedNodes = []) {
+  const cfg =
+    probeCfg && typeof probeCfg === 'object'
+      ? probeCfg
+      : typeof probeCfg === 'string'
+        ? (() => {
+            try {
+              return JSON.parse(probeCfg)
+            } catch {
+              return {}
+            }
+          })()
+        : {}
+  const proxies = Array.isArray(cfg.proxies) ? cfg.proxies : []
+  const byName = new Map(
+    proxies
+      .filter((p) => p && typeof p.name === 'string')
+      .map((p) => [p.name, p]),
+  )
+  const listeners = Array.isArray(cfg.listeners) ? cfg.listeners : []
+  const count = Math.max(
+    Array.isArray(ports) ? ports.length : 0,
+    listeners.length,
+  )
+  const keys = []
+  for (let idx = 0; idx < count; idx++) {
+    const listener = listeners[idx]
+    const targetName =
+      (listener && typeof listener.proxy === 'string' && listener.proxy) ||
+      (Array.isArray(selectedNodes) && selectedNodes[idx]) ||
+      `hop-${idx}`
+    const chain = []
+    const visited = new Set()
+    let cursor = targetName
+    while (cursor && !visited.has(cursor) && chain.length < 4) {
+      visited.add(cursor)
+      const pObj = byName.get(cursor)
+      if (pObj) {
+        // Use stable endpoint fields; drop synthetic hop-0/hop-1 alias if we have server:port
+        const desc = buildNonSensitiveProxyDescriptor(pObj, cursor)
+        if (/^hop-\d+$/.test(desc.name) && desc.server) {
+          const origName =
+            Array.isArray(selectedNodes) &&
+            selectedNodes[Number(desc.name.slice(4))]
+          desc.name = origName ? String(origName).trim() : ''
+        }
+        chain.unshift(desc)
+        cursor =
+          typeof pObj['dialer-proxy'] === 'string'
+            ? pObj['dialer-proxy'].trim()
+            : ''
+      } else {
+        chain.unshift({ name: String(cursor).trim() })
+        break
+      }
+    }
+    const role = chain.length > 1 || idx > 0 ? 'exit' : 'front'
+    const digest = crypto
+      .createHash('sha256')
+      .update(JSON.stringify(chain))
+      .digest('hex')
+      .slice(0, 16)
+    keys.push(`probe:${role}:${digest}`)
+  }
+  return keys
+}
+
 async function runDualHopProbeProcess({
   binary,
   args = null,
   probeDir,
   probeCfg,
   ports = [],
+  scopeKeys = null,
   authHeader = '',
   secrets = [],
   isCancelled = () => false,
@@ -756,9 +854,13 @@ async function runDualHopProbeProcess({
         return []
       }
       stage = 'query_ip'
+      const resolvedScopeKeys =
+        Array.isArray(scopeKeys) && scopeKeys.length >= ports.length
+          ? scopeKeys
+          : buildProbeScopeKeys(probeCfg, ports)
       const results = await Promise.all(
         ports.map((p, idx) =>
-          queryIpFn(p, authHeader, `probe:${idx}:${p}`),
+          queryIpFn(p, authHeader, resolvedScopeKeys[idx] || `probe:hop-${idx}`),
         ),
       )
       stage = 'ok'
@@ -839,24 +941,51 @@ async function runDualHopProbeProcess({
 
 const probeIpApiRateLimiter = createServiceRateLimiter()
 
+async function queryPublicIpThroughProbeDetailed(
+  proxyPort,
+  authHeader,
+  scopeKey = 'probe',
+  deps = {},
+) {
+  const httpGetWithMetaFn =
+    deps.httpGetWithMetaFn ||
+    ((opts) => httpGetViaProxyWithMeta({ ...opts, authHeader, timeout: 8000 }))
+  const httpsDownloadFn =
+    deps.httpsDownloadFn ||
+    ((opts) => httpsDownloadViaProxy({ ...opts, authHeader, timeout: 8000 }))
+  const rateLimiter = deps.rateLimiter || probeIpApiRateLimiter
+  try {
+    const ip = await readPublicIpWithDeps(proxyPort, undefined, {
+      httpGetWithMetaFn,
+      httpsDownloadFn,
+      rateLimiter,
+      scopeKey,
+    })
+    return {
+      ip: typeof ip === 'string' && net.isIP(ip) ? ip : '',
+      error: null,
+    }
+  } catch (err) {
+    return {
+      ip: '',
+      error: err,
+    }
+  }
+}
+
 async function queryPublicIpThroughProbe(
   proxyPort,
   authHeader,
   scopeKey = 'probe',
+  deps = {},
 ) {
-  try {
-    const ip = await readPublicIpWithDeps(proxyPort, undefined, {
-      httpGetWithMetaFn: (opts) =>
-        httpGetViaProxyWithMeta({ ...opts, authHeader, timeout: 8000 }),
-      httpsDownloadFn: (opts) =>
-        httpsDownloadViaProxy({ ...opts, authHeader, timeout: 8000 }),
-      rateLimiter: probeIpApiRateLimiter,
-      scopeKey,
-    })
-    return typeof ip === 'string' && net.isIP(ip) ? ip : ''
-  } catch {
-    return ''
-  }
+  const res = await queryPublicIpThroughProbeDetailed(
+    proxyPort,
+    authHeader,
+    scopeKey,
+    deps,
+  )
+  return res.ip
 }
 
 const ARCHIVE_REPORT_RE = /^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_[a-f0-9]{6}$/
@@ -1052,7 +1181,15 @@ function createProbeManager({
     return !shuttingDown && gen === generation
   }
 
-  async function execute({ gen, probeCfg, ports, authHeader, secrets, args }) {
+  async function execute({
+    gen,
+    probeCfg,
+    ports,
+    scopeKeys,
+    authHeader,
+    secrets,
+    args,
+  }) {
     if (!isCurrent(gen)) return []
     const runPromise = (async () => {
       const probeDir = mkdtempFn()
@@ -1068,6 +1205,7 @@ function createProbeManager({
           probeDir,
           probeCfg,
           ports,
+          ...(Array.isArray(scopeKeys) ? { scopeKeys } : {}),
           authHeader,
           secrets,
           isCancelled: () => !isCurrent(gen),
@@ -1354,10 +1492,9 @@ function buildDesktopClientScript(csrfToken, sessionHeaderName) {
 
 async function startDesktopClient(options = {}) {
   const opts = { ...parseArgs([]), ...options }
-  const explicitFromOptions = Object.prototype.hasOwnProperty.call(
-    options || {},
-    'mihomo',
-  )
+  const explicitFromOptions =
+    Object.prototype.hasOwnProperty.call(options || {}, 'mihomo') &&
+    options.mihomo !== undefined
   const cliProvided = explicitFromOptions || Boolean(opts.mihomoCliProvided)
   const cliPath = explicitFromOptions ? options.mihomo : opts.mihomoCli
   const resolvedCore = resolveMihomoBinary({
@@ -1365,8 +1502,10 @@ async function startDesktopClient(options = {}) {
     cliProvided,
     envPath: cliProvided ? '' : opts.mihomoEnv,
     envProvided: cliProvided ? false : Boolean(opts.mihomoEnvProvided),
-    standaloneRoot: STANDALONE_ROOT,
-    legacyPaths: [LEGACY_MIHOMO_BIN],
+    standaloneRoot: opts.standaloneRoot || STANDALONE_ROOT,
+    legacyPaths: Array.isArray(opts.legacyPaths)
+      ? opts.legacyPaths
+      : [LEGACY_MIHOMO_BIN],
   })
   opts.mihomo = resolvedCore.path
   opts.mihomoSource = resolvedCore.source
@@ -2279,10 +2418,12 @@ async function startDesktopClient(options = {}) {
       rules: ['MATCH,REJECT'],
     }
     const secrets = collectProbeSecrets(probeProxies, [password, authHeader])
+    const scopeKeys = buildProbeScopeKeys(probeCfg, ports, selected)
     return probeManager.execute({
       gen,
       probeCfg,
       ports,
+      scopeKeys,
       authHeader,
       secrets,
     })
@@ -3618,6 +3759,8 @@ async function startDesktopClient(options = {}) {
     profilePublisher: opts.noWindow ? profilePublisher : undefined,
     mixedPort,
     apiPort,
+    mihomoPath: opts.mihomo,
+    mihomoSource: opts.mihomoSource,
     mihomoVersion: versionInfo?.version || 'unknown',
     profileCount: state.profiles.items.length,
     currentProfile: state.profiles.current,
@@ -3710,4 +3853,8 @@ module.exports = {
   sweepOwnedStaleCandidateFiles,
   runDualHopProbeProcess,
   createProbeManager,
+  buildProbeScopeKeys,
+  queryPublicIpThroughProbe,
+  queryPublicIpThroughProbeDetailed,
+  probeIpApiRateLimiter,
 }

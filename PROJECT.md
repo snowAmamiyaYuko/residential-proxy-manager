@@ -7,9 +7,9 @@
 - **原生 Tauri 桌面端 & 单文件夹真便携模式**：已在 GitHub Actions Windows MSVC 云端全绿通过 `cargo clippy-all`、`cargo test --all-features` 与 Release 打包（支持 `.portable` 标记自动将全部数据与 WebView2 偏好收归 `<exe_dir>\data\`、跳过 HKCU 协议注册表写入、优先使用内置 `resources\line-engine\node.exe`）。
 - **核心探针与筛选口径**：
   - 统一延迟测速链接：`https://www.google.co.jp`；
-  - 非纯净度出口 IP 确认：主用 `http://ip-api.com/json/?fields=status,query`，限流/异常自动回退 `https://my.ippure.com/v1/info`（独立 `createServiceRateLimiter` 按出口/前置路径作用域退避，窗口期内跳过受限主查直连实时备查、不复用旧 IP；主备均受限时归类为未知不误判离线）；
-  - 纯净度与风险体检：`https://my.ippure.com/v1/info`；中文地名补全：`ip-api.com?lang=zh-CN`（2048 条 / 24h 有界 LRU+TTL 缓存、同 IP 并发合并、按路径作用域隔离的 429 / `X-Rl=0` 限流退避，完整遵循 `Retry-After`/`X-Ttl`、缺省 60s，失败保留 IPPure 地名，地名变更不破坏旧收藏键）；
-  - 筛选 Stage 0 协议校验预探活：当前筛选加载 `.ovpn` 候选，对非收藏 TCP 候选经临时前置代理以 16 并发 / 4.5s 超时执行 OpenVPN TCP `P_CONTROL_HARD_RESET_CLIENT_V2` 握手探测（不把本地 mixed-port 的乐观 200 当成目标可达），仅剔除明确拒绝/提前断连节点，超时未决与收藏/UDP 均保留交由 `bench` 4 关体检（全无可达且前置反测异常时按原顺序保底保留全部候选；HTTPS 仅支持于底层探活辅助函数，暂未接入自动拉取）；
+  - 非纯净度出口 IP 确认：主用 `http://ip-api.com/json/?fields=status,query`，限流/异常自动回退 `https://my.ippure.com/v1/info`（Node 侧 `line-engine` 与 `desktop-client` 双跳探针共用 `createServiceRateLimiter`，按非敏感出口/前置路径作用域隔离退避，窗口期内跳过受限主查直连实时备查、不复用旧 IP；主备均受限时归类为未知不误判离线；原生 Tauri `src-tauri/src/feat/line_probe.rs` 暂未共享跨调用退避）；
+  - 纯净度与风险体检：`https://my.ippure.com/v1/info`；中文地名补全：`ip-api.com?lang=zh-CN`（2048 条 / 24h 有界 LRU+TTL 缓存、同 IP 并发合并、按路径作用域隔离的 429 / `X-Rl=0` 限流退避：遵循 `Retry-After`/`X-Ttl`，上限封顶 3600 秒以防异常超长响应头永久锁死，未提供重试秒数时采用保守 60 秒默认退避，失败保留 IPPure 地名，地名变更不破坏旧收藏键）；
+  - 筛选 Stage 0 协议校验预探活：当前筛选加载 `.ovpn` 候选，对非收藏 TCP 候选经临时前置代理以 16 并发 / 4.5s 超时执行 OpenVPN TCP `P_CONTROL_HARD_RESET_CLIENT_V2` 握手探测，**必须收齐声明长度的完整回包帧**才判可达（不把本地 mixed-port 乐观 200 或残缺前缀当成可达）；明确拒绝/提前断连/截断帧剔除，未决/不完整超时与收藏/UDP 均保留交由 `bench` 4 关体检（全无可达且前置反测异常时按原顺序保底保留全部候选；HTTPS 仅支持于底层探活辅助函数，暂未接入自动拉取）；
   - 独立端内核发现（F2）：按 `--mihomo` → `MIHOMO_BIN` → `standalone-client\core\mihomo.exe`（及自带便携内核）→ 旧目录只读兼容路径查找，显式指定缺失或为空时 fail-fast 绝不回退；启动前使用离线临时自签名 OpenVPN 配置运行 `mihomo -v` 与 `mihomo -t`（仅退出码 0 通过），不通过时在接管系统代理前中止报错。
 - **前端与双皮肤玻璃体系**：首页收藏表、选线弹窗与巡检详情共用统一 `resolveLineStatus` / `compareExitLines`、端点身份核验与只读巡检隔离；晴日花田 / 星海夜航双皮肤同步至 `:root` 覆盖全部二级页与 MUI Portal，信息区 / 首页卡表 / 二级页面（含工具箱历史表）三层透明度完全解耦（默认 `0% / 58% / 62%`）。
 
