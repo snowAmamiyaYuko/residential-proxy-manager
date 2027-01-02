@@ -22,6 +22,10 @@ import { useSystemProxyState } from '@/hooks/use-system-proxy-state'
 import { useSystemState } from '@/hooks/use-system-state'
 import { useVerge } from '@/hooks/use-verge'
 import { showNotice } from '@/services/notice-service'
+import {
+  describeProtectionBoundaries,
+  detectRuntimeMode,
+} from '@/services/runtime-capabilities'
 
 const LOCAL_STORAGE_TAB_KEY = 'clash-verge-proxy-active-tab'
 
@@ -149,6 +153,18 @@ export const ProxyTunCard: FC = () => {
 
   const { enable_tun_mode } = verge ?? {}
 
+  const protectionBoundaries = useMemo(
+    () =>
+      describeProtectionBoundaries({
+        mode: detectRuntimeMode(),
+        systemProxyEnabled: Boolean(systemProxyIndicator),
+        tunEnabled: Boolean(enable_tun_mode && isTunModeAvailable),
+        isElevated: Boolean(isTunModeAvailable),
+        tunVerified: false,
+      }),
+    [systemProxyIndicator, enable_tun_mode, isTunModeAvailable],
+  )
+
   const handleError = (err: unknown) => {
     showNotice.error(err)
   }
@@ -244,6 +260,21 @@ export const ProxyTunCard: FC = () => {
           }
           noRightPadding={true}
         />
+        {protectionBoundaries.notices.length > 0 && (
+          <Typography
+            variant="caption"
+            component="div"
+            sx={{
+              mt: 0.75,
+              px: 0.5,
+              color: 'text.secondary',
+              fontSize: '0.72rem',
+              lineHeight: 1.4,
+            }}
+          >
+            {protectionBoundaries.notices[0]}
+          </Typography>
+        )}
       </Box>
     </Box>
   )

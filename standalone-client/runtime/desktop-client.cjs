@@ -511,6 +511,7 @@ function applyRuntimeOverrides(
     onBrokenChains,
     protectionState,
     protectedGroups,
+    openingAuthorization,
   },
 ) {
   const cfg = structuredClone(baseObj)
@@ -539,6 +540,7 @@ function applyRuntimeOverrides(
   const { brokenChains } = applyProxyChainsToConfig(cfg, profileItem, {
     protectionState,
     protectedGroups,
+    openingAuthorization,
   })
   if (brokenChains.length > 0 && typeof onBrokenChains === 'function') {
     onBrokenChains(brokenChains)
@@ -1828,12 +1830,15 @@ async function startDesktopClient(options = {}) {
       [coreProcessRef?.pid, appWindowProc?.pid].filter(
         (p) => Number.isInteger(p) && p > 0,
       ),
+    // R27-01c: NEVER include `path.dirname(opts.mihomo)` in `ownAppDirs`!
+    // If `--mihomo` reuses a binary from a shared/original Clash Verge dir,
+    // our own core is excluded strictly by PID (`managedPids`), never by
+    // whitelisting the shared parent directory.
     getOwnAppDirs: () =>
       [
         opts.standaloneRoot || STANDALONE_ROOT,
         stateDir,
         coreHome,
-        path.dirname(opts.mihomo),
         ...(Array.isArray(opts.ownAppDirs) ? opts.ownAppDirs : []),
       ].filter(Boolean),
     pollIntervalMs:
@@ -1843,24 +1848,49 @@ async function startDesktopClient(options = {}) {
           ? 0
           : 5000,
     onReverseConflict: (conflictResult) => {
-      // R27-01: Original Clash Verge launched while we were running.
-      // Stop contending immediately: never kill original, never overwrite an
-      // external proxy takeover; restore ONLY if our ProxyServer is still active.
-      if (weTouchedSysProxy && !opts.noSysProxy) {
-        const res = sysproxyApi.restoreSystemProxy(initialSysProxySnapshot, {
-          expectedServer: ownedSysProxyServer,
-          logger: writeLauncherLog,
-        })
-        if (res.ok) {
-          weTouchedSysProxy = false
-        }
-      }
-      state.vergeConfig.enable_system_proxy = false
+      // R27-01c: Original Clash Verge launched while we were running.
+      // Distinguish:
+      // 1) restored (we still owned ProxyServer & restored pre-takeover snapshot)
+      // 2) yielded_external_takeover (original already changed ProxyServer -> 0 writes)
+      // 3) restore_failed_pending (restore failed -> keep weTouchedSysProxy=true & retryable!)
       state.vergeConfig.enable_tun_mode = false
+      if (!weTouchedSysProxy || opts.noSysProxy) {
+        state.vergeConfig.enable_system_proxy = false
+        writeLauncherLog(
+          'WARN',
+          `Stopped contending on reverse Clash Verge conflict (no active OS proxy owned): ${conflictResult.message}`,
+        )
+        return { yieldStatus: 'yielded_external_takeover' }
+      }
+      const res = sysproxyApi.restoreSystemProxy(initialSysProxySnapshot, {
+        expectedServer: ownedSysProxyServer,
+        logger: writeLauncherLog,
+      })
+      if (res.ok && res.restored) {
+        weTouchedSysProxy = false
+        state.vergeConfig.enable_system_proxy = false
+        writeLauncherLog(
+          'WARN',
+          `Restored owned OS system proxy on reverse Clash Verge conflict: ${conflictResult.message}`,
+        )
+        return { yieldStatus: 'restored' }
+      }
+      if (res.ok && res.skippedReason === 'external_takeover') {
+        weTouchedSysProxy = false
+        state.vergeConfig.enable_system_proxy = false
+        writeLauncherLog(
+          'WARN',
+          `Yielded OS system proxy without overwrite (external takeover already active): ${conflictResult.message}`,
+        )
+        return { yieldStatus: 'yielded_external_takeover' }
+      }
+      // Restore failed: DO NOT clear ownership or falsely claim yielded!
+      const errMsg = res?.error || 'Failed to restore OS system proxy'
       writeLauncherLog(
-        'WARN',
-        `Yielded system proxy due to reverse Clash Verge conflict: ${conflictResult.message}`,
+        'ERROR',
+        `Reverse Clash Verge conflict OS proxy restore FAILED (retry pending): ${errMsg}`,
       )
+      return { yieldStatus: 'restore_failed_pending', error: errMsg }
     },
     logger: writeLauncherLog,
   })
@@ -1916,7 +1946,7 @@ async function startDesktopClient(options = {}) {
     })
   }
 
-  function buildRenderedRuntimeConfig({
+  function buildUnsealedParsedProfile({
     uidOverride,
     profileItemOverride,
     rawYamlOverride,
@@ -1977,13 +2007,61 @@ async function startDesktopClient(options = {}) {
         providerNodes,
       })
     }
+    return { parsed, uid, profileItem }
+  }
+
+  /**
+   * R27-01a: Separates selectable candidate catalog from sealed live Mihomo
+   * business groups so users can still select front/exit candidates for a
+   * protected group even while the live business group is sealed to `['REJECT']`.
+   */
+  function getSelectableCandidateCatalog(profileItem) {
+    const { parsed } = buildUnsealedParsedProfile({
+      uidOverride: profileItem?.uid,
+      profileItemOverride: profileItem,
+    })
+    const proxyNames = new Set(
+      (Array.isArray(parsed?.proxies) ? parsed.proxies : [])
+        .map((p) => p?.name)
+        .filter((n) => typeof n === 'string' && n && !isChainNodeName(n)),
+    )
+    const groupMembersByName = new Map()
+    for (const grp of Array.isArray(parsed?.['proxy-groups'])
+      ? parsed['proxy-groups']
+      : []) {
+      if (!grp?.name) continue
+      const members = new Set(
+        (Array.isArray(grp.proxies) ? grp.proxies : []).filter(
+          (m) => typeof m === 'string' && m,
+        ),
+      )
+      if (grp['include-all'] || grp['include-all-proxies']) {
+        for (const pn of proxyNames) members.add(pn)
+      }
+      groupMembersByName.set(grp.name, members)
+    }
+    return { proxyNames, groupMembersByName, parsed }
+  }
+
+  function buildRenderedRuntimeConfig({
+    uidOverride,
+    profileItemOverride,
+    rawYamlOverride,
+    openingAuthorization = null,
+  } = {}) {
+    const { parsed, uid, profileItem } = buildUnsealedParsedProfile({
+      uidOverride,
+      profileItemOverride,
+      rawYamlOverride,
+    })
     const rendered = applyRuntimeOverrides(parsed, {
       apiPort,
       mixedPort,
       secret,
       mode: state.mode,
       profileItem,
-      protectionState: modeAProtection.getSnapshot(),
+      protectionState: modeAProtection.getSnapshot(uid),
+      openingAuthorization,
       onBrokenChains: (broken) => {
         writeLauncherLog(
           'WARN',
@@ -1996,6 +2074,17 @@ async function startDesktopClient(options = {}) {
   }
 
   let lastConfirmedRuntimeYaml = null
+
+  // R27-01a: Hydrate persisted `protected_groups` from the active profile BEFORE
+  // writing runtime-config.yaml and BEFORE spawning Mihomo so protected business
+  // groups are already registered and sealed to `['REJECT']` from packet zero!
+  const initialActiveProfileItem =
+    state.profiles.items.find((i) => i.uid === state.profiles.current) ||
+    state.profiles.items[0] ||
+    null
+  modeAProtection.syncProtectedGroupsForProfile(initialActiveProfileItem, {
+    reason: 'startup_fail_closed',
+  })
 
   function writeActiveConfig() {
     const { rendered, renderedYaml } = buildRenderedRuntimeConfig()
@@ -2359,22 +2448,39 @@ async function startDesktopClient(options = {}) {
     verifyGroups = null,
     rollbackProfileItem = null,
     preserveVerifiedProtection = false,
+    openingAuthorization = null,
+    rollbackToSealedOnError = false,
   } = {}) {
+    const targetUidForBlock =
+      uidOverride || state.profiles.current || state.profiles.items[0]?.uid || ''
     if (!preserveVerifiedProtection) {
-      const targetUidForBlock =
-        uidOverride || state.profiles.current || state.profiles.items[0]?.uid || ''
       const blockedEntries = modeAProtection.blockAllForReload({
         uid: targetUidForBlock,
         reason: 'reload_fail_closed',
       })
       if (blockedEntries.length > 0) {
-        await cutProtectedConnections({
+        const cutRes = await cutProtectedConnections({
           mihomoRequest: (m, p, b) => callMihomo(m, p, b),
           protectedGroups: blockedEntries.map((e) => e.groupName),
           switchToReject: true,
           rescanPasses: 1,
           rescanDelayMs: 25,
-        }).catch(() => {})
+        })
+        if (!cutRes.ok) {
+          for (const entry of blockedEntries) {
+            modeAProtection.markBlockUnconfirmed(entry.groupName, {
+              uid: targetUidForBlock,
+              reason: 'reload_cut_unconfirmed',
+              cutResult: cutRes,
+            })
+          }
+          const err = new Error(
+            `重载前受保护连接阻断未确认：${cutRes.errors.join('; ') || '仍有受保护连接残留'}`,
+          )
+          err.code = 'PROTECTION_BLOCK_UNCONFIRMED'
+          err.cutResult = cutRes
+          throw err
+        }
       }
     }
     const diskPrevYaml = fs.existsSync(configPath)
@@ -2395,6 +2501,7 @@ async function startDesktopClient(options = {}) {
       uidOverride,
       profileItemOverride,
       rawYamlOverride,
+      openingAuthorization,
     })
     // Unique per-transaction candidate path written inside try/finally (R-P0-04, R-P1-02)
     const candidatePath = path.join(
@@ -2425,19 +2532,37 @@ async function startDesktopClient(options = {}) {
       state.activeConfigObj = rendered
       lastConfirmedRuntimeYaml = renderedYaml
     } catch (err) {
-      if (coreTouched && prevYaml !== null) {
+      if (coreTouched) {
         try {
-          writeRuntimeConfig(configPath, prevYaml)
-          await callMihomo('PUT', '/configs?force=true', {
-            path: configPath,
-          })
-          // Always restore selections from pre-change snapshot and verify (R-P0-03, R-P0-05)
-          await restoreActiveSelections(prevConfirmedItem, {
-            strictExisting: true,
-            renderedConfig: prevObj,
-          })
-          state.activeConfigObj = prevObj
-          lastConfirmedRuntimeYaml = prevYaml
+          if (rollbackToSealedOnError) {
+            // R27-01b: When opening a protected chain fails, roll back to a
+            // newly rendered SAFE SEALED config (`['REJECT']`), NEVER resurrect
+            // an old open YAML!
+            const safe = buildRenderedRuntimeConfig({
+              uidOverride,
+              profileItemOverride,
+              rawYamlOverride,
+              openingAuthorization: null,
+            })
+            writeRuntimeConfig(configPath, safe.renderedYaml)
+            await callMihomo('PUT', '/configs?force=true', {
+              path: configPath,
+            })
+            state.activeConfigObj = safe.rendered
+            lastConfirmedRuntimeYaml = safe.renderedYaml
+          } else if (prevYaml !== null) {
+            writeRuntimeConfig(configPath, prevYaml)
+            await callMihomo('PUT', '/configs?force=true', {
+              path: configPath,
+            })
+            // Always restore selections from pre-change snapshot and verify (R-P0-03, R-P0-05)
+            await restoreActiveSelections(prevConfirmedItem, {
+              strictExisting: true,
+              renderedConfig: prevObj,
+            })
+            state.activeConfigObj = prevObj
+            lastConfirmedRuntimeYaml = prevYaml
+          }
         } catch (rollbackErr) {
           // Do NOT swallow inner rollback failure; propagate marker & pause auto-publish (R-P0-03)
           markRollbackFailure(err, rollbackErr, 'reloadCoreConfig')
@@ -2648,14 +2773,55 @@ async function startDesktopClient(options = {}) {
         rescanPasses: 2,
         rescanDelayMs: 30,
       })
+      if (!cutResult.ok) {
+        for (const g of targetGroups) {
+          modeAProtection.markBlockUnconfirmed(g, {
+            uid,
+            reason: 'cut_unconfirmed',
+            cutResult,
+          })
+        }
+        return {
+          ok: false,
+          blockConfirmed: false,
+          cutResult,
+          protection: modeAProtection.getSnapshot(uid),
+        }
+      }
       if (reloadSealed && targetGroups.length > 0) {
         await reloadCoreConfig({ preserveVerifiedProtection: true })
       }
       return {
+        ok: true,
+        blockConfirmed: true,
         cutResult,
-        protection: modeAProtection.getSnapshot(),
+        protection: modeAProtection.getSnapshot(uid),
       }
     })
+  }
+
+  async function runProductionProtectedChainVerify({
+    uid,
+    groupName,
+    chainName,
+    nodes,
+    epoch,
+  }) {
+    if (typeof opts._verifyProtectedChain === 'function') {
+      return opts._verifyProtectedChain({
+        uid,
+        groupName,
+        chainName,
+        nodes,
+        epoch,
+      })
+    }
+    const ips = await runRealDualHopProbe(nodes)
+    const exitIp = Array.isArray(ips) ? String(ips[ips.length - 1] || '').trim() : ''
+    if (!exitIp) {
+      return { ok: false, exitIp: '', reason: 'probe_returned_no_exit_ip' }
+    }
+    return { ok: true, exitIp, reason: 'real_dual_hop_probe_verified' }
   }
 
   async function verifyAndOpenProtectedGroup({
@@ -2663,45 +2829,140 @@ async function startDesktopClient(options = {}) {
     chainName,
     nodes,
     verifyFn,
+    profileItemOverride = null,
   }) {
-    const uid = state.profiles.current || state.profiles.items[0]?.uid || ''
-    const currentItem = state.profiles.items.find((i) => i.uid === uid)
-    const began = modeAProtection.beginVerification({
-      profileItem: currentItem,
-      groupName,
-      chainName,
-      nodes,
-    })
+    const uid =
+      profileItemOverride?.uid ||
+      state.profiles.current ||
+      state.profiles.items[0]?.uid ||
+      ''
+    const currentItem =
+      profileItemOverride || state.profiles.items.find((i) => i.uid === uid)
 
-    // Ensure group is sealed to REJECT and existing protected connections are cut
-    // BEFORE running verification (R27-01: 先阻断后核验).
-    await runConfigMutation(async () => {
-      await cutProtectedConnections({
+    const elig = modeAProtection.ensureEligibleProfile(currentItem)
+    if (!elig.ok) {
+      const err = new Error(
+        '空白默认配置 (default-direct) 不可进入受保护模式，请先导入有效订阅并配置双跳链。',
+      )
+      err.code = 'PROTECTED_PROFILE_INELIGIBLE'
+      throw err
+    }
+
+    // Step 1 (R27-01b): Seal to REJECT and cut existing protected connections FIRST.
+    // If cut fails or leaves residual protected connections, mark `block_unconfirmed`
+    // and FORBID proceeding to verification or opening!
+    const preBlock = await runConfigMutation(async () => {
+      if (!modeAProtection.getGroupState(groupName)) {
+        modeAProtection.registerProtectedGroup(groupName, {
+          uid,
+          reason: 'pre_verify_seal',
+        })
+      } else {
+        modeAProtection.markBlocked(groupName, {
+          uid,
+          reason: 'pre_verify_seal',
+        })
+      }
+      const cutResult = await cutProtectedConnections({
         mihomoRequest: (m, p, b) => callMihomo(m, p, b),
         protectedGroups: [groupName],
         protectedChainNames: [chainName],
         switchToReject: true,
-        rescanPasses: 1,
+        rescanPasses: 2,
         rescanDelayMs: 25,
-      }).catch(() => {})
-      await reloadCoreConfig({ preserveVerifiedProtection: true })
+      })
+      if (!cutResult.ok) {
+        modeAProtection.markBlockUnconfirmed(groupName, {
+          uid,
+          reason: 'pre_verify_cut_unconfirmed',
+          cutResult,
+        })
+        return { ok: false, cutResult }
+      }
+      try {
+        await reloadCoreConfig({
+          uidOverride: uid,
+          profileItemOverride: currentItem,
+          preserveVerifiedProtection: true,
+          rollbackToSealedOnError: true,
+        })
+        const liveSealed = await callMihomo(
+          'GET',
+          `/proxies/${encodeURIComponent(groupName)}`,
+        )
+        if (
+          liveSealed?.now !== 'REJECT' ||
+          !Array.isArray(liveSealed?.all) ||
+          liveSealed.all.length !== 1 ||
+          liveSealed.all[0] !== 'REJECT'
+        ) {
+          modeAProtection.markBlockUnconfirmed(groupName, {
+            uid,
+            reason: 'sealed_readback_mismatch',
+            cutResult: {
+              ...cutResult,
+              ok: false,
+              errors: [
+                ...cutResult.errors,
+                `Expected sealed [REJECT], actual now=${String(liveSealed?.now)} all=${JSON.stringify(liveSealed?.all)}`,
+              ],
+            },
+          })
+          return { ok: false, cutResult }
+        }
+      } catch (sealErr) {
+        modeAProtection.markBlockUnconfirmed(groupName, {
+          uid,
+          reason: 'sealed_reload_failed',
+          cutResult: {
+            ...cutResult,
+            ok: false,
+            errors: [...cutResult.errors, sealErr?.message || String(sealErr)],
+          },
+        })
+        return { ok: false, cutResult, error: sealErr }
+      }
+      const began = modeAProtection.beginVerification({
+        profileItem: currentItem,
+        groupName,
+        chainName,
+        nodes,
+        blockConfirmed: true,
+      })
+      return { ok: true, cutResult, began }
     })
 
+    if (!preBlock.ok) {
+      return {
+        opened: false,
+        blockConfirmed: false,
+        stale: false,
+        reason: 'block_unconfirmed',
+        cutResult: preBlock.cutResult,
+        protection: modeAProtection.getSnapshot(uid),
+      }
+    }
+
+    const began = preBlock.began
+
+    // Step 2: Run isolated verification while business group remains sealed at ['REJECT'].
+    const verifier =
+      typeof verifyFn === 'function'
+        ? verifyFn
+        : runProductionProtectedChainVerify
     let verifyRes = { ok: false, exitIp: '', reason: 'no_verifier' }
     try {
-      if (typeof verifyFn === 'function') {
-        const out = await verifyFn({
-          uid,
-          groupName,
-          chainName,
-          nodes,
-          epoch: began.epoch,
-        })
-        verifyRes = {
-          ok: Boolean(out?.ok),
-          exitIp: typeof out?.exitIp === 'string' ? out.exitIp : '',
-          reason: typeof out?.reason === 'string' ? out.reason : '',
-        }
+      const out = await verifier({
+        uid,
+        groupName,
+        chainName,
+        nodes,
+        epoch: began.epoch,
+      })
+      verifyRes = {
+        ok: Boolean(out?.ok),
+        exitIp: typeof out?.exitIp === 'string' ? out.exitIp.trim() : '',
+        reason: typeof out?.reason === 'string' ? out.reason : '',
       }
     } catch (err) {
       verifyRes = {
@@ -2711,7 +2972,128 @@ async function startDesktopClient(options = {}) {
       }
     }
 
+    // Step 3 (R27-01b): Validate verification match + non-empty exitIp, THEN reload
+    // with `openingAuthorization` & verify live Mihomo readback BEFORE committing `verified`!
     return runConfigMutation(async () => {
+      const match = modeAProtection.validateVerificationMatch({
+        groupName,
+        epoch: began.epoch,
+        uid,
+        chainName,
+        nodes,
+      })
+      if (!match.ok) {
+        return {
+          opened: false,
+          blockConfirmed: true,
+          stale: match.stale,
+          reason: match.reason,
+          protection: modeAProtection.getSnapshot(uid),
+        }
+      }
+      if (!verifyRes.ok) {
+        const failed = modeAProtection.commitVerification({
+          groupName,
+          epoch: began.epoch,
+          uid,
+          chainName,
+          nodes,
+          exitIp: '',
+          ok: false,
+          reason: verifyRes.reason || 'verification_failed',
+        })
+        return {
+          opened: false,
+          blockConfirmed: true,
+          stale: failed.stale,
+          reason: verifyRes.reason || 'verification_failed',
+          protection: modeAProtection.getSnapshot(uid),
+        }
+      }
+      // Validate non-empty exitIp BEFORE touching Mihomo!
+      const { isValidObservedExitIp } = require('./protection-guard.cjs')
+      if (!isValidObservedExitIp(verifyRes.exitIp)) {
+        modeAProtection.commitVerification({
+          groupName,
+          epoch: began.epoch,
+          uid,
+          chainName,
+          nodes,
+          exitIp: verifyRes.exitIp,
+          ok: true,
+          reason: verifyRes.reason,
+        })
+        return {
+          opened: false,
+          blockConfirmed: true,
+          stale: false,
+          reason: 'missing_verified_exit_ip',
+          protection: modeAProtection.getSnapshot(uid),
+        }
+      }
+
+      // Reload & live-select with temporary openingAuthorization while controller
+      // stays `verifying` — NEVER mark `verified` until Mihomo confirms!
+      try {
+        await reloadCoreConfig({
+          uidOverride: uid,
+          profileItemOverride: currentItem,
+          preserveVerifiedProtection: true,
+          strictExistingSelections: false,
+          openingAuthorization: {
+            uid,
+            groupName,
+            chainName,
+            epoch: began.epoch,
+          },
+          rollbackToSealedOnError: true,
+        })
+        await callMihomo('PUT', `/proxies/${encodeURIComponent(groupName)}`, {
+          name: chainName,
+        })
+        const liveOpen = await callMihomo(
+          'GET',
+          `/proxies/${encodeURIComponent(groupName)}`,
+        )
+        const liveAll = Array.isArray(liveOpen?.all) ? liveOpen.all : []
+        const exactMembersOk =
+          liveAll.length === 2 &&
+          liveAll[0] === chainName &&
+          liveAll[1] === 'REJECT'
+        if (liveOpen?.now !== chainName || !exactMembersOk) {
+          throw new Error(
+            `Protected group "${groupName}" readback mismatch after open (now=${String(liveOpen?.now)}, all=${JSON.stringify(liveAll)})`,
+          )
+        }
+      } catch (openErr) {
+        // Revert to confirmed sealed state; controller MUST NOT become verified!
+        modeAProtection.commitVerification({
+          groupName,
+          epoch: began.epoch,
+          uid,
+          chainName,
+          nodes,
+          exitIp: '',
+          ok: false,
+          reason: 'open_reload_or_readback_failed',
+        })
+        await reloadCoreConfig({
+          uidOverride: uid,
+          profileItemOverride: currentItem,
+          preserveVerifiedProtection: true,
+          openingAuthorization: null,
+          rollbackToSealedOnError: true,
+        }).catch(() => {})
+        return {
+          opened: false,
+          blockConfirmed: true,
+          stale: false,
+          reason: 'open_reload_or_readback_failed',
+          error: openErr?.message || String(openErr),
+          protection: modeAProtection.getSnapshot(uid),
+        }
+      }
+
       const committed = modeAProtection.commitVerification({
         groupName,
         epoch: began.epoch,
@@ -2719,35 +3101,39 @@ async function startDesktopClient(options = {}) {
         chainName,
         nodes,
         exitIp: verifyRes.exitIp,
-        ok: verifyRes.ok,
-        reason: verifyRes.reason,
+        ok: true,
+        reason: verifyRes.reason || 'verified',
       })
-      if (!committed.applied || !verifyRes.ok) {
+      if (!committed.applied) {
+        await reloadCoreConfig({
+          uidOverride: uid,
+          profileItemOverride: currentItem,
+          preserveVerifiedProtection: true,
+          openingAuthorization: null,
+          rollbackToSealedOnError: true,
+        }).catch(() => {})
         return {
           opened: false,
+          blockConfirmed: true,
           stale: committed.stale,
-          reason: committed.reason || verifyRes.reason || 'verification_failed',
-          protection: modeAProtection.getSnapshot(),
+          reason: committed.reason,
+          protection: modeAProtection.getSnapshot(uid),
         }
       }
-      await reloadCoreConfig({
-        preserveVerifiedProtection: true,
-        strictExistingSelections: false,
-      })
-      await callMihomo('PUT', `/proxies/${encodeURIComponent(groupName)}`, {
-        name: chainName,
-      })
+
       return {
         opened: true,
+        blockConfirmed: true,
         stale: false,
         exitIp: verifyRes.exitIp,
-        protection: modeAProtection.getSnapshot(),
+        protection: modeAProtection.getSnapshot(uid),
       }
     })
   }
 
   function getProtectionStatusSnapshot() {
-    const snap = modeAProtection.getSnapshot()
+    const uid = state.profiles.current || state.profiles.items[0]?.uid || ''
+    const snap = modeAProtection.getSnapshot(uid)
     const mutexStatus = runtimeMutex.getLastResult()
     return {
       ...snap,
@@ -2755,6 +3141,7 @@ async function startDesktopClient(options = {}) {
         protectedGroups: snap.protectedGroups,
         verifiedGroups: snap.verifiedGroups,
         blockedGroups: snap.blockedGroups,
+        unconfirmedGroups: snap.unconfirmedGroups,
         systemProxyEnabled: Boolean(state.vergeConfig.enable_system_proxy),
         tunEnabled: Boolean(state.vergeConfig.enable_tun_mode),
         isElevated: false,
@@ -2762,6 +3149,7 @@ async function startDesktopClient(options = {}) {
         mutexStatus,
       }),
       runtimeMutex: mutexStatus,
+      sysProxyRestorePending: mutexStatus.yieldStatus === 'restore_failed_pending',
     }
   }
 
@@ -2959,23 +3347,65 @@ async function startDesktopClient(options = {}) {
           const prevItemSnapshot = structuredClone(
             state.profiles.items.find((i) => i.uid === prevUid) || null,
           )
-          // R-P0-05: Keep global `state.profiles.current` unchanged until reload & registry commit succeed
-          await reloadCoreConfig({
-            uidOverride: nextUid,
-            profileItemOverride: nextItem,
-            strictExistingSelections: true,
-            rollbackProfileItem: prevItemSnapshot,
+          // R-P0-05 + R27-01a: Sync UID-scoped protection domain BEFORE reload so
+          // switching from U (protected `Home`) to V (unprotected `Home`) clears
+          // U's protection scope and NEVER seals V's `Home`!
+          const prevProtectedGroupsForCut =
+            modeAProtection.getProtectedGroupNames()
+          if (prevProtectedGroupsForCut.length > 0) {
+            const cutRes = await cutProtectedConnections({
+              mihomoRequest: (m, p, b) => callMihomo(m, p, b),
+              protectedGroups: prevProtectedGroupsForCut,
+              switchToReject: true,
+              rescanPasses: 1,
+              rescanDelayMs: 25,
+            })
+            if (!cutRes.ok) {
+              for (const g of prevProtectedGroupsForCut) {
+                modeAProtection.markBlockUnconfirmed(g, {
+                  uid: prevUid,
+                  reason: 'profile_switch_cut_unconfirmed',
+                  cutResult: cutRes,
+                })
+              }
+              const err = new Error(
+                `切换订阅前旧受保护连接阻断未确认：${cutRes.errors.join('; ') || '仍有受保护连接残留'}`,
+              )
+              err.code = 'PROTECTION_BLOCK_UNCONFIRMED'
+              throw err
+            }
+          }
+          modeAProtection.syncProtectedGroupsForProfile(nextItem, {
+            reason: 'profile_switch_fail_closed',
           })
+          try {
+            await reloadCoreConfig({
+              uidOverride: nextUid,
+              profileItemOverride: nextItem,
+              strictExistingSelections: true,
+              rollbackProfileItem: prevItemSnapshot,
+              preserveVerifiedProtection: true,
+            })
+          } catch (switchReloadErr) {
+            modeAProtection.syncProtectedGroupsForProfile(prevItemSnapshot, {
+              reason: 'profile_switch_rollback',
+            })
+            throw switchReloadErr
+          }
           state.profiles.current = nextUid
           try {
             persistRegistry()
           } catch (err) {
             state.profiles.current = prevUid
+            modeAProtection.syncProtectedGroupsForProfile(prevItemSnapshot, {
+              reason: 'profile_switch_rollback',
+            })
             try {
               await reloadCoreConfig({
                 uidOverride: prevUid,
                 profileItemOverride: prevItemSnapshot,
                 strictExistingSelections: true,
+                preserveVerifiedProtection: true,
               })
             } catch (rollbackErr) {
               markRollbackFailure(err, rollbackErr, 'patch_profiles_config')
@@ -3004,12 +3434,23 @@ async function startDesktopClient(options = {}) {
           const prevItemSnapshot = structuredClone(target)
           if (wasCurrent && nextCurrent) {
             const nextItem = remaining.find((i) => i.uid === nextCurrent)
-            await reloadCoreConfig({
-              uidOverride: nextCurrent,
-              profileItemOverride: nextItem,
-              strictExistingSelections: true,
-              rollbackProfileItem: prevItemSnapshot,
+            modeAProtection.syncProtectedGroupsForProfile(nextItem, {
+              reason: 'delete_profile_switch_fail_closed',
             })
+            try {
+              await reloadCoreConfig({
+                uidOverride: nextCurrent,
+                profileItemOverride: nextItem,
+                strictExistingSelections: true,
+                rollbackProfileItem: prevItemSnapshot,
+                preserveVerifiedProtection: true,
+              })
+            } catch (delReloadErr) {
+              modeAProtection.syncProtectedGroupsForProfile(prevItemSnapshot, {
+                reason: 'delete_profile_rollback',
+              })
+              throw delReloadErr
+            }
           }
           state.profiles.items = remaining
           state.profiles.current = nextCurrent
@@ -3261,7 +3702,9 @@ async function startDesktopClient(options = {}) {
         })
       }
       case 'set_proxy_chain': {
-        return runConfigMutation(async () => {
+        const protectRequested = Boolean(args?.protect)
+        const pendingProtectedVerifications = []
+        const deletedGroups = await runConfigMutation(async () => {
           const currentItem = state.profiles.items.find(
             (i) => i.uid === state.profiles.current,
           )
@@ -3283,16 +3726,29 @@ async function startDesktopClient(options = {}) {
           const prevSnapshot = structuredClone(currentItem)
           const candidateItem = structuredClone(currentItem)
           const chains = (candidateItem.proxy_chains ||= {})
-          const rawBefore = await mihomoRequest(apiPort, secret, 'GET', '/proxies')
+          const declaredProtectedSet = new Set(
+            Array.isArray(candidateItem.protected_groups)
+              ? candidateItem.protected_groups.filter(
+                  (g) => typeof g === 'string' && g.trim(),
+                )
+              : [],
+          )
+          const rawBefore = await callMihomo('GET', '/proxies')
           const liveProxies = rawBefore?.proxies || {}
           const activeBefore = getActiveSelectedChains(candidateItem)
-          const baseNodeNames = new Set(
-            (state.activeConfigObj?.proxies || [])
+
+          // R27-01a: Build selectable candidate catalog from UNSEALED base+overlay
+          // profile so selecting front/exit nodes works even while the live
+          // protected business group is sealed to `['REJECT']`!
+          const catalog = getSelectableCandidateCatalog(candidateItem)
+          const baseNodeNames = new Set([
+            ...catalog.proxyNames,
+            ...(state.activeConfigObj?.proxies || [])
               .map((p) => p?.name)
               .filter((n) => typeof n === 'string' && !isChainNodeName(n)),
-          )
+          ])
 
-          const deletedGroups = []
+          const deleted = []
           const touchedGroups = new Set()
           let needsReload = false
 
@@ -3307,6 +3763,10 @@ async function startDesktopClient(options = {}) {
               activeBefore.has(groupName) ||
               (saved && liveGroup?.now === saved.name)
             const previous = isActive ? saved?.previous || null : currentNow
+            const isProtectedTarget =
+              protectRequested ||
+              declaredProtectedSet.has(groupName) ||
+              Boolean(modeAProtection.getGroupState(groupName))
 
             if (
               action &&
@@ -3323,7 +3783,25 @@ async function startDesktopClient(options = {}) {
               ) {
                 throw new Error(`Proxy group is not selectable: ${groupName}`)
               }
-              const groupMembers = new Set(liveGroup.all || [])
+              if (isProtectedTarget) {
+                const elig = modeAProtection.ensureEligibleProfile(candidateItem)
+                if (!elig.ok) {
+                  const err = new Error(
+                    '空白默认配置 (default-direct) 不可进入受保护模式，请先导入有效订阅并配置双跳链。',
+                  )
+                  err.code = 'PROTECTED_PROFILE_INELIGIBLE'
+                  throw err
+                }
+              }
+              // For protected groups (currently sealed to ['REJECT']), validate
+              // against the unsealed candidate catalog; for ordinary groups,
+              // keep live group member validation as before.
+              const groupMembers = isProtectedTarget
+                ? new Set([
+                    ...(liveGroup.all || []),
+                    ...(catalog.groupMembersByName.get(groupName) || []),
+                  ])
+                : new Set(liveGroup.all || [])
               const seen = new Set()
               for (const node of nodes) {
                 if (
@@ -3345,8 +3823,18 @@ async function startDesktopClient(options = {}) {
                 previous,
               }
               setSelectedInProfile(candidateItem, groupName, routeName)
-              touchedGroups.add(groupName)
-              needsReload = true
+              if (isProtectedTarget) {
+                declaredProtectedSet.add(groupName)
+                candidateItem.protected_groups = [...declaredProtectedSet]
+                pendingProtectedVerifications.push({
+                  groupName,
+                  chainName: routeName,
+                  nodes: [...nodes],
+                })
+              } else {
+                touchedGroups.add(groupName)
+                needsReload = true
+              }
               continue
             }
 
@@ -3355,17 +3843,28 @@ async function startDesktopClient(options = {}) {
               action === 'delete' ||
               action === 'clearUnused'
             ) {
-              if (!saved) continue
+              if (!saved && !declaredProtectedSet.has(groupName)) continue
               if (action === 'clearUnused' && isActive) continue
               if (action !== 'disconnect') {
                 delete chains[groupName]
-                deletedGroups.push(groupName)
+                deleted.push(groupName)
               }
-              if (!isActive) continue
-              const groupMembers = new Set(liveGroup?.all || [])
+              if (action === 'disconnect' || action === 'delete') {
+                if (declaredProtectedSet.delete(groupName)) {
+                  candidateItem.protected_groups = [...declaredProtectedSet]
+                  modeAProtection.removeProtectedGroup(groupName)
+                  needsReload = true
+                }
+              }
+              if (!isActive && !needsReload) continue
+              const groupMembers = new Set([
+                ...(liveGroup?.all || []),
+                ...(catalog.groupMembersByName.get(groupName) || []),
+              ])
               const validPrev =
                 previous &&
                 !isChainNodeName(previous) &&
+                previous !== 'REJECT' &&
                 groupMembers.has(previous)
                   ? previous
                   : null
@@ -3391,13 +3890,18 @@ async function startDesktopClient(options = {}) {
           }
           const prevChains = currentItem.proxy_chains
           const prevSelected = currentItem.selected
+          const prevProtected = currentItem.protected_groups
           currentItem.proxy_chains = candidateItem.proxy_chains
           currentItem.selected = candidateItem.selected
+          if (candidateItem.protected_groups !== undefined) {
+            currentItem.protected_groups = candidateItem.protected_groups
+          }
           try {
             persistRegistry()
           } catch (err) {
             currentItem.proxy_chains = prevChains
             currentItem.selected = prevSelected
+            currentItem.protected_groups = prevProtected
             if (needsReload) {
               try {
                 await reloadCoreConfig({
@@ -3417,9 +3921,96 @@ async function startDesktopClient(options = {}) {
               ?.cleanupRetiredUnlocked(currentItem.uid)
               .catch(() => {})
           }
-          return deletedGroups
+          return deleted
+        })
+
+        // R27-01a/b: For protected residential groups, run the full fail-closed
+        // cut -> seal ['REJECT'] -> production verify -> atomic open & readback flow!
+        for (const item of pendingProtectedVerifications) {
+          const openOutcome = await verifyAndOpenProtectedGroup({
+            groupName: item.groupName,
+            chainName: item.chainName,
+            nodes: item.nodes,
+          })
+          if (!openOutcome.opened) {
+            const err = new Error(
+              openOutcome.blockConfirmed === false
+                ? `受保护组 "${item.groupName}" 阻断未确认，已禁止开放（${openOutcome.reason}）`
+                : `受保护组 "${item.groupName}" 未通过核验，保持 REJECT 封闭（${openOutcome.reason}）`,
+            )
+            err.code =
+              openOutcome.blockConfirmed === false
+                ? 'PROTECTION_BLOCK_UNCONFIRMED'
+                : 'PROTECTION_VERIFICATION_FAILED'
+            err.openOutcome = openOutcome
+            throw err
+          }
+        }
+        return deletedGroups
+      }
+      case 'set_protected_groups': {
+        return runConfigMutation(async () => {
+          const currentItem = state.profiles.items.find(
+            (i) => i.uid === state.profiles.current,
+          )
+          if (!currentItem) throw new Error('No active profile')
+          const elig = modeAProtection.ensureEligibleProfile(currentItem)
+          const groups = Array.isArray(args?.groups)
+            ? [
+                ...new Set(
+                  args.groups
+                    .filter((g) => typeof g === 'string' && g.trim())
+                    .map((g) => g.trim()),
+                ),
+              ]
+            : []
+          if (groups.length > 0 && !elig.ok) {
+            const err = new Error(
+              '空白默认配置 (default-direct) 不可进入受保护模式，请先导入有效订阅并配置双跳链。',
+            )
+            err.code = 'PROTECTED_PROFILE_INELIGIBLE'
+            throw err
+          }
+          const prevProtected = currentItem.protected_groups
+          currentItem.protected_groups = groups
+          modeAProtection.syncProtectedGroupsForProfile(currentItem, {
+            reason: 'set_protected_groups_fail_closed',
+          })
+          if (groups.length > 0) {
+            const cutRes = await cutProtectedConnections({
+              mihomoRequest: (m, p, b) => callMihomo(m, p, b),
+              protectedGroups: groups,
+              switchToReject: true,
+              rescanPasses: 2,
+              rescanDelayMs: 25,
+            })
+            if (!cutRes.ok) {
+              for (const g of groups) {
+                modeAProtection.markBlockUnconfirmed(g, {
+                  uid: currentItem.uid,
+                  reason: 'set_protected_groups_cut_unconfirmed',
+                  cutResult: cutRes,
+                })
+              }
+              currentItem.protected_groups = prevProtected
+              const err = new Error(
+                `设置受保护组时阻断未确认：${cutRes.errors.join('; ')}`,
+              )
+              err.code = 'PROTECTION_BLOCK_UNCONFIRMED'
+              throw err
+            }
+          }
+          await reloadCoreConfig({
+            uidOverride: currentItem.uid,
+            profileItemOverride: currentItem,
+            preserveVerifiedProtection: true,
+          })
+          persistRegistry()
+          return getProtectionStatusSnapshot()
         })
       }
+      case 'retry_reverse_conflict_yield':
+        return runtimeMutex.retryReverseConflictYield('ipc_retry_yield')
       case 'plugin:mihomo|delay_proxy_by_name': {
         const rawUrl =
           (typeof args.testUrl === 'string' && args.testUrl) ||

@@ -1441,11 +1441,12 @@ async function createNativeEngineHost({
   const nativeMutex = createRuntimeMutexGuard({
     ...(typeof _inspectOs === 'function' ? { inspectOs: _inspectOs } : {}),
     getManagedPids: () => [process.pid, process.ppid].filter((p) => Number.isInteger(p) && p > 0),
+    // R27-01c: NEVER add `path.dirname(resolvedMihomoBin)` to `ownAppDirs` so a
+    // shared Mihomo binary directory never masks external original Clash Verge!
     getOwnAppDirs: () =>
       [
         resolvedAppHome,
         resolvedEngineDir,
-        path.dirname(resolvedMihomoBin),
         ...(Array.isArray(ownAppDirs) ? ownAppDirs : []),
       ].filter(Boolean),
     pollIntervalMs: 0,

@@ -4,6 +4,7 @@ const { isChainNodeName } = require('./proxy-chain.cjs')
 
 const PROTECTION_STATES = Object.freeze({
   BLOCKED: 'blocked',
+  BLOCK_UNCONFIRMED: 'block_unconfirmed',
   VERIFYING: 'verifying',
   VERIFIED: 'verified',
 })
@@ -27,6 +28,18 @@ function normalizeNameSet(input) {
     }
   }
   return out
+}
+
+function isValidObservedExitIp(ip) {
+  if (typeof ip !== 'string') return false
+  const s = ip.trim()
+  if (!s) return false
+  // Basic IPv4 / IPv6 literal check (rejects empty/placeholder strings)
+  const ipv4 = /^(?:\d{1,3}\.){3}\d{1,3}$/
+  if (ipv4.test(s)) {
+    return s.split('.').every((oct) => Number(oct) >= 0 && Number(oct) <= 255)
+  }
+  return s.includes(':') && /^[0-9a-fA-F:]+$/.test(s) && s.length >= 3
 }
 
 /**
@@ -69,7 +82,7 @@ function isConnectionInProtectedScope(
  * 3. Closes ONLY connections belonging to `protectedGroups` / `protectedChainNames`
  *    individually via `DELETE /connections/:id`.
  * 4. Runs bounded re-scan passes to catch concurrent arrivals during the switch
- *    window.
+ *    window and verifies final residual count is 0.
  *
  * NEVER calls global `DELETE /connections`, preserving `DIRECT` long-lived
  * connections and unrelated proxy group connections in the same Mihomo core.
@@ -134,6 +147,7 @@ async function cutProtectedConnections({
   const totalPasses = Math.max(1, Number(rescanPasses || 0) + 1)
   let rescans = 0
   let lastRemainingProtectedIds = []
+  let finalVerificationSucceeded = false
 
   for (let pass = 0; pass < totalPasses; pass++) {
     if (pass > 0) {
@@ -148,6 +162,7 @@ async function cutProtectedConnections({
       snapshot = await mihomoRequest('GET', '/connections')
     } catch (err) {
       errors.push(`GET /connections failed on pass ${pass}: ${err?.message || err}`)
+      finalVerificationSucceeded = false
       break
     }
 
@@ -168,17 +183,19 @@ async function cutProtectedConnections({
       }
     }
 
+    let deleteErrorThisPass = false
     for (const id of matchedThisPass) {
       try {
         await mihomoRequest('DELETE', `/connections/${encodeURIComponent(id)}`)
         closedIds.add(id)
       } catch (err) {
+        deleteErrorThisPass = true
         errors.push(`DELETE /connections/${id} failed: ${err?.message || err}`)
       }
     }
 
-    // Track remaining protected IDs on the final pass
-    if (pass === totalPasses - 1) {
+    // Track remaining protected IDs on the final pass (or clean early exit)
+    if (pass === totalPasses - 1 || (matchedThisPass.length === 0 && pass >= 1 && !deleteErrorThisPass)) {
       try {
         const finalSnap = await mihomoRequest('GET', '/connections')
         const finalList = Array.isArray(finalSnap?.connections)
@@ -195,18 +212,24 @@ async function cutProtectedConnections({
               }),
           )
           .map((conn) => conn.id)
+        finalVerificationSucceeded = true
+        break
       } catch (err) {
+        finalVerificationSucceeded = false
         errors.push(`Final GET /connections verification failed: ${err?.message || err}`)
+        break
       }
-    } else if (matchedThisPass.length === 0 && pass >= 1) {
-      // One clean re-scan with 0 protected connections after closing -> done early
-      lastRemainingProtectedIds = []
-      break
     }
   }
 
   return {
     ok:
+      finalVerificationSucceeded &&
+      failedRejectGroups.length === 0 &&
+      lastRemainingProtectedIds.length === 0 &&
+      errors.length === 0,
+    blockConfirmed:
+      finalVerificationSucceeded &&
       failedRejectGroups.length === 0 &&
       lastRemainingProtectedIds.length === 0 &&
       errors.length === 0,
@@ -228,6 +251,7 @@ function buildProtectionCapabilityMatrix({
   protectedGroups = [],
   verifiedGroups = [],
   blockedGroups = [],
+  unconfirmedGroups = [],
   systemProxyEnabled = false,
   tunEnabled = false,
   isElevated = false,
@@ -237,6 +261,7 @@ function buildProtectionCapabilityMatrix({
   const groups = [...normalizeNameSet(protectedGroups)]
   const verified = [...normalizeNameSet(verifiedGroups)]
   const blocked = [...normalizeNameSet(blockedGroups)]
+  const unconfirmed = [...normalizeNameSet(unconfirmedGroups)]
 
   return {
     mode: 'mode_a',
@@ -245,6 +270,7 @@ function buildProtectionCapabilityMatrix({
       protectedGroups: groups,
       verifiedGroups: verified,
       blockedGroups: blocked,
+      unconfirmedGroups: unconfirmed,
       failClosedPolicy: 'REJECT',
       scopedConnectionCut: true,
       directPreservedInSameCore: true,
@@ -277,18 +303,24 @@ function buildProtectionCapabilityMatrix({
 }
 
 /**
- * Verify-before-open Mode A protection state controller (R27-01).
+ * UID-scoped verify-before-open Mode A protection state controller (R27-01a/b).
  *
- * Ensures that on startup, reload, new chain, switch, or break, every protected
- * group defaults to fail-closed (`blocked` -> `REJECT`) and NEVER opens to
- * business traffic until verification succeeds for the exact current
- * `(uid, groupName, chainName, nodes, epoch)`.
+ * Key invariants:
+ * - Strictly scoped to `activeUid`: switching from profile U (with protected `Home`)
+ *   to profile V (without protected `Home`) NEVER seals V's `Home`!
+ * - Hydrates `profileItem.protected_groups` BEFORE initial config write & Mihomo spawn
+ *   so protected groups are fail-closed (`REJECT`) from the very first packet.
+ * - Requires confirmed blocking (`blockConfirmed: true`) before entering `verifying`.
+ * - Rejects empty/invalid `exitIp` when committing `verified`.
+ * - Never marks `verified` before Mihomo reload + live readback confirm `[chain, REJECT]`;
+ *   uses `getOpeningAuthorization` during the atomic reload step while still in `verifying`.
  */
 function createModeAProtectionController({
   nowFn = () => Date.now(),
 } = {}) {
   let epochCounter = 0
-  // groupName -> { state, epoch, uid, chainName, nodes, reason, verifiedAt, exitIp, updatedAt }
+  let activeUid = ''
+  // groupName -> { groupName, state, blockConfirmed, epoch, uid, chainName, nodes, reason, exitIp, verifiedAt, updatedAt, cutErrors, remainingProtectedIds }
   const byGroup = new Map()
 
   function nextEpoch() {
@@ -312,62 +344,182 @@ function createModeAProtectionController({
     return { ok: true }
   }
 
-  function registerProtectedGroup(groupName, { uid = '', reason = 'init_fail_closed' } = {}) {
+  /**
+   * Synchronizes the active protection domain with `profileItem.protected_groups`.
+   * Clears any groups belonging to a different profile UID (preventing cross-profile
+   * same-name leakage such as U.Home -> V.Home) and registers declared groups as
+   * fail-closed `blocked`.
+   */
+  function syncProtectedGroupsForProfile(
+    profileItem,
+    { reason = 'profile_sync_fail_closed' } = {},
+  ) {
+    const nextUid = String(profileItem?.uid || '').trim()
+    const elig = ensureEligibleProfile(profileItem)
+    const declared =
+      elig.ok && Array.isArray(profileItem?.protected_groups)
+        ? [
+            ...new Set(
+              profileItem.protected_groups
+                .filter((g) => typeof g === 'string' && g.trim())
+                .map((g) => g.trim()),
+            ),
+          ]
+        : []
+
+    activeUid = nextUid
+    byGroup.clear()
+    const entries = []
+    for (const g of declared) {
+      const entry = {
+        groupName: g,
+        state: PROTECTION_STATES.BLOCKED,
+        blockConfirmed: true,
+        epoch: nextEpoch(),
+        uid: nextUid,
+        chainName: '',
+        nodes: [],
+        reason,
+        exitIp: '',
+        verifiedAt: 0,
+        updatedAt: nowFn(),
+        cutErrors: [],
+        remainingProtectedIds: [],
+      }
+      byGroup.set(g, entry)
+      entries.push({ ...entry, nodes: [] })
+    }
+    return entries
+  }
+
+  function registerProtectedGroup(
+    groupName,
+    { uid = '', reason = 'init_fail_closed' } = {},
+  ) {
     const g = String(groupName || '').trim()
     if (!g) throw new Error('Protected group name is required')
+    const targetUid = String(uid || activeUid || '')
+    if (targetUid && activeUid && targetUid !== activeUid) {
+      activeUid = targetUid
+      byGroup.clear()
+    } else if (targetUid) {
+      activeUid = targetUid
+    }
     const epoch = nextEpoch()
     const entry = {
       groupName: g,
       state: PROTECTION_STATES.BLOCKED,
+      blockConfirmed: true,
       epoch,
-      uid: String(uid || ''),
+      uid: targetUid,
       chainName: '',
       nodes: [],
       reason,
       exitIp: '',
       verifiedAt: 0,
       updatedAt: nowFn(),
+      cutErrors: [],
+      remainingProtectedIds: [],
     }
     byGroup.set(g, entry)
     return { ...entry }
+  }
+
+  function removeProtectedGroup(groupName) {
+    const g = String(groupName || '').trim()
+    if (!g) return false
+    return byGroup.delete(g)
   }
 
   function markBlocked(groupName, { uid, reason = 'fail_closed' } = {}) {
     const g = String(groupName || '').trim()
     if (!g) return null
     const prev = byGroup.get(g)
+    const targetUid = uid !== undefined ? String(uid || '') : prev?.uid || activeUid
     const epoch = nextEpoch()
     const entry = {
       groupName: g,
       state: PROTECTION_STATES.BLOCKED,
+      blockConfirmed: true,
       epoch,
-      uid: uid !== undefined ? String(uid || '') : prev?.uid || '',
+      uid: targetUid,
       chainName: '',
       nodes: [],
       reason,
       exitIp: '',
       verifiedAt: 0,
       updatedAt: nowFn(),
+      cutErrors: [],
+      remainingProtectedIds: [],
+    }
+    byGroup.set(g, entry)
+    return { ...entry }
+  }
+
+  function markBlockUnconfirmed(
+    groupName,
+    { uid, reason = 'block_unconfirmed', cutResult = null } = {},
+  ) {
+    const g = String(groupName || '').trim()
+    if (!g) return null
+    const prev = byGroup.get(g)
+    const targetUid = uid !== undefined ? String(uid || '') : prev?.uid || activeUid
+    const epoch = nextEpoch()
+    const entry = {
+      groupName: g,
+      state: PROTECTION_STATES.BLOCK_UNCONFIRMED,
+      blockConfirmed: false,
+      epoch,
+      uid: targetUid,
+      chainName: '',
+      nodes: [],
+      reason,
+      exitIp: '',
+      verifiedAt: 0,
+      updatedAt: nowFn(),
+      cutErrors: Array.isArray(cutResult?.errors) ? [...cutResult.errors] : [],
+      remainingProtectedIds: Array.isArray(cutResult?.remainingProtectedIds)
+        ? [...cutResult.remainingProtectedIds]
+        : [],
     }
     byGroup.set(g, entry)
     return { ...entry }
   }
 
   function blockAllForReload({ uid = '', reason = 'profile_reload_fail_closed' } = {}) {
+    const targetUid = String(uid || '').trim()
+    if (targetUid && activeUid && targetUid !== activeUid) {
+      // Never carry over another profile's protected groups onto targetUid!
+      return []
+    }
     const updated = []
-    for (const groupName of byGroup.keys()) {
-      updated.push(markBlocked(groupName, { uid, reason }))
+    for (const [groupName, entry] of byGroup.entries()) {
+      if (targetUid && entry.uid && entry.uid !== targetUid) continue
+      updated.push(markBlocked(groupName, { uid: targetUid || entry.uid, reason }))
     }
     return updated
   }
 
-  function beginVerification({ profileItem, groupName, chainName, nodes }) {
+  function beginVerification({
+    profileItem,
+    groupName,
+    chainName,
+    nodes,
+    blockConfirmed = true,
+  }) {
     const elig = ensureEligibleProfile(profileItem)
     if (!elig.ok) {
       const err = new Error(
         '空白默认配置 (default-direct) 不可进入受保护模式，请先导入有效订阅并配置双跳链。',
       )
       err.code = 'PROTECTED_PROFILE_INELIGIBLE'
+      throw err
+    }
+    if (!blockConfirmed) {
+      const err = new Error(
+        '阻断未确认（旧受保护连接未完全断开或 REJECT 切换失败），禁止进入核验与开放。',
+      )
+      err.code = 'PROTECTION_BLOCK_UNCONFIRMED'
       throw err
     }
     const g = String(groupName || '').trim()
@@ -380,21 +532,63 @@ function createModeAProtectionController({
       err.code = 'INVALID_PROTECTED_CHAIN'
       throw err
     }
+    const targetUid = String(profileItem.uid || '')
+    if (targetUid && activeUid && targetUid !== activeUid) {
+      activeUid = targetUid
+      byGroup.clear()
+    } else if (targetUid) {
+      activeUid = targetUid
+    }
     const epoch = nextEpoch()
     const entry = {
       groupName: g,
       state: PROTECTION_STATES.VERIFYING,
+      blockConfirmed: true,
       epoch,
-      uid: String(profileItem.uid || ''),
+      uid: targetUid,
       chainName: c,
       nodes: [...cleanNodes],
       reason: 'verifying_before_open',
       exitIp: '',
       verifiedAt: 0,
       updatedAt: nowFn(),
+      cutErrors: [],
+      remainingProtectedIds: [],
     }
     byGroup.set(g, entry)
     return { ...entry }
+  }
+
+  function validateVerificationMatch({
+    groupName,
+    epoch,
+    uid,
+    chainName,
+    nodes,
+  }) {
+    const g = String(groupName || '').trim()
+    const current = byGroup.get(g)
+    if (!current) {
+      return { ok: false, stale: true, reason: 'unregistered_group' }
+    }
+    if (current.epoch !== epoch) {
+      return { ok: false, stale: true, reason: 'stale_epoch' }
+    }
+    if (
+      current.state !== PROTECTION_STATES.VERIFYING ||
+      current.uid !== String(uid || '') ||
+      current.chainName !== String(chainName || '')
+    ) {
+      return { ok: false, stale: true, reason: 'state_or_target_mismatch' }
+    }
+    const cleanNodes = Array.isArray(nodes) ? nodes : []
+    if (
+      cleanNodes.length !== current.nodes.length ||
+      cleanNodes.some((n, i) => n !== current.nodes[i])
+    ) {
+      return { ok: false, stale: true, reason: 'nodes_mismatch' }
+    }
+    return { ok: true, stale: false, current }
   }
 
   function commitVerification({
@@ -407,34 +601,25 @@ function createModeAProtectionController({
     ok,
     reason = '',
   }) {
+    const check = validateVerificationMatch({
+      groupName,
+      epoch,
+      uid,
+      chainName,
+      nodes,
+    })
+    if (!check.ok) {
+      return { applied: false, stale: check.stale, reason: check.reason }
+    }
     const g = String(groupName || '').trim()
-    const current = byGroup.get(g)
-    if (!current) {
-      return { applied: false, stale: true, reason: 'unregistered_group' }
-    }
-    if (current.epoch !== epoch) {
-      return { applied: false, stale: true, reason: 'stale_epoch' }
-    }
-    if (
-      current.state !== PROTECTION_STATES.VERIFYING ||
-      current.uid !== String(uid || '') ||
-      current.chainName !== String(chainName || '')
-    ) {
-      return { applied: false, stale: true, reason: 'state_or_target_mismatch' }
-    }
-    const cleanNodes = Array.isArray(nodes) ? nodes : []
-    if (
-      cleanNodes.length !== current.nodes.length ||
-      cleanNodes.some((n, i) => n !== current.nodes[i])
-    ) {
-      return { applied: false, stale: true, reason: 'nodes_mismatch' }
-    }
-
+    const current = check.current
     const now = nowFn()
+
     if (!ok) {
       const blocked = {
         ...current,
         state: PROTECTION_STATES.BLOCKED,
+        blockConfirmed: true,
         epoch: nextEpoch(),
         chainName: '',
         nodes: [],
@@ -447,11 +632,35 @@ function createModeAProtectionController({
       return { applied: true, stale: false, entry: { ...blocked } }
     }
 
+    // R27-01b: Never allow empty/placeholder exitIp to open a protected group!
+    if (!isValidObservedExitIp(exitIp)) {
+      const blocked = {
+        ...current,
+        state: PROTECTION_STATES.BLOCKED,
+        blockConfirmed: true,
+        epoch: nextEpoch(),
+        chainName: '',
+        nodes: [],
+        reason: 'missing_verified_exit_ip',
+        exitIp: '',
+        verifiedAt: 0,
+        updatedAt: now,
+      }
+      byGroup.set(g, blocked)
+      return {
+        applied: false,
+        stale: false,
+        reason: 'missing_verified_exit_ip',
+        entry: { ...blocked },
+      }
+    }
+
     const verified = {
       ...current,
       state: PROTECTION_STATES.VERIFIED,
+      blockConfirmed: true,
       reason: reason || 'verified',
-      exitIp: String(exitIp || ''),
+      exitIp: String(exitIp).trim(),
       verifiedAt: now,
       updatedAt: now,
     }
@@ -468,31 +677,52 @@ function createModeAProtectionController({
     return [...byGroup.keys()]
   }
 
-  function getSnapshot() {
+  function getSnapshot(uidFilter = '') {
+    const filterUid = String(uidFilter || '').trim()
     const groupsObj = {}
+    const protectedGroups = []
     const verifiedGroups = []
     const blockedGroups = []
+    const unconfirmedGroups = []
     for (const [g, e] of byGroup.entries()) {
-      groupsObj[g] = { ...e, nodes: [...e.nodes] }
+      if (filterUid && e.uid && e.uid !== filterUid) continue
+      groupsObj[g] = {
+        ...e,
+        nodes: [...e.nodes],
+        cutErrors: [...(e.cutErrors || [])],
+        remainingProtectedIds: [...(e.remainingProtectedIds || [])],
+      }
+      protectedGroups.push(g)
       if (e.state === PROTECTION_STATES.VERIFIED) verifiedGroups.push(g)
-      else blockedGroups.push(g)
+      else if (e.state === PROTECTION_STATES.BLOCK_UNCONFIRMED) {
+        unconfirmedGroups.push(g)
+      } else {
+        blockedGroups.push(g)
+      }
     }
     return {
+      activeUid,
       byGroup: groupsObj,
-      protectedGroups: [...byGroup.keys()],
+      protectedGroups,
       verifiedGroups,
       blockedGroups,
+      unconfirmedGroups,
     }
   }
 
   return {
+    syncProtectedGroupsForProfile,
     registerProtectedGroup,
+    removeProtectedGroup,
     markBlocked,
+    markBlockUnconfirmed,
     blockAllForReload,
     beginVerification,
+    validateVerificationMatch,
     commitVerification,
     getGroupState,
     getProtectedGroupNames,
+    getActiveUid: () => activeUid,
     getSnapshot,
     ensureEligibleProfile,
   }
@@ -500,6 +730,7 @@ function createModeAProtectionController({
 
 module.exports = {
   PROTECTION_STATES,
+  isValidObservedExitIp,
   isConnectionInProtectedScope,
   cutProtectedConnections,
   buildProtectionCapabilityMatrix,

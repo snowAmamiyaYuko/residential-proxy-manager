@@ -73,18 +73,18 @@ function isExternalOriginalPathHint(text) {
  * whether an EXTERNAL original Clash Verge instance is running or actively
  * occupying resources.
  *
- * Critical identity rules (R27-01):
- * - NEVER judge solely by filename `verge-mihomo.exe` or `clash-verge.exe`
- *   (our own packaged build copies `clash-verge.exe` -> `ProxyManager.exe` and
- *   runs its own `verge-mihomo.exe` and temporary probe cores).
- * - Excludes `selfPid`, `managedPids`, direct children of `selfPid` /
- *   `managedPids`, and any process whose executable path or config dir resides
- *   inside `ownAppDirs`.
+ * Critical identity rules (R27-01c):
+ * - Excludes `selfPid`, `managedPids`, and ALL descendant PIDs of `selfPid` /
+ *   `managedPids` (so our own Mihomo child or probe child is excluded by PID
+ *   EVEN IF its binary lives in a shared folder!).
+ * - `ownAppDirs` must ONLY contain directories genuinely owned by our isolated
+ *   ProxyManager installation/state (NEVER a shared binary folder such as
+ *   original Clash Verge's install dir!). No loose command-line substring match.
  * - Distinguishes Windows service `installed_stopped` (NOT a conflict) from
  *   `running` / `start_pending` (conflict). NEVER connects to Clash Verge's
  *   service IPC pipe!
- * - If inspection failed due to insufficient permissions or OS query errors,
- *   returns fail-closed `status: 'inspection_failed'`, `conflict: true`.
+ * - If inspection failed due to insufficient permissions, non-terminating CIM
+ *   errors, or empty/unparseable output, returns fail-closed `conflict: true`.
  */
 function classifyOriginalClashVergeConflict({
   processes = [],
@@ -126,7 +126,7 @@ function classifyOriginalClashVergeConflict({
   const isOwnedPath = (p) => ownDirs.some((dir) => isPathInsideDir(p, dir))
 
   // Build parent->child ancestry from ownedPids so indirect managed helpers
-  // (e.g. temporary probe mihomo spawned by our engine host) are also excluded.
+  // (e.g. temporary probe mihomo spawned by our engine host) are excluded by PID.
   const procList = Array.isArray(processes) ? processes : []
   const descendantOwnedPids = new Set(ownedPids)
   let added = true
@@ -161,17 +161,10 @@ function classifyOriginalClashVergeConflict({
 
     if (!name) continue
 
-    // If the process binary resides inside our own portable/install directory,
-    // it belongs to our own ProxyManager installation — not original Clash Verge.
+    // Only exclude by path when the process's OWN executable resides inside
+    // our isolated ProxyManager installation/state directory (never via loose
+    // commandLine substring matching or shared external binary folders).
     if (exePath && isOwnedPath(exePath)) continue
-    // Also exclude our own temporary probe cores whose command line targets our own state/temp dir.
-    if (
-      CORE_PROC_NAMES.has(name) &&
-      cmdLine &&
-      ownDirs.some((dir) => cmdLine.toLowerCase().includes(dir))
-    ) {
-      continue
-    }
 
     if (ORIGINAL_GUI_NAMES.has(name)) {
       conflictingProcesses.push({
@@ -194,27 +187,18 @@ function classifyOriginalClashVergeConflict({
     }
 
     if (CORE_PROC_NAMES.has(name)) {
-      // For `verge-mihomo.exe`, require either non-empty external path/cmdline
-      // OR external `verge-mihomo*` binary outside ownAppDirs. For generic
-      // `mihomo.exe` / `clash-meta.exe`, require explicit Clash Verge path/arg hint
-      // so unrelated user tools aren't falsely flagged.
       const isVergeMihomo =
         name === 'verge-mihomo.exe' || name === 'verge-mihomo-alpha.exe'
       const hasOriginalHint =
         isExternalOriginalPathHint(exePath) ||
         isExternalOriginalPathHint(cmdLine)
-      if ((isVergeMihomo && (exePath || cmdLine || true)) || hasOriginalHint) {
-        // Note: if `exePath` is completely missing (e.g. elevated process whose
-        // image path could not be read by an unelevated caller) and it's
-        // `verge-mihomo.exe` with a non-owned PID, treat conservatively as conflict!
-        if (isVergeMihomo || hasOriginalHint) {
-          conflictingProcesses.push({
-            pid,
-            name: proc.name,
-            role: 'original_core',
-            exePath,
-          })
-        }
+      if (isVergeMihomo || hasOriginalHint) {
+        conflictingProcesses.push({
+          pid,
+          name: proc.name,
+          role: 'original_core',
+          exePath,
+        })
       }
     }
   }
@@ -300,43 +284,28 @@ function classifyOriginalClashVergeConflict({
 }
 
 /**
- * Queries Windows OS process & service metadata strictly READ-ONLY via
- * PowerShell CIM (NEVER connects to Clash Verge's IPC pipe or service).
+ * Parses raw PowerShell CIM inspection stdout strictly (R27-01c):
+ * Distinguishes verified-empty `{ ok: true, processes: [], services: [] }`
+ * from empty/truncated/corrupt stdout (throws explicit inspection error!).
  */
-function inspectWindowsProcessesAndServices() {
-  if (process.platform !== 'win32') {
-    return { processes: [], services: [] }
+function parseWindowsInspectionOutput(rawStdout) {
+  const raw = String(rawStdout || '').trim()
+  if (!raw) {
+    throw new Error('OS process/service inspection returned empty output')
   }
-  const psScript = `
-$ErrorActionPreference = 'Stop'
-$procs = @(Get-CimInstance Win32_Process -Filter "Name='clash-verge.exe' OR Name='Clash Verge.exe' OR Name='clash-verge-rev.exe' OR Name='verge-mihomo.exe' OR Name='verge-mihomo-alpha.exe' OR Name='mihomo.exe' OR Name='clash-verge-service.exe'" | ForEach-Object {
-  @{
-    pid = [int]$_.ProcessId
-    ppid = [int]$_.ParentProcessId
-    name = [string]$_.Name
-    exePath = if ($_.ExecutablePath) { [string]$_.ExecutablePath } else { '' }
-    commandLine = if ($_.CommandLine) { [string]$_.CommandLine } else { '' }
+  let parsed
+  try {
+    parsed = JSON.parse(raw)
+  } catch (err) {
+    throw new Error(
+      `OS process/service inspection returned invalid JSON: ${err?.message || err}`,
+    )
   }
-})
-$svcs = @(Get-CimInstance Win32_Service -Filter "Name='clash_verge_service' OR Name='clash-verge-service'" -ErrorAction SilentlyContinue | ForEach-Object {
-  @{
-    name = [string]$_.Name
-    displayName = [string]$_.DisplayName
-    state = [string]$_.State
-    startMode = [string]$_.StartMode
-    binaryPath = if ($_.PathName) { [string]$_.PathName } else { '' }
+  if (!parsed || typeof parsed !== 'object' || parsed.ok !== true) {
+    throw new Error(
+      `OS process/service inspection missing ok=true sentinel`,
+    )
   }
-})
-@{ processes = $procs; services = $svcs } | ConvertTo-Json -Depth 4 -Compress
-`.trim()
-
-  const raw = execFileSync(
-    'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
-    { windowsHide: true, encoding: 'utf8', timeout: 8000 },
-  ).trim()
-  if (!raw) return { processes: [], services: [] }
-  const parsed = JSON.parse(raw)
   const normArr = (v) => (Array.isArray(v) ? v : v ? [v] : [])
   return {
     processes: normArr(parsed.processes),
@@ -345,13 +314,57 @@ $svcs = @(Get-CimInstance Win32_Service -Filter "Name='clash_verge_service' OR N
 }
 
 /**
- * Bidirectional runtime mutual exclusion guard (R27-01):
+ * Queries Windows OS process & service metadata strictly READ-ONLY via
+ * PowerShell CIM (NEVER connects to Clash Verge's IPC pipe or service).
+ * Uses `-ErrorAction Stop` on BOTH process and service queries (never masks
+ * permission/WMI errors with `SilentlyContinue`) and emits an explicit
+ * `{ ok: true, processes, services }` sentinel.
+ */
+function inspectWindowsProcessesAndServices() {
+  if (process.platform !== 'win32') {
+    return { processes: [], services: [] }
+  }
+  const psScript = `
+$ErrorActionPreference = 'Stop'
+$procs = @(Get-CimInstance Win32_Process -Filter "Name='clash-verge.exe' OR Name='Clash Verge.exe' OR Name='clash-verge-rev.exe' OR Name='verge-mihomo.exe' OR Name='verge-mihomo-alpha.exe' OR Name='mihomo.exe' OR Name='clash-verge-service.exe'" -ErrorAction Stop | ForEach-Object {
+  @{
+    pid = [int]$_.ProcessId
+    ppid = [int]$_.ParentProcessId
+    name = [string]$_.Name
+    exePath = if ($_.ExecutablePath) { [string]$_.ExecutablePath } else { '' }
+    commandLine = if ($_.CommandLine) { [string]$_.CommandLine } else { '' }
+  }
+})
+$svcs = @(Get-CimInstance Win32_Service -Filter "Name='clash_verge_service' OR Name='clash-verge-service'" -ErrorAction Stop | ForEach-Object {
+  @{
+    name = [string]$_.Name
+    displayName = [string]$_.DisplayName
+    state = [string]$_.State
+    startMode = [string]$_.StartMode
+    binaryPath = if ($_.PathName) { [string]$_.PathName } else { '' }
+  }
+})
+@{ ok = $true; processes = $procs; services = $svcs } | ConvertTo-Json -Depth 4 -Compress
+`.trim()
+
+  const raw = execFileSync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
+    { windowsHide: true, encoding: 'utf8', timeout: 8000 },
+  )
+  return parseWindowsInspectionOutput(raw)
+}
+
+/**
+ * Bidirectional runtime mutual exclusion guard (R27-01c):
  * - Original started first -> blocks system proxy / TUN / Mode B takeover cleanly
  *   with zero side effects on original Clash Verge.
  * - Our client started first, then original starts later (or wakes from sleep) ->
- *   detects reverse conflict, invokes `onReverseConflict(result)` so our client
- *   immediately stops contending (yields proxy guard / refuses re-apply without
- *   killing original or overwriting external takeover).
+ *   detects reverse conflict, invokes `onReverseConflict(result)` and tracks exact
+ *   yield outcome (`restored` | `yielded_external_takeover` | `restore_failed_pending`).
+ * - If restore fails (`restore_failed_pending`), keeps pending status & re-attempts
+ *   ownership-checked restore on subsequent checks or explicit `retryReverseConflictYield()`
+ *   instead of falsely claiming yielded!
  * - Original exits -> clears conflict state so user can retry/enable cleanly.
  */
 function createRuntimeMutexGuard({
@@ -376,11 +389,47 @@ function createRuntimeMutexGuard({
     installedStoppedServices: [],
     serviceInstalledOnly: false,
     reverseConflictDetected: false,
+    yieldStatus: 'none',
+    yieldError: '',
     checkedAt: 0,
   }
   let weWereActiveWithoutConflict = false
+  let yieldStatus = 'none'
+  let yieldError = ''
   let timer = null
   let disposed = false
+
+  function runYieldCallback(result, reason) {
+    if (typeof onReverseConflict !== 'function') return
+    try {
+      const outcome = onReverseConflict(result)
+      if (outcome && typeof outcome === 'object' && typeof outcome.yieldStatus === 'string') {
+        yieldStatus = outcome.yieldStatus
+        yieldError = typeof outcome.error === 'string' ? outcome.error : ''
+      } else {
+        yieldStatus = 'restored'
+        yieldError = ''
+      }
+      if (yieldStatus === 'restore_failed_pending') {
+        logger?.(
+          'ERROR',
+          `[R27-01c] Reverse-conflict proxy restore FAILED (${reason}); keeping restore_failed_pending for retry: ${yieldError}`,
+        )
+      } else {
+        logger?.(
+          'WARN',
+          `[R27-01c] Reverse-conflict yield outcome=${yieldStatus} (${reason})`,
+        )
+      }
+    } catch (cbErr) {
+      yieldStatus = 'restore_failed_pending'
+      yieldError = cbErr?.message || String(cbErr)
+      logger?.(
+        'ERROR',
+        `[R27-01c] onReverseConflict callback threw (${reason}): ${yieldError}`,
+      )
+    }
+  }
 
   function evaluateNow({ markActive = false, reason = 'manual_check' } = {}) {
     let snapshot = null
@@ -410,34 +459,49 @@ function createRuntimeMutexGuard({
       weWereActiveWithoutConflict = true
     }
 
-    const result = {
+    const preliminary = {
       ...raw,
       reverseConflictDetected,
+      yieldStatus,
+      yieldError,
       checkReason: reason,
     }
-    lastResult = result
 
-    if (result.conflict && !wasConflict && reverseConflictDetected) {
-      logger?.(
-        'WARN',
-        `[R27-01] Reverse runtime conflict detected (${reason}): ${result.message}`,
-      )
-      try {
-        onReverseConflict?.(result)
-      } catch (cbErr) {
-        logger?.(
-          'ERROR',
-          `[R27-01] onReverseConflict callback error: ${cbErr?.message || cbErr}`,
-        )
+    if (
+      preliminary.conflict &&
+      reverseConflictDetected &&
+      (!wasConflict || yieldStatus === 'restore_failed_pending')
+    ) {
+      runYieldCallback(preliminary, reason)
+    } else if (!preliminary.conflict && wasConflict) {
+      // Conflict cleared: if a previous restore failed, still allow retry or reset once clean
+      if (yieldStatus !== 'restore_failed_pending') {
+        yieldStatus = 'none'
+        yieldError = ''
       }
-    } else if (!result.conflict && wasConflict) {
-      logger?.('INFO', `[R27-01] Runtime conflict cleared (${reason})`)
+      logger?.('INFO', `[R27-01c] Runtime conflict cleared (${reason})`)
       try {
-        onConflictCleared?.(result)
+        onConflictCleared?.(preliminary)
       } catch {}
     }
 
-    return result
+    const finalResult = {
+      ...preliminary,
+      yieldStatus,
+      yieldError,
+    }
+    lastResult = finalResult
+    return finalResult
+  }
+
+  function retryReverseConflictYield(reason = 'manual_retry_yield') {
+    const res = evaluateNow({ markActive: false, reason })
+    if (res.yieldStatus === 'restore_failed_pending' && !res.conflict) {
+      // Even if original already exited, still attempt pending ownership-checked restore
+      runYieldCallback(res, reason)
+      lastResult = { ...res, yieldStatus, yieldError }
+    }
+    return { ...lastResult }
   }
 
   function checkBeforeTakeover(actionLabel = 'takeover') {
@@ -484,6 +548,7 @@ function createRuntimeMutexGuard({
 
   return {
     evaluateNow,
+    retryReverseConflictYield,
     checkBeforeTakeover,
     markSessionActive,
     getLastResult: () => ({ ...lastResult }),
@@ -496,6 +561,7 @@ function createRuntimeMutexGuard({
 module.exports = {
   normalizeWinPath,
   isPathInsideDir,
+  parseWindowsInspectionOutput,
   classifyOriginalClashVergeConflict,
   inspectWindowsProcessesAndServices,
   createRuntimeMutexGuard,

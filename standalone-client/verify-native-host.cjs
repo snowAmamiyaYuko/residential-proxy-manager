@@ -6179,6 +6179,7 @@ async function testR2701ModeAFailClosedScopedCutAndRuntimeMutex() {
     cutProtectedConnections,
   } = require('./runtime/protection-guard.cjs')
   const {
+    parseWindowsInspectionOutput,
     classifyOriginalClashVergeConflict,
     createRuntimeMutexGuard,
   } = require('./runtime/runtime-mutex.cjs')
@@ -6737,7 +6738,131 @@ async function testR2701ModeAFailClosedScopedCutAndRuntimeMutex() {
     assert.equal(mockOsProxy.enable, false, 'clean shutdown restores pre-takeover OS proxy state')
     assert.equal(mockOsProxy.server, '')
 
-    // --- 5. REAL LIVE MIHOMO v1.19.36: 3 simultaneous persistent TCP streams (Protected 2-hop + DIRECT + OrdinaryGroup) ---
+    // --- 4c. R27-01c: Shared Mihomo directory conflict + reverse-conflict restore failure & retry + strict CIM parser ---
+    {
+      // Strict CIM parser: empty stdout and missing ok=true sentinel MUST throw (fail-closed!)
+      assert.throws(() => parseWindowsInspectionOutput(''), /empty output/i)
+      assert.throws(() => parseWindowsInspectionOutput('{"processes":[]}'), /ok=true/i)
+      const emptyOk = parseWindowsInspectionOutput('{"ok":true,"processes":[],"services":[]}')
+      assert.deepEqual(emptyOk, { processes: [], services: [] })
+
+      // Shared Mihomo directory: our own Mihomo binary lives inside a shared original Clash Verge dir,
+      // yet an EXTERNAL clash-verge.exe / verge-mihomo.exe in that SAME dir MUST still trigger conflict!
+      const sharedDir = path.join(r1Tmp, 'shared-clash-verge-dir')
+      fs.mkdirSync(sharedDir, { recursive: true })
+      const realCorePath = freshApp.mihomoPath
+      const sharedMihomoCopy = path.join(sharedDir, 'verge-mihomo.exe')
+      fs.copyFileSync(realCorePath, sharedMihomoCopy)
+
+      await assert.rejects(
+        () =>
+          startDesktopClient({
+            stateDir: path.join(r1Tmp, 'shared-dir-conflict-state'),
+            archiveDir: path.join(r1Tmp, 'empty-archive'),
+            mihomo: sharedMihomoCopy,
+            noWindow: true,
+            noSysProxy: false,
+            autoEnableSysProxy: true,
+            _sysproxy: mockSysproxyApi,
+            _inspectOs: () => ({
+              processes: [
+                {
+                  pid: 99101,
+                  ppid: 1,
+                  name: 'clash-verge.exe',
+                  exePath: path.join(sharedDir, 'clash-verge.exe'),
+                },
+                {
+                  pid: 99102,
+                  ppid: 99101,
+                  name: 'verge-mihomo.exe',
+                  exePath: sharedMihomoCopy,
+                },
+              ],
+              services: [],
+            }),
+          }),
+        (err) => err.code === 'ORIGINAL_CLASH_VERGE_CONFLICT',
+        'shared Mihomo directory MUST NOT whitelist external Clash Verge processes in that dir',
+      )
+
+      // Reverse-conflict restore failure MUST keep restore_failed_pending and retry on subsequent checks!
+      let restoreAttempts = 0
+      let extOrigOn = false
+      const flakyOs = {
+        enable: false,
+        server: '',
+        bypass: '',
+        hasServer: false,
+        hasBypass: false,
+      }
+      const flakySysproxy = {
+        getSystemProxy: () => ({ ...flakyOs }),
+        setSystemProxy: (enable, server, bypass) => {
+          flakyOs.enable = Boolean(enable)
+          if (enable && server) {
+            flakyOs.server = server
+            flakyOs.hasServer = true
+          }
+          if (enable && bypass) {
+            flakyOs.bypass = bypass
+            flakyOs.hasBypass = true
+          }
+        },
+        restoreSystemProxy: (snapshot, { expectedServer } = {}) => {
+          restoreAttempts++
+          if (restoreAttempts <= 2) {
+            return { ok: false, restored: false, error: `SIMULATED_REG_EACCES_${restoreAttempts}` }
+          }
+          if (expectedServer && flakyOs.server !== expectedServer) {
+            return { ok: true, restored: false, skippedReason: 'external_takeover' }
+          }
+          flakyOs.enable = Boolean(snapshot.enable)
+          flakyOs.server = snapshot.server
+          return { ok: true, restored: true }
+        },
+      }
+      const retryApp = await startDesktopClient({
+        stateDir: path.join(r1Tmp, 'retry-yield-state'),
+        archiveDir: path.join(r1Tmp, 'empty-archive'),
+        noWindow: true,
+        noSysProxy: false,
+        autoEnableSysProxy: true,
+        _sysproxy: flakySysproxy,
+        _inspectOs: () => ({
+          processes: extOrigOn
+            ? [{ pid: 99201, ppid: 1, name: 'clash-verge.exe', exePath: 'D:\\snow\\Clash Verge\\clash-verge.exe' }]
+            : [],
+          services: [],
+        }),
+      })
+      try {
+        extOrigOn = true
+        const r1 = retryApp.runtimeMutex.evaluateNow({ reason: 'rev_1' })
+        assert.equal(r1.conflict, true)
+        assert.equal(r1.yieldStatus, 'restore_failed_pending', 'failed restore MUST NOT falsely report yielded')
+        assert.equal(restoreAttempts, 1)
+        assert.equal(retryApp.getProtectionStatus().sysProxyRestorePending, true)
+
+        // Second check while conflict persists MUST retry restore (not stop after 1 failure!)
+        const r2 = retryApp.runtimeMutex.evaluateNow({ reason: 'rev_2' })
+        assert.equal(r2.yieldStatus, 'restore_failed_pending')
+        assert.equal(restoreAttempts, 2)
+
+        // Third check succeeds -> transitions to restored!
+        const r3 = retryApp.runtimeMutex.retryReverseConflictYield('manual_retry')
+        assert.equal(r3.yieldStatus, 'restored')
+        assert.equal(restoreAttempts, 3)
+        assert.equal(retryApp.getProtectionStatus().sysProxyRestorePending, false)
+        assert.equal(flakyOs.enable, false)
+      } finally {
+        await retryApp.shutdown()
+      }
+    }
+
+    // --- 5. REAL LIVE MIHOMO v1.19.36: R27-01a/b end-to-end from REAL startup & authenticated /__ipc ---
+    // Profile U (`mode-a`) persists `protected_groups: ['ProtectedGroup']`.
+    // Profile V (`profile-v`) has a SAME-NAME group `ProtectedGroup` that is NOT protected!
     const liveStateDir = path.join(r1Tmp, 'live-mihomo-mode-a')
     const liveProfDir = path.join(liveStateDir, 'profiles')
     fs.mkdirSync(liveProfDir, { recursive: true })
@@ -6758,7 +6883,20 @@ async function testR2701ModeAFailClosedScopedCutAndRuntimeMutex() {
       '  - MATCH,DIRECT',
       '',
     ].join('\n')
+    const profileVYaml = [
+      'mode: rule',
+      'log-level: info',
+      'proxies:',
+      `  - { name: Front-Proxy, type: http, server: 127.0.0.1, port: ${frontProxy.port} }`,
+      'proxy-groups:',
+      '  - { name: ProtectedGroup, type: select, proxies: [Front-Proxy, DIRECT] }',
+      'rules:',
+      `  - DST-PORT,${ordinaryEcho.port},ProtectedGroup`,
+      '  - MATCH,DIRECT',
+      '',
+    ].join('\n')
     fs.writeFileSync(path.join(liveProfDir, 'mode-a.yaml'), liveYaml, 'utf8')
+    fs.writeFileSync(path.join(liveProfDir, 'profile-v.yaml'), profileVYaml, 'utf8')
     fs.writeFileSync(
       path.join(liveStateDir, 'profiles.json'),
       JSON.stringify(
@@ -6771,6 +6909,7 @@ async function testR2701ModeAFailClosedScopedCutAndRuntimeMutex() {
               name: 'Mode-A-Live',
               file: 'mode-a.yaml',
               updated: Math.floor(Date.now() / 1000),
+              protected_groups: ['ProtectedGroup'],
               selected: [
                 { name: 'ProtectedGroup', now: liveChainName },
                 { name: 'OrdinaryGroup', now: 'Front-Proxy' },
@@ -6782,6 +6921,15 @@ async function testR2701ModeAFailClosedScopedCutAndRuntimeMutex() {
                 },
               },
             },
+            {
+              uid: 'profile-v',
+              type: 'local',
+              name: 'Profile-V-SameName-Unprotected',
+              file: 'profile-v.yaml',
+              updated: Math.floor(Date.now() / 1000),
+              selected: [{ name: 'ProtectedGroup', now: 'Front-Proxy' }],
+              proxy_chains: {},
+            },
           ],
         },
         null,
@@ -6790,13 +6938,54 @@ async function testR2701ModeAFailClosedScopedCutAndRuntimeMutex() {
       'utf8',
     )
 
+    let injectedVerifier = async () => ({ ok: false, exitIp: '', reason: 'probe_not_enabled' })
+    let injectedMihomoFault = null
+
     const liveApp = await startDesktopClient({
       stateDir: liveStateDir,
       archiveDir: path.join(r1Tmp, 'empty-archive'),
       noWindow: true,
       noSysProxy: true,
       _inspectOs: () => ({ processes: [], services: [] }),
+      _verifyProtectedChain: (ctx) => injectedVerifier(ctx),
+      _mihomoRequest: async (port, secret, method, reqPath, body, realReq) => {
+        if (typeof injectedMihomoFault === 'function') {
+          const handled = await injectedMihomoFault(method, reqPath, body, () =>
+            realReq(port, secret, method, reqPath, body),
+          )
+          if (handled !== undefined) return handled
+        }
+        return realReq(port, secret, method, reqPath, body)
+      },
     })
+
+    // Authenticate against REAL /__bootstrap + /__desktop_bridge.js to call REAL /__ipc!
+    const bootRes = await fetch(liveApp.bootstrapUrl, { redirect: 'manual' })
+    const sessionCookie = (bootRes.headers.get('set-cookie') || '').split(';')[0]
+    const bridgeJs = await (
+      await fetch(`${liveApp.url}/__desktop_bridge.js`, {
+        headers: { Cookie: sessionCookie },
+      })
+    ).text()
+    const sessionCsrf = bridgeJs.match(/const SESSION_CSRF = "([0-9a-f]+)"/)[1]
+    const callIpc = async (cmd, args = {}) => {
+      const r = await fetch(`${liveApp.url}/__ipc`, {
+        method: 'POST',
+        headers: {
+          Cookie: sessionCookie,
+          'Content-Type': 'application/json',
+          'X-Vfc-Session': sessionCsrf,
+        },
+        body: JSON.stringify({ cmd, args }),
+      })
+      const json = await r.json()
+      if (!r.ok) {
+        const err = new Error(json?.error || `IPC ${cmd} failed (${r.status})`)
+        err.status = r.status
+        throw err
+      }
+      return json.result
+    }
 
     const openSockets = []
     const mihomoGet = async (urlPath) => {
@@ -6808,18 +6997,6 @@ async function testR2701ModeAFailClosedScopedCutAndRuntimeMutex() {
     }
 
     try {
-      // 5a. Seal ProtectedGroup fail-closed BEFORE verification!
-      await liveApp.tripProtectedFailClosed({
-        groups: ['ProtectedGroup'],
-        reason: 'initial_fail_closed',
-      })
-      const gSealed = await mihomoGet('/proxies/ProtectedGroup')
-      assert.deepEqual(gSealed.all, ['REJECT'], 'sealed ProtectedGroup MUST expose ONLY REJECT before verify')
-      assert.equal(gSealed.now, 'REJECT')
-
-      // New business request to protectedEcho while blocked MUST fail (Mihomo HTTP CONNECT
-      // may emit 200 before routing the tunnel to REJECT, then immediately close the socket
-      // with 0 bytes reaching protectedEcho or frontProxy).
       const assertBlockedStream = async (label) => {
         const protBeforeCount = protectedEcho.getTotalAccepted()
         const frontBeforeLen = frontProxy.targets.length
@@ -6835,7 +7012,7 @@ async function testR2701ModeAFailClosedScopedCutAndRuntimeMutex() {
           await sendAndExpectEcho(sock, `BLOCKED-${label}`, 1500)
           echoed = true
         } catch {
-          // Expected: either CONNECT failed or Mihomo REJECT immediately closed the tunnel
+          // Expected: Mihomo REJECT closes the tunnel immediately
         } finally {
           if (sock) sock.destroy()
         }
@@ -6852,48 +7029,154 @@ async function testR2701ModeAFailClosedScopedCutAndRuntimeMutex() {
         )
       }
 
-      await assertBlockedStream('initial-sealed')
+      // 5a (R27-01a): WITHOUT calling tripProtectedFailClosed first, startup MUST
+      // ALREADY have hydrated `protected_groups` and sealed ProtectedGroup to ['REJECT']!
+      const startupStatus = await callIpc('get_protection_status')
+      assert.deepEqual(
+        startupStatus.protectedGroups,
+        ['ProtectedGroup'],
+        'startup MUST hydrate protected_groups from profiles.json automatically',
+      )
+      assert.equal(startupStatus.byGroup.ProtectedGroup.state, 'blocked')
+      const gAtBoot = await mihomoGet('/proxies/ProtectedGroup')
+      assert.deepEqual(
+        gAtBoot.all,
+        ['REJECT'],
+        'startup MUST seal ProtectedGroup to [REJECT] BEFORE any business traffic!',
+      )
+      assert.equal(gAtBoot.now, 'REJECT')
+      await assertBlockedStream('boot-before-any-manual-trip')
 
-      // 5b. Failed verification MUST stay blocked
-      const failVer = await liveApp.verifyAndOpenProtectedGroup({
+      // 5b (R27-01b): Fault-injection matrix — cut failures MUST abort opening and mark block_unconfirmed!
+      let verifierCallsOnCutFail = 0
+      injectedVerifier = async () => {
+        verifierCallsOnCutFail++
+        return { ok: true, exitIp: '203.0.113.55' }
+      }
+      // Fault 1: REJECT readback mismatch
+      injectedMihomoFault = async (method, reqPath, _body, proceed) => {
+        if (method === 'GET' && reqPath === '/proxies/ProtectedGroup') {
+          return { name: 'ProtectedGroup', now: 'DIRECT', all: ['DIRECT', 'REJECT'] }
+        }
+        return undefined
+      }
+      const cutFail1 = await liveApp.verifyAndOpenProtectedGroup({
         groupName: 'ProtectedGroup',
         chainName: liveChainName,
         nodes: ['Front-Proxy', 'Exit-Proxy'],
-        verifyFn: async () => ({ ok: false, reason: 'probe_failed' }),
       })
-      assert.equal(failVer.opened, false)
+      assert.equal(cutFail1.opened, false)
+      assert.equal(cutFail1.blockConfirmed, false)
+      assert.equal(cutFail1.reason, 'block_unconfirmed')
+      assert.equal(cutFail1.protection.byGroup.ProtectedGroup.state, 'block_unconfirmed')
+      assert.equal(verifierCallsOnCutFail, 0, 'verifier MUST NOT run when cut failed!')
+
+      // Fault 2: GET /connections throws
+      injectedMihomoFault = async (method, reqPath) => {
+        if (method === 'GET' && reqPath === '/connections') {
+          throw new Error('SIMULATED_GET_CONNS_ERR')
+        }
+        return undefined
+      }
+      const cutFail2 = await liveApp.verifyAndOpenProtectedGroup({
+        groupName: 'ProtectedGroup',
+        chainName: liveChainName,
+        nodes: ['Front-Proxy', 'Exit-Proxy'],
+      })
+      assert.equal(cutFail2.opened, false)
+      assert.equal(cutFail2.blockConfirmed, false)
+      assert.equal(verifierCallsOnCutFail, 0)
+
+      // Fault 3: DELETE /connections/:id throws leaving residual protected connection
+      injectedMihomoFault = async (method, reqPath) => {
+        if (method === 'GET' && reqPath === '/connections') {
+          return {
+            connections: [
+              { id: 'stuck-prot', chains: [liveChainName, 'ProtectedGroup'] },
+            ],
+          }
+        }
+        if (method === 'DELETE' && reqPath === '/connections/stuck-prot') {
+          throw new Error('SIMULATED_DELETE_CONN_ERR')
+        }
+        return undefined
+      }
+      const cutFail3 = await liveApp.verifyAndOpenProtectedGroup({
+        groupName: 'ProtectedGroup',
+        chainName: liveChainName,
+        nodes: ['Front-Proxy', 'Exit-Proxy'],
+      })
+      assert.equal(cutFail3.opened, false)
+      assert.equal(cutFail3.blockConfirmed, false)
+      assert.equal(verifierCallsOnCutFail, 0)
+      injectedMihomoFault = null
+
+      // Fault 4: Empty exitIp MUST NOT open or mark verified!
+      injectedVerifier = async () => ({ ok: true, exitIp: '   ' })
+      const emptyIpRes = await liveApp.verifyAndOpenProtectedGroup({
+        groupName: 'ProtectedGroup',
+        chainName: liveChainName,
+        nodes: ['Front-Proxy', 'Exit-Proxy'],
+      })
+      assert.equal(emptyIpRes.opened, false)
+      assert.equal(emptyIpRes.reason, 'missing_verified_exit_ip')
+      assert.equal(emptyIpRes.protection.byGroup.ProtectedGroup.state, 'blocked')
       assert.deepEqual((await mihomoGet('/proxies/ProtectedGroup')).all, ['REJECT'])
 
-      // 5c. Stale epoch verification (blocked mid-flight) MUST stay blocked
-      const staleVer = await liveApp.verifyAndOpenProtectedGroup({
+      // Fault 5: Reload / select error during open MUST NOT leave controller verified and MUST roll back to [REJECT]!
+      injectedVerifier = async () => ({ ok: true, exitIp: '203.0.113.55' })
+      let failOpenPutOnce = true
+      injectedMihomoFault = async (method, reqPath, body) => {
+        if (
+          failOpenPutOnce &&
+          method === 'PUT' &&
+          reqPath === '/proxies/ProtectedGroup' &&
+          body?.name === liveChainName
+        ) {
+          failOpenPutOnce = false
+          throw new Error('SIMULATED_OPEN_SELECT_FAIL')
+        }
+        return undefined
+      }
+      const openFailRes = await liveApp.verifyAndOpenProtectedGroup({
         groupName: 'ProtectedGroup',
         chainName: liveChainName,
         nodes: ['Front-Proxy', 'Exit-Proxy'],
-        verifyFn: async () => {
-          liveApp.modeAProtection.markBlocked('ProtectedGroup', {
-            uid: 'mode-a',
-            reason: 'concurrent_invalidation',
-          })
-          return { ok: true, exitIp: '203.0.113.55' }
-        },
       })
-      assert.equal(staleVer.opened, false)
-      assert.equal(staleVer.stale, true)
+      injectedMihomoFault = null
+      assert.equal(openFailRes.opened, false)
+      assert.equal(openFailRes.reason, 'open_reload_or_readback_failed')
+      assert.equal(openFailRes.protection.byGroup.ProtectedGroup.state, 'blocked', 'failed open MUST NOT leave controller verified!')
       assert.deepEqual((await mihomoGet('/proxies/ProtectedGroup')).all, ['REJECT'])
 
-      // 5d. Passing verification opens ProtectedGroup strictly to [liveChainName, 'REJECT']
-      const okVer = await liveApp.verifyAndOpenProtectedGroup({
-        groupName: 'ProtectedGroup',
-        chainName: liveChainName,
-        nodes: ['Front-Proxy', 'Exit-Proxy'],
-        verifyFn: async () => ({ ok: true, exitIp: '203.0.113.55' }),
+      // 5c (R27-01a): Connect via REAL /__ipc `set_proxy_chain` EVEN WHILE live group is sealed to ['REJECT']!
+      // First with failing verifier -> rejected, stays ['REJECT']
+      injectedVerifier = async () => ({ ok: false, exitIp: '', reason: 'probe_rejected' })
+      await assert.rejects(
+        () =>
+          callIpc('set_proxy_chain', {
+            profileUid: 'mode-a',
+            groupNames: ['ProtectedGroup'],
+            action: { connect: ['Front-Proxy', 'Exit-Proxy'] },
+            protect: true,
+          }),
+        /未通过核验/,
+      )
+      assert.deepEqual((await mihomoGet('/proxies/ProtectedGroup')).all, ['REJECT'])
+
+      // Now with passing verifier returning real observed exitIp -> opens strictly to [liveChainName, 'REJECT']!
+      injectedVerifier = async () => ({ ok: true, exitIp: '203.0.113.55' })
+      await callIpc('set_proxy_chain', {
+        profileUid: 'mode-a',
+        groupNames: ['ProtectedGroup'],
+        action: { connect: ['Front-Proxy', 'Exit-Proxy'] },
+        protect: true,
       })
-      assert.equal(okVer.opened, true)
       const gOpen = await mihomoGet('/proxies/ProtectedGroup')
       assert.deepEqual(gOpen.all, [liveChainName, 'REJECT'], 'verified ProtectedGroup allows ONLY [chain, REJECT]')
       assert.equal(gOpen.now, liveChainName)
 
-      // 5e. Open THREE simultaneous persistent TCP streams through the SAME live Mihomo core!
+      // 5d. Open THREE simultaneous persistent TCP streams through the SAME live Mihomo core!
       const sProt = await openThroughMixedPort(liveApp.mixedPort, protectedEcho.port)
       openSockets.push(sProt.sock)
       const sDirect = await openThroughMixedPort(liveApp.mixedPort, directEcho.port)
@@ -6928,14 +7211,15 @@ async function testR2701ModeAFailClosedScopedCutAndRuntimeMutex() {
       assert.ok(cDirect?.id, 'DIRECT connection visible in live Mihomo /connections')
       assert.ok(cOrd?.id, 'OrdinaryGroup connection visible in live Mihomo /connections')
 
-      // 5f. TRIP FAIL-CLOSED WITHOUT RELOAD (live scoped cut!)
+      // 5e. TRIP FAIL-CLOSED via REAL /__ipc (live scoped cut!)
       const protClosedPromise = waitForSocketClose(sProt.sock, 3000)
-      const tripRes = await liveApp.tripProtectedFailClosed({
+      const tripRes = await callIpc('trip_protected_fail_closed', {
         groups: ['ProtectedGroup'],
         reason: 'live_chain_break',
         reloadSealed: false,
       })
-      assert.equal(tripRes.cutResult.ok, true)
+      assert.equal(tripRes.ok, true)
+      assert.equal(tripRes.blockConfirmed, true)
       assert.ok(tripRes.cutResult.closedIds.includes(cProt.id), 'protected connection ID closed')
       assert.equal(tripRes.cutResult.closedIds.includes(cDirect.id), false, 'DIRECT connection ID MUST NOT be closed')
       assert.equal(tripRes.cutResult.closedIds.includes(cOrd.id), false, 'OrdinaryGroup connection ID MUST NOT be closed')
@@ -6948,27 +7232,40 @@ async function testR2701ModeAFailClosedScopedCutAndRuntimeMutex() {
       await sendAndExpectEcho(sDirect.sock, 'DIRECT-AFTER-TRIP-STILL-ALIVE')
       await sendAndExpectEcho(sOrd.sock, 'ORD-AFTER-TRIP-STILL-ALIVE')
       const connsAfter = (await mihomoGet('/connections')).connections || []
-      assert.equal(
-        connsAfter.some((c) => c.id === cProt.id),
-        false,
-        'protected connection ID gone after scoped cut',
-      )
-      assert.equal(
-        connsAfter.some((c) => c.id === cDirect.id),
-        true,
-        'DIRECT connection kept EXACT SAME connection ID in same Mihomo core!',
-      )
-      assert.equal(
-        connsAfter.some((c) => c.id === cOrd.id),
-        true,
-        'OrdinaryGroup connection (sharing Front-Proxy name!) kept EXACT SAME connection ID!',
-      )
+      assert.equal(connsAfter.some((c) => c.id === cProt.id), false)
+      assert.equal(connsAfter.some((c) => c.id === cDirect.id), true, 'DIRECT kept EXACT SAME connection ID!')
+      assert.equal(connsAfter.some((c) => c.id === cOrd.id), true, 'OrdinaryGroup kept EXACT SAME connection ID!')
+
+      // 5f (R27-01a): Switch to Profile V (`profile-v`) which has SAME-NAME `ProtectedGroup`
+      // that is NOT protected -> V's `ProtectedGroup` MUST NOT be sealed to ['REJECT']!
+      await callIpc('patch_profiles_config', { profiles: { current: 'profile-v' } })
+      const vStatus = await callIpc('get_protection_status')
+      assert.deepEqual(vStatus.protectedGroups, [], 'switching to unprotected Profile V clears U protection scope')
+      const gV = await mihomoGet('/proxies/ProtectedGroup')
+      assert.deepEqual(gV.all, ['Front-Proxy', 'DIRECT'], 'Profile V same-name group MUST NOT be sealed by Profile U!')
+      assert.equal(gV.now, 'Front-Proxy')
+
+      // Switch back to Profile U (`mode-a`) -> U's `ProtectedGroup` automatically re-seals to ['REJECT']!
+      await callIpc('patch_profiles_config', { profiles: { current: 'mode-a' } })
+      const uBackStatus = await callIpc('get_protection_status')
+      assert.deepEqual(uBackStatus.protectedGroups, ['ProtectedGroup'])
+      assert.deepEqual((await mihomoGet('/proxies/ProtectedGroup')).all, ['REJECT'])
+
+      // Explicit disconnect exits protection cleanly and restores normal selectable members!
+      await callIpc('set_proxy_chain', {
+        profileUid: 'mode-a',
+        groupNames: ['ProtectedGroup'],
+        action: 'disconnect',
+      })
+      const afterDiscStatus = await callIpc('get_protection_status')
+      assert.deepEqual(afterDiscStatus.protectedGroups, [])
+      const gAfterDisc = await mihomoGet('/proxies/ProtectedGroup')
+      assert.ok(gAfterDisc.all.includes('Front-Proxy'), 'disconnecting protected chain restores normal members')
 
       // 5g. Protection status exposes honest capability boundaries (no whole-machine claim!)
-      const pStatus = liveApp.getProtectionStatus()
-      assert.equal(pStatus.capabilities.systemProxy.coversBypassApps, false)
-      assert.equal(pStatus.capabilities.systemProxy.coversNativeUdp, false)
-      assert.equal(pStatus.capabilities.tun.wholeMachineClaimed, false)
+      assert.equal(afterDiscStatus.capabilities.systemProxy.coversBypassApps, false)
+      assert.equal(afterDiscStatus.capabilities.systemProxy.coversNativeUdp, false)
+      assert.equal(afterDiscStatus.capabilities.tun.wholeMachineClaimed, false)
     } finally {
       for (const s of openSockets) s.destroy()
       await liveApp.shutdown()

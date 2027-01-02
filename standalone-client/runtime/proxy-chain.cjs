@@ -130,6 +130,7 @@ function applyProxyChainsToConfig(cfg, profileItem, options = {}) {
     : []
 
   const activeChains = getActiveSelectedChains(profileItem)
+  const profileUid = String(profileItem?.uid || '').trim()
   const protectedGroupSet = new Set()
   const addProtectedNames = (list) => {
     if (!list) return
@@ -142,8 +143,16 @@ function applyProxyChainsToConfig(cfg, profileItem, options = {}) {
   }
   addProtectedNames(profileItem?.protected_groups)
   addProtectedNames(options?.protectedGroups)
-  addProtectedNames(options?.protectionState?.protectedGroups)
-  const protectionByGroup = options?.protectionState?.byGroup || {}
+  const protectionStateUid = String(options?.protectionState?.activeUid || '').trim()
+  const stateMatchesProfile =
+    !protectionStateUid || !profileUid || protectionStateUid === profileUid
+  if (stateMatchesProfile) {
+    addProtectedNames(options?.protectionState?.protectedGroups)
+  }
+  const protectionByGroup = stateMatchesProfile
+    ? options?.protectionState?.byGroup || {}
+    : {}
+  const openingAuth = options?.openingAuthorization || null
 
   if (activeChains.size === 0 && protectedGroupSet.size === 0) {
     return { cfg, brokenChains: [], sealedProtectedGroups: [] }
@@ -226,15 +235,24 @@ function applyProxyChainsToConfig(cfg, profileItem, options = {}) {
 
     if (isProtected) {
       const pState = protectionByGroup[groupName]
+      const uidMatch =
+        !pState?.uid || !profileUid || pState.uid === profileUid
       const isVerifiedForChain = Boolean(
         chain &&
           pState &&
+          uidMatch &&
           pState.state === 'verified' &&
-          pState.chainName === chain.name &&
-          (!pState.uid || !profileItem?.uid || pState.uid === profileItem.uid),
+          pState.chainName === chain.name,
+      )
+      const isOpeningAuthorizedForChain = Boolean(
+        chain &&
+          openingAuth &&
+          openingAuth.groupName === groupName &&
+          openingAuth.chainName === chain.name &&
+          (!openingAuth.uid || !profileUid || openingAuth.uid === profileUid),
       )
 
-      if (isVerifiedForChain) {
+      if (isVerifiedForChain || isOpeningAuthorizedForChain) {
         const copies = buildChainCopies(chain, originals)
         if (copies) {
           for (const copy of copies) {
@@ -246,12 +264,12 @@ function applyProxyChainsToConfig(cfg, profileItem, options = {}) {
           group.proxies = [chain.name, 'REJECT']
           sealedProtectedGroups.push({
             groupName,
-            state: 'verified',
+            state: isVerifiedForChain ? 'verified' : 'opening',
             allowedMembers: [chain.name, 'REJECT'],
           })
           continue
         }
-        // Verified state pointed to a chain whose hops disappeared -> fail closed!
+        // Verified/opening state pointed to a chain whose hops disappeared -> fail closed!
         brokenChains.push({ groupName, chainName: chain.name })
       } else if (chain) {
         const copies = buildChainCopies(chain, originals)
