@@ -704,12 +704,407 @@ function parseOvpnToMihomoNode(filename, text) {
   return node.ca && node.cert && node.key ? node : null
 }
 
+const SOURCE_META_VERSION = 1
+const SOURCE_META_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+const DEFAULT_SOURCE_COUNTRIES = ['JP']
+const DEFAULT_MIN_ADVERTISED_MBPS = 700
+const DEFAULT_MAX_TOTAL_USERS = 100000
+
+/**
+ * R27-02 strict decimal safe-integer parser for source metadata fields
+ * (`Speed` in bps, `TotalUsers` cumulative users).
+ * Explicitly rejects empty/whitespace strings, signs, decimals (`1.5`),
+ * scientific notation (`1e2`), units, commas, `NaN`, and unsafe integers
+ * so empty/invalid fields NEVER coerce to `0` and slip past `< 100000`.
+ */
+function parseStrictNonNegativeInt(raw) {
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw >= 0 ? raw : null
+  }
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) return null
+  const n = Number(trimmed)
+  return Number.isSafeInteger(n) && n >= 0 ? n : null
+}
+
+function computeOvpnContentHash(text) {
+  return createHash('sha256')
+    .update(String(text ?? ''), 'utf8')
+    .digest('hex')
+    .toUpperCase()
+}
+
+/**
+ * Canonical one-way SHA-256 fingerprint of a parsed Mihomo exit proxy node
+ * (excluding mutable display `name` and `dialer-proxy`), allowing `source-meta`
+ * verification on both cached `.ovpn` files and persisted `favorites/*.json`.
+ */
+function computeProxyConfigFingerprint(node) {
+  if (!node || typeof node !== 'object') return ''
+  const canonical = {
+    type: String(node.type || '').trim().toLowerCase(),
+    server: String(node.server || '').trim().toLowerCase(),
+    port: Number(node.port || 0) || 0,
+    proto: String(node.proto || '').trim().toLowerCase(),
+    tls: Boolean(node.tls),
+    sni: String(node.sni || node.servername || '').trim().toLowerCase(),
+    auth: String(node.auth || '').trim(),
+    cipher: String(node.cipher || '').trim(),
+    dataCiphers: Array.isArray(node['data-ciphers'])
+      ? node['data-ciphers'].map((x) => String(x).trim())
+      : typeof node['data-ciphers'] === 'string'
+        ? node['data-ciphers'].split(':').map((x) => x.trim())
+        : [],
+    dataCiphersFallback: String(node['data-ciphers-fallback'] || '').trim(),
+    keyDirection: String(node['key-direction'] ?? '').trim(),
+    tlsVersionMin: String(node['tls-version-min'] || '').trim(),
+    remoteCertTls: String(node['remote-cert-tls'] || '').trim(),
+    ca: String(node.ca || '').trim(),
+    cert: String(node.cert || '').trim(),
+    key: String(node.key || '').trim(),
+    tlsAuth: String(node['tls-auth'] || '').trim(),
+    tlsCrypt: String(node['tls-crypt'] || '').trim(),
+    username: String(node.username || '').trim(),
+    password: String(node.password || '').trim(),
+  }
+  return createHash('sha256')
+    .update(JSON.stringify(canonical), 'utf8')
+    .digest('hex')
+    .toUpperCase()
+}
+
+function buildProfileIdFromNormalized(profile) {
+  const transport = profile.protocol === 'udp4' ? 'UDP' : 'TCP'
+  return `OVPN ${transport} ${profile.address}:${profile.port} ${profile.hash.slice(0, 8).toUpperCase()}`
+}
+
+function readSourceMetaStore(metaFile) {
+  if (!metaFile || !fs.existsSync(metaFile)) {
+    return {
+      version: SOURCE_META_VERSION,
+      lastFeedSuccessAt: null,
+      entries: {},
+    }
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(metaFile, 'utf8'))
+    const entries =
+      parsed && typeof parsed.entries === 'object' && parsed.entries
+        ? parsed.entries
+        : {}
+    return {
+      version: SOURCE_META_VERSION,
+      lastFeedSuccessAt: Number.isFinite(Number(parsed?.lastFeedSuccessAt))
+        ? Number(parsed.lastFeedSuccessAt)
+        : null,
+      entries: { ...entries },
+    }
+  } catch {
+    return {
+      version: SOURCE_META_VERSION,
+      lastFeedSuccessAt: null,
+      entries: {},
+    }
+  }
+}
+
+function writeSourceMetaStore(metaFile, store) {
+  const cleanEntries = {}
+  for (const [key, val] of Object.entries(store?.entries || {})) {
+    if (!val || typeof val !== 'object') continue
+    cleanEntries[String(key).trim().toUpperCase()] = {
+      source: String(val.source || 'vpngate'),
+      profileId: String(val.profileId || key).trim().toUpperCase(),
+      configHash: String(val.configHash || '').trim().toUpperCase(),
+      ...(val.proxyFingerprint
+        ? {
+            proxyFingerprint: String(val.proxyFingerprint).trim().toUpperCase(),
+          }
+        : {}),
+      country: String(val.country || '').trim().toUpperCase(),
+      advertisedBps:
+        val.advertisedBps === null || val.advertisedBps === undefined
+          ? null
+          : Number(val.advertisedBps),
+      speedUnit: String(val.speedUnit || 'bps'),
+      totalUsers:
+        val.totalUsers === null || val.totalUsers === undefined
+          ? null
+          : Number(val.totalUsers),
+      qualification: String(val.qualification || 'invalid_meta'),
+      reason: String(val.reason || ''),
+      observedAt: Number(val.observedAt || 0),
+    }
+  }
+  atomicWrite(
+    metaFile,
+    JSON.stringify(
+      {
+        version: SOURCE_META_VERSION,
+        lastFeedSuccessAt: Number.isFinite(Number(store?.lastFeedSuccessAt))
+          ? Number(store.lastFeedSuccessAt)
+          : null,
+        entries: cleanEntries,
+      },
+      null,
+      2,
+    ),
+  )
+}
+
+/**
+ * Merges a batch of source observations into the persistent `source-meta` store:
+ * - Enforces monotonic `observedAt` per `profileId` (stale out-of-order responses
+ *   can NEVER overwrite newer observations).
+ * - Updates AND revokes existing records when the same config crosses thresholds
+ *   (e.g. `TotalUsers` growing from 99,999 to 100,000) or yields invalid metadata.
+ * - Unlisted items in partial feeds or failed downloads are untouched (never
+ *   falsely revoked and never refreshing stale `observedAt`).
+ */
+function mergeSourceMetaObservations(store, observations = [], options = {}) {
+  const next = {
+    version: SOURCE_META_VERSION,
+    lastFeedSuccessAt: store?.lastFeedSuccessAt ?? null,
+    entries: { ...(store?.entries || {}) },
+  }
+  let updated = 0
+  let revoked = 0
+  let ignoredStale = 0
+
+  for (const obs of observations || []) {
+    if (!obs || !obs.profileId) continue
+    const id = String(obs.profileId).trim().toUpperCase()
+    const obsAt = Number(obs.observedAt || 0)
+    if (!Number.isFinite(obsAt) || obsAt <= 0) continue
+
+    const prev = next.entries[id]
+    if (prev && Number.isFinite(Number(prev.observedAt))) {
+      if (obsAt < Number(prev.observedAt)) {
+        ignoredStale++
+        continue
+      }
+      // Same timestamp in a single batch: if an entry already became non-eligible
+      // or had a different configHash (prefix collision), fail closed.
+      if (obsAt === Number(prev.observedAt)) {
+        if (
+          prev.configHash &&
+          obs.configHash &&
+          prev.configHash.toUpperCase() !== obs.configHash.toUpperCase()
+        ) {
+          next.entries[id] = {
+            ...obs,
+            profileId: id,
+            qualification: 'invalid_meta',
+            reason: 'fingerprint_conflict',
+          }
+          revoked++
+          continue
+        }
+        if (prev.qualification !== 'eligible' && obs.qualification === 'eligible') {
+          continue
+        }
+      }
+    }
+
+    if (
+      prev &&
+      prev.qualification === 'eligible' &&
+      obs.qualification !== 'eligible'
+    ) {
+      revoked++
+    }
+    next.entries[id] = {
+      source: String(obs.source || 'vpngate'),
+      profileId: id,
+      configHash: String(obs.configHash || '').trim().toUpperCase(),
+      ...(obs.proxyFingerprint
+        ? { proxyFingerprint: String(obs.proxyFingerprint).trim().toUpperCase() }
+        : {}),
+      country: String(obs.country || '').trim().toUpperCase(),
+      advertisedBps: obs.advertisedBps ?? null,
+      speedUnit: String(obs.speedUnit || 'bps'),
+      totalUsers: obs.totalUsers ?? null,
+      qualification: String(obs.qualification || 'invalid_meta'),
+      reason: String(obs.reason || ''),
+      observedAt: obsAt,
+    }
+    updated++
+  }
+
+  if (options.markFeedSuccess && Number.isFinite(Number(options.now))) {
+    const feedNow = Number(options.now)
+    if (
+      !Number.isFinite(Number(next.lastFeedSuccessAt)) ||
+      feedNow >= Number(next.lastFeedSuccessAt)
+    ) {
+      next.lastFeedSuccessAt = feedNow
+    }
+  }
+
+  return { store: next, updated, revoked, ignoredStale }
+}
+
+/**
+ * Authoritative R27-02 gate evaluated before automatic screening, automatic
+ * candidate publish, and automatic failover takeover:
+ * - Rejects missing metadata, configHash / proxyFingerprint mismatches,
+ *   revoked/disqualified/invalid observations, threshold violations (re-checked
+ *   against live strict integer rules), and expired observations (`> maxAgeMs`).
+ */
+function evaluateSourceQualification(metaEntry, options = {}) {
+  if (!metaEntry || typeof metaEntry !== 'object') {
+    return {
+      eligible: false,
+      status: 'missing_meta',
+      reason: 'no_source_meta',
+    }
+  }
+
+  if (options.hashMatchesFilename === false) {
+    return {
+      eligible: false,
+      status: 'fingerprint_mismatch',
+      reason: 'filename_hash_mismatch',
+    }
+  }
+
+  const expectedHash =
+    typeof options.expectedConfigHash === 'string'
+      ? options.expectedConfigHash.trim().toUpperCase()
+      : ''
+  const recordedHash =
+    typeof metaEntry.configHash === 'string'
+      ? metaEntry.configHash.trim().toUpperCase()
+      : ''
+  if (expectedHash) {
+    if (!recordedHash || recordedHash !== expectedHash) {
+      return {
+        eligible: false,
+        status: 'fingerprint_mismatch',
+        reason: 'config_hash_mismatch',
+      }
+    }
+  }
+
+  const expectedProxyFp =
+    typeof options.expectedProxyFingerprint === 'string'
+      ? options.expectedProxyFingerprint.trim().toUpperCase()
+      : ''
+  const recordedProxyFp =
+    typeof metaEntry.proxyFingerprint === 'string'
+      ? metaEntry.proxyFingerprint.trim().toUpperCase()
+      : ''
+  if (expectedProxyFp) {
+    if (!recordedProxyFp || recordedProxyFp !== expectedProxyFp) {
+      return {
+        eligible: false,
+        status: 'fingerprint_mismatch',
+        reason: 'proxy_fingerprint_mismatch',
+      }
+    }
+  }
+
+  if (metaEntry.qualification !== 'eligible') {
+    return {
+      eligible: false,
+      status:
+        metaEntry.qualification === 'disqualified'
+          ? 'disqualified'
+          : 'invalid_meta',
+      reason: String(metaEntry.reason || metaEntry.qualification || 'invalid_meta'),
+    }
+  }
+
+  const countries = new Set(
+    (options.countries || DEFAULT_SOURCE_COUNTRIES).map((c) =>
+      String(c).trim().toUpperCase(),
+    ),
+  )
+  const minAdvertisedMbps = Number(
+    options.minAdvertisedMbps ?? DEFAULT_MIN_ADVERTISED_MBPS,
+  )
+  const maxTotalUsers = Number(
+    options.maxTotalUsers ?? DEFAULT_MAX_TOTAL_USERS,
+  )
+  const country = String(metaEntry.country || '').trim().toUpperCase()
+  const speedUnit = String(metaEntry.speedUnit || '').trim().toLowerCase()
+  const bps = parseStrictNonNegativeInt(metaEntry.advertisedBps)
+  const users = parseStrictNonNegativeInt(metaEntry.totalUsers)
+
+  if (!country || speedUnit !== 'bps' || bps === null || users === null) {
+    return {
+      eligible: false,
+      status: 'invalid_meta',
+      reason: 'incomplete_or_uncomparable_meta',
+    }
+  }
+  if (!countries.has(country)) {
+    return {
+      eligible: false,
+      status: 'disqualified',
+      reason: 'country_mismatch',
+    }
+  }
+  if (bps <= minAdvertisedMbps * 1000000) {
+    return {
+      eligible: false,
+      status: 'disqualified',
+      reason: 'speed_below_threshold',
+    }
+  }
+  if (users >= maxTotalUsers) {
+    return {
+      eligible: false,
+      status: 'disqualified',
+      reason: 'total_users_exceeded',
+    }
+  }
+
+  const now = Number.isFinite(Number(options.now))
+    ? Number(options.now)
+    : Date.now()
+  const maxAgeMs = Number.isFinite(Number(options.maxAgeMs))
+    ? Number(options.maxAgeMs)
+    : SOURCE_META_MAX_AGE_MS
+  const observedAt = Number(metaEntry.observedAt || 0)
+  if (!Number.isFinite(observedAt) || observedAt <= 0) {
+    return {
+      eligible: false,
+      status: 'invalid_meta',
+      reason: 'missing_observed_at',
+    }
+  }
+  if (maxAgeMs > 0 && now - observedAt > maxAgeMs) {
+    return {
+      eligible: false,
+      status: 'expired',
+      reason: 'source_meta_expired',
+    }
+  }
+
+  return {
+    eligible: true,
+    status: 'eligible',
+    reason: 'ok',
+  }
+}
+
 function parseVpnGateCsv(csvBody, options = {}) {
   const countries = new Set(
-    (options.countries || ['JP']).map((c) => String(c).toUpperCase()),
+    (options.countries || DEFAULT_SOURCE_COUNTRIES).map((c) =>
+      String(c).trim().toUpperCase(),
+    ),
   )
-  const maxTotalUsers = Number(options.maxTotalUsers ?? 100000)
-  const minAdvertisedMbps = Number(options.minAdvertisedMbps ?? 700)
+  const maxTotalUsers = Number(
+    options.maxTotalUsers ?? DEFAULT_MAX_TOTAL_USERS,
+  )
+  const minAdvertisedMbps = Number(
+    options.minAdvertisedMbps ?? DEFAULT_MIN_ADVERTISED_MBPS,
+  )
+  const observedAt = Number.isFinite(Number(options.now))
+    ? Number(options.now)
+    : Date.now()
 
   const lines = csvBody.split(/\r?\n/)
   if (
@@ -722,51 +1117,126 @@ function parseVpnGateCsv(csvBody, options = {}) {
   const headers = lines[1].slice(1).split(',')
   const idx = Object.fromEntries(headers.map((h, i) => [h.trim(), i]))
 
+  const hasCountryCol = Number.isInteger(idx.CountryShort)
+  const hasSpeedCol = Number.isInteger(idx.Speed)
+  // R27-02: MUST use `TotalUsers` (cumulative users) and NEVER substitute `NumVpnSessions`.
+  const hasTotalUsersCol = Number.isInteger(idx.TotalUsers)
+  const hasConfigCol = Number.isInteger(idx.OpenVPN_ConfigData_Base64)
+
   const parsed = []
+  const observations = []
   let eligible = 0
+  let disqualified = 0
+  let invalidMeta = 0
   let rejected = 0
 
   for (const rawLine of lines.slice(2)) {
     const line = rawLine.trim()
     if (!line || line.startsWith('*')) continue
     const cols = line.split(',')
-    const country = String(cols[idx.CountryShort] || '').toUpperCase()
-    const users = Number(cols[idx.TotalUsers])
-    const speed = Number(cols[idx.Speed])
-    if (
-      !countries.has(country) ||
-      !Number.isFinite(users) ||
-      users < 0 ||
-      users >= maxTotalUsers ||
-      !Number.isFinite(speed) ||
-      speed <= minAdvertisedMbps * 1000000
-    ) {
-      continue
-    }
-    eligible++
-    const b64 = cols[idx.OpenVPN_ConfigData_Base64] || ''
+    const country = hasCountryCol
+      ? String(cols[idx.CountryShort] || '').trim().toUpperCase()
+      : ''
+    const rawSpeed = hasSpeedCol ? cols[idx.Speed] : undefined
+    const rawUsers = hasTotalUsersCol ? cols[idx.TotalUsers] : undefined
+    const advertisedBps = parseStrictNonNegativeInt(rawSpeed)
+    const totalUsers = parseStrictNonNegativeInt(rawUsers)
+
+    const b64 = hasConfigCol ? cols[idx.OpenVPN_ConfigData_Base64] || '' : ''
+    let profile
+    let mihomoNode
     try {
       const ovpnText = Buffer.from(b64, 'base64').toString('utf8')
-      const profile = normalizeOvpnText(
+      profile = normalizeOvpnText(
         ovpnText,
         cols[idx.IP] || '',
         cols[idx.HostName] || '',
       )
-      parsed.push(profile)
+      mihomoNode = parseOvpnToMihomoNode(profile.filename, profile.text)
     } catch {
       rejected++
+      continue
+    }
+    if (!mihomoNode) {
+      rejected++
+      continue
+    }
+
+    const profileId = buildProfileIdFromNormalized(profile)
+    const proxyFingerprint = computeProxyConfigFingerprint(mihomoNode)
+
+    let qualification = 'eligible'
+    let reason = 'ok'
+    if (!hasCountryCol || !country) {
+      qualification = 'invalid_meta'
+      reason = 'missing_country'
+    } else if (!hasSpeedCol || advertisedBps === null) {
+      qualification = 'invalid_meta'
+      reason = 'invalid_speed'
+    } else if (!hasTotalUsersCol || totalUsers === null) {
+      qualification = 'invalid_meta'
+      reason = 'invalid_total_users'
+    } else if (!countries.has(country)) {
+      qualification = 'disqualified'
+      reason = 'country_mismatch'
+    } else if (advertisedBps <= minAdvertisedMbps * 1000000) {
+      qualification = 'disqualified'
+      reason = 'speed_below_threshold'
+    } else if (totalUsers >= maxTotalUsers) {
+      qualification = 'disqualified'
+      reason = 'total_users_exceeded'
+    }
+
+    const observation = {
+      source: 'vpngate',
+      profileId,
+      configHash: profile.hash,
+      proxyFingerprint,
+      filename: profile.filename,
+      country,
+      advertisedBps,
+      speedUnit: 'bps',
+      totalUsers,
+      qualification,
+      reason,
+      observedAt,
+    }
+    observations.push(observation)
+
+    if (qualification === 'eligible') {
+      eligible++
+      parsed.push({
+        ...profile,
+        profileId,
+        proxyFingerprint,
+        sourceMeta: observation,
+      })
+    } else if (qualification === 'disqualified') {
+      disqualified++
+    } else {
+      invalidMeta++
     }
   }
 
-  return { totalRows: lines.length - 2, eligible, rejected, profiles: parsed }
+  return {
+    totalRows: lines.length - 2,
+    eligible,
+    disqualified,
+    invalidMeta,
+    rejected,
+    profiles: parsed,
+    observations,
+  }
 }
 
 async function fetchVpnGateCandidates({
   profilesDir,
+  sourceMetaFile = '',
   proxyPort,
-  countries = ['JP'],
-  maxTotalUsers = 100000,
-  minAdvertisedMbps = 700,
+  countries = DEFAULT_SOURCE_COUNTRIES,
+  maxTotalUsers = DEFAULT_MAX_TOTAL_USERS,
+  minAdvertisedMbps = DEFAULT_MIN_ADVERTISED_MBPS,
+  now = Date.now(),
   signal,
 }) {
   fs.mkdirSync(profilesDir, { recursive: true })
@@ -782,21 +1252,38 @@ async function fetchVpnGateCandidates({
     countries,
     maxTotalUsers,
     minAdvertisedMbps,
+    now,
   })
   let added = 0
   for (const profile of parsed.profiles) {
     const dst = path.join(profilesDir, profile.filename)
     if (fs.existsSync(dst)) {
-      const existingHash = createHash('sha256')
-        .update(fs.readFileSync(dst, 'utf8'), 'utf8')
-        .digest('hex')
-        .toUpperCase()
+      const existingHash = computeOvpnContentHash(fs.readFileSync(dst, 'utf8'))
       if (existingHash === profile.hash) continue
     }
     atomicWrite(dst, profile.text)
     added++
   }
-  return { ...parsed, added }
+
+  // R27-02: Always update AND revoke `source-meta.json` across ALL parseable
+  // observations (eligible + disqualified + invalid_meta), even when an existing
+  // `.ovpn` file on disk has an identical content hash!
+  const resolvedMetaFile =
+    sourceMetaFile || path.join(path.dirname(profilesDir), 'source-meta.json')
+  const existingStore = readSourceMetaStore(resolvedMetaFile)
+  const merged = mergeSourceMetaObservations(
+    existingStore,
+    parsed.observations,
+    { markFeedSuccess: true, now },
+  )
+  writeSourceMetaStore(resolvedMetaFile, merged.store)
+
+  return {
+    ...parsed,
+    added,
+    metaUpdated: merged.updated,
+    metaRevoked: merged.revoked,
+  }
 }
 
 function loadCachedOvpnCandidates(profilesDir) {
@@ -806,16 +1293,24 @@ function loadCachedOvpnCandidates(profilesDir) {
     if (!entry.isFile() || !/\.ovpn$/i.test(entry.name)) continue
     const full = path.join(profilesDir, entry.name)
     try {
-      const node = parseOvpnToMihomoNode(
-        entry.name,
-        fs.readFileSync(full, 'utf8'),
-      )
+      const rawText = fs.readFileSync(full, 'utf8')
+      const node = parseOvpnToMihomoNode(entry.name, rawText)
       if (node) {
+        const contentHash = computeOvpnContentHash(rawText)
+        const idMatch = /-([a-f0-9]{16})\.ovpn$/i.exec(entry.name)
+        const filenameHashPrefix = idMatch ? idMatch[1].toUpperCase() : ''
+        const hashMatchesFilename = Boolean(
+          filenameHashPrefix && contentHash.startsWith(filenameHashPrefix),
+        )
+        const proxyFingerprint = computeProxyConfigFingerprint(node)
         items.push({
           node,
           filename: entry.name,
           fullPath: full,
           mtimeMs: fs.statSync(full).mtimeMs,
+          contentHash,
+          hashMatchesFilename,
+          proxyFingerprint,
         })
       }
     } catch {}
@@ -825,6 +1320,11 @@ function loadCachedOvpnCandidates(profilesDir) {
 }
 
 module.exports = {
+  SOURCE_META_VERSION,
+  SOURCE_META_MAX_AGE_MS,
+  DEFAULT_SOURCE_COUNTRIES,
+  DEFAULT_MIN_ADVERTISED_MBPS,
+  DEFAULT_MAX_TOTAL_USERS,
   atomicWrite,
   httpGetViaProxy,
   httpGetViaProxyWithMeta,
@@ -832,6 +1332,14 @@ module.exports = {
   buildOvpnTcpHardResetClientV2,
   probeEndpointViaProxy,
   tcpConnectViaProxy,
+  parseStrictNonNegativeInt,
+  computeOvpnContentHash,
+  computeProxyConfigFingerprint,
+  buildProfileIdFromNormalized,
+  readSourceMetaStore,
+  writeSourceMetaStore,
+  mergeSourceMetaObservations,
+  evaluateSourceQualification,
   normalizeOvpnText,
   parseOvpnToMihomoNode,
   parseVpnGateCsv,

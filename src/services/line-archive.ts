@@ -1,6 +1,6 @@
 import { lineLocation } from '@/utils/line-location'
 
-import { isValidIp } from './quality-library'
+import { isValidIp, type SourceMetaRecord } from './quality-library'
 
 type TextFiles = Map<string, () => Promise<string>>
 type ReadArchive = () => Promise<TextFiles>
@@ -75,6 +75,10 @@ export interface LineRecord {
   delay: number | null
   measured: string
   favorite: boolean
+  /** User-designated manual primary flag (R27-02), only true when `favorite === true`. */
+  primary?: boolean
+  /** Non-sensitive source metadata observed from feed (R27-02). */
+  sourceMeta?: SourceMetaRecord
   inLatestRound?: boolean
   inLatestTaskRound?: boolean
   latestEvidence?: QualityEvidence
@@ -968,6 +972,81 @@ export async function loadArchive(
     latestRoundProfiles = new Set(csvLatestRoundProfiles)
   }
 
+  const primaryKeys = new Set<string>()
+  const readPrimaries = files.get('primary-lines.json')
+  if (readPrimaries) {
+    try {
+      const parsed = JSON.parse(await readPrimaries())
+      if (Array.isArray(parsed?.keys)) {
+        for (const k of parsed.keys) {
+          if (typeof k === 'string' && /^[a-f0-9]{64}$/.test(k)) {
+            primaryKeys.add(k)
+          }
+        }
+      }
+    } catch {
+      unreadable++
+    }
+  }
+
+  const sourceMetaById = new Map<string, SourceMetaRecord>()
+  const readSourceMeta = files.get('source-meta.json')
+  if (readSourceMeta) {
+    try {
+      const parsed = JSON.parse(await readSourceMeta())
+      if (parsed && typeof parsed.entries === 'object' && parsed.entries) {
+        for (const [id, raw] of Object.entries(parsed.entries)) {
+          if (!raw || typeof raw !== 'object') continue
+          const rec = raw as Record<string, unknown>
+          const qual =
+            rec.qualification === 'eligible' ||
+            rec.qualification === 'disqualified' ||
+            rec.qualification === 'invalid_meta'
+              ? rec.qualification
+              : 'invalid_meta'
+          sourceMetaById.set(id.trim().toUpperCase(), {
+            source: typeof rec.source === 'string' ? rec.source : 'vpngate',
+            profileId:
+              typeof rec.profileId === 'string'
+                ? rec.profileId.trim().toUpperCase()
+                : id.trim().toUpperCase(),
+            configHash:
+              typeof rec.configHash === 'string'
+                ? rec.configHash.trim().toUpperCase()
+                : '',
+            ...(typeof rec.proxyFingerprint === 'string' && rec.proxyFingerprint
+              ? { proxyFingerprint: rec.proxyFingerprint.trim().toUpperCase() }
+              : {}),
+            country:
+              typeof rec.country === 'string'
+                ? rec.country.trim().toUpperCase()
+                : '',
+            advertisedBps:
+              typeof rec.advertisedBps === 'number' &&
+              Number.isFinite(rec.advertisedBps)
+                ? rec.advertisedBps
+                : null,
+            speedUnit: typeof rec.speedUnit === 'string' ? rec.speedUnit : 'bps',
+            totalUsers:
+              typeof rec.totalUsers === 'number' &&
+              Number.isFinite(rec.totalUsers)
+                ? rec.totalUsers
+                : null,
+            qualification: qual,
+            ...(typeof rec.reason === 'string' ? { reason: rec.reason } : {}),
+            observedAt:
+              typeof rec.observedAt === 'number' &&
+              Number.isFinite(rec.observedAt)
+                ? rec.observedAt
+                : 0,
+          })
+        }
+      }
+    } catch {
+      unreadable++
+    }
+  }
+
   const lines: LineRecord[] = []
   const matched = new Set<string>()
   const labelsById = new Map<string, string>()
@@ -1048,6 +1127,10 @@ export async function loadArchive(
       delay: metric(row?.DelayMs),
       measured: row?.CheckedAt || '',
       favorite: pinned,
+      primary: pinned && primaryKeys.has(key),
+      ...(sourceMetaById.has(profile)
+        ? { sourceMeta: sourceMetaById.get(profile) }
+        : {}),
       inLatestRound: authoritativeLastPassedKeySet
         ? intersectKeyWithProfileSet
           ? latestRoundProfiles.has(profile) &&

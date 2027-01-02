@@ -73,11 +73,20 @@ export interface LineEngineStatus {
   cancelAccepted?: boolean
   cancelRejectedReason?: string
   conditions: EngineConditions
+  primaries?: string[]
   counts: {
     favorites: number
+    primaries?: number
     cachedProfiles: number
     frozenCooldowns?: number
   }
+}
+
+export interface TogglePrimaryResult {
+  ok: boolean
+  key: string
+  primary: boolean
+  primaryKeys: string[]
 }
 
 export interface ToggleFavoriteResult {
@@ -175,6 +184,11 @@ export interface LineEngineBridge {
     label: string
     favorite: boolean
   }) => Promise<ToggleFavoriteResult>
+  togglePrimary?: (payload: {
+    key?: string
+    label?: string
+    primary: boolean
+  }) => Promise<TogglePrimaryResult>
 }
 
 export interface EngineActionOutcome {
@@ -617,6 +631,8 @@ function getTauriLineEngineBridge(): LineEngineBridge {
         callEngine<LineEngineStatus>('updateConditions', patch),
       toggleFavorite: (payload) =>
         callEngine<ToggleFavoriteResult>('toggleFavorite', payload),
+      togglePrimary: (payload) =>
+        callEngine<TogglePrimaryResult>('togglePrimary', payload),
     }
   }
   return cachedTauriBridge

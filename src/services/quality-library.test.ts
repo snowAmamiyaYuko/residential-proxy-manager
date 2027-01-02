@@ -18,10 +18,12 @@ import {
   normalizeIp,
   planConfirmedQualityPrune,
   recordPatrolOutcome,
+  selectAutoFailoverCandidates,
   selectPublishPlan,
   selectPublishableEntries,
   shouldSkipForCooldown,
   type QualityNodeEntry,
+  type SourceQualificationStatus,
 } from './quality-library'
 
 describe('quality-library', () => {
@@ -1939,5 +1941,232 @@ describe('quality-library', () => {
         ).toBe('203.0.113.8')
       }
     }
+  })
+
+  it('R27-02: enforces target country, risk 7/8, zero=unlimited, non-veto display location, and primary>backup failover tiers', async () => {
+    const cond = {
+      ...createDefaultScreeningConditions(),
+      maxFraudScore: 7,
+      requireResidential: true,
+      minMbps: 0,
+      maxDelayMs: 0,
+      targetCountries: ['JP'],
+    }
+    // Real exit country JP + risk 7 + residential passes even with blank display location & 0 speed/delay limits
+    expect(
+      evaluateCoreQuality(
+        {
+          exitIp: '203.0.113.50',
+          countryCode: 'JP',
+          location: '',
+          fraudScore: 7,
+          residential: true,
+          speedMbps: 1.2,
+          delayMs: 420,
+        },
+        cond,
+      ),
+    ).toMatchObject({ verdict: 'passed', pruneEligible: false })
+
+    // Risk 8 rejected; non-JP country rejected; missing country incomplete (never pruneEligible)
+    expect(
+      evaluateCoreQuality(
+        {
+          exitIp: '203.0.113.50',
+          countryCode: 'JP',
+          fraudScore: 8,
+          residential: true,
+          speedMbps: 90,
+          delayMs: 50,
+        },
+        cond,
+      ),
+    ).toMatchObject({
+      verdict: 'rejected',
+      pruneEligible: true,
+      reasons: ['fraud_score_exceeded'],
+    })
+    expect(
+      evaluateCoreQuality(
+        {
+          exitIp: '203.0.113.51',
+          countryCode: 'US',
+          fraudScore: 0,
+          residential: true,
+          speedMbps: 90,
+          delayMs: 50,
+        },
+        cond,
+      ),
+    ).toMatchObject({
+      verdict: 'rejected',
+      pruneEligible: true,
+      reasons: ['exit_country_mismatch'],
+    })
+    expect(
+      evaluateCoreQuality(
+        {
+          exitIp: '203.0.113.52',
+          countryCode: '',
+          fraudScore: 0,
+          residential: true,
+        },
+        cond,
+      ),
+    ).toMatchObject({
+      verdict: 'incomplete',
+      pruneEligible: false,
+      reasons: ['missing_exit_country'],
+    })
+
+    // Auto failover selection: Tier 1 primary > Tier 2 backup; excludes non-favorites, offline,
+    // recheck_needed, expired quality, revoked/missing source-meta, and confirmed-bad favorites
+    const now = 1_800_000_000_000
+    const mkEntry = (
+      id: string,
+      opts: {
+        favorite: boolean
+        primary?: boolean
+        ip?: string
+        liveStatus?: QualityNodeEntry['liveStatus']
+        recheckReason?: QualityNodeEntry['recheckReason']
+        fraudScore?: number
+        measuredAt?: number
+        country?: string
+      },
+    ): QualityNodeEntry => {
+      const base = createQualityEntry({
+        identity: id,
+        protocol: 'openvpn',
+        displayName: `OVPN TCP | ${id}`,
+        source: 'vpngate',
+        favorite: opts.favorite,
+      })
+      const applied = applyScreeningResult(
+        base,
+        {
+          exitIp: opts.ip ?? '203.0.113.10',
+          countryCode: opts.country ?? 'JP',
+          fraudScore: opts.fraudScore ?? 2,
+          residential: true,
+          speedMbps: 45,
+          delayMs: 80,
+        },
+        cond,
+        opts.measuredAt ?? now - 60_000,
+      ).entry
+      return {
+        ...applied,
+        favorite: opts.favorite,
+        primary: opts.primary,
+        liveStatus: opts.liveStatus ?? applied.liveStatus,
+        recheckReason: opts.recheckReason,
+      }
+    }
+
+    const p1 = mkEntry('OVPN TCP 198.51.100.1:443 AAAAAAAA', { favorite: true, primary: true, ip: '203.0.113.1' })
+    const b1 = mkEntry('OVPN TCP 198.51.100.2:443 BBBBBBBB', { favorite: true, primary: false, ip: '203.0.113.2' })
+    const candOnly = mkEntry('OVPN TCP 198.51.100.3:443 CCCCCCCC', { favorite: false, primary: true, ip: '203.0.113.3' })
+    const revokedPrimary = mkEntry('OVPN TCP 198.51.100.4:443 DDDDDDDD', { favorite: true, primary: true, ip: '203.0.113.4' })
+    const missingMetaFav = mkEntry('OVPN TCP 198.51.100.5:443 EEEEEEEE', { favorite: true, primary: true, ip: '203.0.113.5' })
+    const offlinePrimary = mkEntry('OVPN TCP 198.51.100.6:443 FFFFFFFF', { favorite: true, primary: true, ip: '203.0.113.6', liveStatus: 'offline' })
+    const recheckPrimary = mkEntry('OVPN TCP 198.51.100.7:443 11111111', { favorite: true, primary: true, ip: '203.0.113.7', liveStatus: 'recheck_needed', recheckReason: 'ip_changed' })
+    const expiredPrimary = mkEntry('OVPN TCP 198.51.100.8:443 22222222', { favorite: true, primary: true, ip: '203.0.113.8', measuredAt: now - 8 * 24 * 60 * 60 * 1000 })
+    const badFav = mkEntry('OVPN TCP 198.51.100.9:443 33333333', { favorite: true, primary: true, ip: '203.0.113.9', fraudScore: 9 })
+
+    const sourceEligibilityById = new Map<string, SourceQualificationStatus>([
+      [p1.identity, 'eligible'],
+      [b1.identity, 'eligible'],
+      [candOnly.identity, 'eligible'],
+      [revokedPrimary.identity, 'disqualified'],
+      [offlinePrimary.identity, 'eligible'],
+      [recheckPrimary.identity, 'eligible'],
+      [expiredPrimary.identity, 'eligible'],
+      [badFav.identity, 'eligible'],
+    ])
+
+    const sel = selectAutoFailoverCandidates({
+      entries: [b1, p1, candOnly, revokedPrimary, missingMetaFav, offlinePrimary, recheckPrimary, expiredPrimary, badFav],
+      conditions: cond,
+      sourceEligibilityById,
+      now,
+    })
+
+    expect(sel.primaries.map((e) => e.identity)).toEqual([p1.identity])
+    expect(sel.backups.map((e) => e.identity)).toEqual([b1.identity])
+    expect(sel.ordered.map((x) => `${x.tier}:${x.entry.identity}`)).toEqual([
+      `primary:${p1.identity}`,
+      `backup:${b1.identity}`,
+    ])
+    const exById = Object.fromEntries(sel.excluded.map((x) => [x.identity, x.reason]))
+    expect(exById[candOnly.identity]).toBe('not_favorite')
+    expect(exById[revokedPrimary.identity]).toBe('source_disqualified')
+    expect(exById[missingMetaFav.identity]).toBe('source_missing_meta')
+    expect(exById[offlinePrimary.identity]).toBe('live_offline')
+    expect(exById[recheckPrimary.identity]).toBe('live_recheck_needed')
+    expect(exById[expiredPrimary.identity]).toBe('quality_expired')
+    expect(exById[badFav.identity]).toBe('quality_rejected')
+
+    // loadArchive parses primary-lines.json (only for actual favorites!) and source-meta.json
+    const labelA = 'OVPN TCP | 45.0 Mbps / 80 ms | 住宅·风险2 | JP 东京 | 203.0.113.1 | AAAAAAAA'
+    const labelB = 'OVPN TCP | 40.0 Mbps / 90 ms | 住宅·风险2 | JP 大阪 | 203.0.113.2 | BBBBBBBB'
+    const sha256Hex = async (s: string) => {
+      const buf = await crypto.subtle.digest(
+        'SHA-256',
+        new TextEncoder().encode(s),
+      )
+      return Array.from(new Uint8Array(buf), (b) =>
+        b.toString(16).padStart(2, '0'),
+      ).join('')
+    }
+    const keyA = await sha256Hex(labelA)
+    const keyB = await sha256Hex(labelB)
+    const files = new Map<string, () => Promise<string>>([
+      ['stable-labels.json', async () => JSON.stringify({ [p1.identity]: labelA, [b1.identity]: labelB })],
+      [`favorites/${keyA}.json`, async () => ''],
+      ['primary-lines.json', async () => JSON.stringify({ version: 1, keys: [keyA, keyB], updatedAt: now })],
+      [
+        'source-meta.json',
+        async () =>
+          JSON.stringify({
+            version: 1,
+            entries: {
+              [p1.identity]: {
+                source: 'vpngate',
+                profileId: p1.identity,
+                configHash: 'F'.repeat(64),
+                country: 'JP',
+                advertisedBps: 850_000_000,
+                speedUnit: 'bps',
+                totalUsers: 12345,
+                qualification: 'eligible',
+                reason: 'ok',
+                observedAt: now,
+              },
+            },
+          }),
+      ],
+      [
+        'reports/2027-01-02_12-00-00_abcdef/results.csv',
+        async () =>
+          [
+            ['Profile', 'Status', 'ExitIP', 'FraudScore', 'Residential', 'Mbps', 'DelayMs', 'Country', 'Region', 'City', 'ASN', 'ASOrganization', 'Front', 'CheckedAt'],
+            [p1.identity, 'Passed', '203.0.113.1', '2', 'true', '45', '80', 'JP', 'Tokyo', 'Minato', 'AS123', 'ISP', 'HK-01', '2027-01-02T04:00:00Z'],
+            [b1.identity, 'Passed', '203.0.113.2', '2', 'true', '40', '90', 'JP', 'Osaka', 'Osaka', 'AS123', 'ISP', 'HK-01', '2027-01-02T04:00:00Z'],
+          ]
+            .map((cols) => cols.map((c) => `"${c}"`).join(','))
+            .join('\n'),
+      ],
+    ])
+    const loaded = await loadArchive(async () => files)
+    const recA = loaded.lines.find((l) => l.key === keyA)!
+    const recB = loaded.lines.find((l) => l.key === keyB)!
+    expect(recA.favorite).toBe(true)
+    expect(recA.primary).toBe(true)
+    expect(recA.sourceMeta?.advertisedBps).toBe(850_000_000)
+    expect(recA.sourceMeta?.totalUsers).toBe(12345)
+    // keyB was listed in primary-lines.json but is NOT favorited -> MUST NOT appear as primary!
+    expect(recB.favorite).toBe(false)
+    expect(recB.primary).toBe(false)
   })
 })

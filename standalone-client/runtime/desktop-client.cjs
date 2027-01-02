@@ -1007,6 +1007,8 @@ function readArchiveStamp(archiveDir) {
     statInfo('patrol-history.json'),
     statInfo('stable-labels.json'),
     statInfo('last-screen.json'),
+    statInfo('primary-lines.json'),
+    statInfo('source-meta.json'),
   ]
   let latestReport = null
   const reportsDir = path.join(root, 'reports')
@@ -1066,6 +1068,8 @@ function readArchiveSnapshot(archiveDir) {
   readAllowedFile('patrol-status.json')
   readAllowedFile('patrol-history.json')
   readAllowedFile('last-screen.json')
+  readAllowedFile('primary-lines.json')
+  readAllowedFile('source-meta.json')
 
   try {
     const favDir = path.join(root, 'favorites')
@@ -1383,6 +1387,16 @@ function buildDesktopClientScript(csrfToken, sessionHeaderName) {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Toggle favorite failed');
+      return data;
+    },
+    async togglePrimary(payload) {
+      const res = await fetch('/__engine/primary', {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload || {}),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Toggle primary failed');
       return data;
     },
     async readProfileProviders(uid) {
@@ -3541,6 +3555,14 @@ async function startDesktopClient(options = {}) {
         sessionAuth.assertAuthorized(req, { requireCsrf: true })
         const body = await readJsonBody(req, DEFAULT_MAX_BODY_BYTES)
         const result = await lineEngine.toggleFavorite(body)
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(result))
+        return
+      }
+      if (urlObj.pathname === '/__engine/primary' && req.method === 'POST') {
+        sessionAuth.assertAuthorized(req, { requireCsrf: true })
+        const body = await readJsonBody(req, DEFAULT_MAX_BODY_BYTES)
+        const result = lineEngine.togglePrimary(body)
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(result))
         return

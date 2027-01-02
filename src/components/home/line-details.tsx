@@ -49,6 +49,10 @@ export function LineDetails({
     pendingArchive: Archive | undefined
     deferred: boolean
   } | null>(null)
+  const [primaryOverride, setPrimaryOverride] = useState<{
+    key: string
+    primary: boolean
+  } | null>(null)
   const opSeqRef = useRef(0)
 
   const overrideActive = Boolean(
@@ -61,6 +65,50 @@ export function LineDetails({
   const effectiveFavorite = overrideActive
     ? favoriteOverride!.favorite
     : line.favorite
+
+  const effectivePrimary =
+    effectiveFavorite &&
+    (primaryOverride && primaryOverride.key === line.key
+      ? primaryOverride.primary
+      : Boolean(line.primary))
+
+  const handleTogglePrimary = async () => {
+    if (!bridge?.togglePrimary || busy || readOnly || !effectiveFavorite) return
+    const nextPrimary = !effectivePrimary
+    const seq = ++opSeqRef.current
+    setBusy(true)
+    setFeedback(null)
+    try {
+      const res = await bridge.togglePrimary({
+        key: line.key,
+        label: line.label,
+        primary: nextPrimary,
+      })
+      if (seq === opSeqRef.current && res.ok) {
+        setPrimaryOverride({ key: line.key, primary: res.primary })
+      }
+      await archiveCtx?.refresh?.()
+      if (seq === opSeqRef.current) {
+        setPrimaryOverride(null)
+        setFeedback({
+          tone: 'success',
+          text: res.primary
+            ? '已手动设为主力线路（不改动节点名称与当前链路）'
+            : '已取消主力标记（仍保留在收藏备用中）',
+        })
+      }
+    } catch (err) {
+      if (seq === opSeqRef.current) {
+        setPrimaryOverride(null)
+        setFeedback({
+          tone: 'error',
+          text: err instanceof Error ? err.message : String(err),
+        })
+      }
+    } finally {
+      if (seq === opSeqRef.current) setBusy(false)
+    }
+  }
 
   const handleToggleFavorite = async () => {
     if (!bridge?.toggleFavorite || busy || readOnly) return
@@ -84,6 +132,9 @@ export function LineDetails({
           pendingArchive,
           deferred: false,
         })
+        if (!res.favorite) {
+          setPrimaryOverride(null)
+        }
       }
       // D1 · P1-10: Hand off completion signaling to the shared coordinator's
       // single-flight per-`(uid, revision)` refresh promise so concurrent polls
@@ -160,6 +211,25 @@ export function LineDetails({
       : ''
 
   const liveObservedIp = observedIp?.trim() || ''
+  const sourceMetaLabel = (() => {
+    const sm = line.sourceMeta
+    if (!sm) return effectiveFavorite ? '无来源证据（仅可手选）' : ''
+    const speedStr =
+      sm.advertisedBps != null
+        ? `${Math.round(sm.advertisedBps / 1_000_000)} Mbps`
+        : '标称未知'
+    const usersStr =
+      sm.totalUsers != null
+        ? `累计 ${sm.totalUsers.toLocaleString()} 人`
+        : '人数未知'
+    const statusStr =
+      sm.qualification === 'eligible'
+        ? '来源合格'
+        : sm.qualification === 'disqualified'
+          ? '来源已越线（仅可手选）'
+          : '来源资料不足（仅可手选）'
+    return `${sm.source.toUpperCase()} · ${speedStr} · ${usersStr} · ${statusStr}`
+  })()
   // Round 34 E1 memo: Keep clicked patrol check IP strictly bound to `check?.ip`
   // and render any live active-route observation separately as "当前实测 IP".
   const rows = readOnly
@@ -174,6 +244,8 @@ export function LineDetails({
       ]
     : [
         [text.area, line.location],
+        ...(effectivePrimary ? [['路线角色', '手动主力']] : []),
+        ...(sourceMetaLabel ? [['来源与标称', sourceMetaLabel]] : []),
         [text.cachedIp, line.ip || '—'],
         [text.protocol, 'OpenVPN · ' + line.protocol],
         [text.measured, timeOf(line.measured)],
@@ -202,6 +274,15 @@ export function LineDetails({
       <div>
         <strong>{text.detail}</strong>
         <span className="line-detail-actions">
+          {!readOnly && effectiveFavorite && bridge?.togglePrimary && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleTogglePrimary()}
+            >
+              {effectivePrimary ? '取消主力' : '设为主力'}
+            </button>
+          )}
           {!readOnly && bridge?.toggleFavorite && (
             <button
               type="button"

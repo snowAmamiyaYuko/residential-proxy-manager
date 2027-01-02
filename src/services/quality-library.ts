@@ -24,6 +24,28 @@ export type RecheckReason =
   | 'incomplete_measurement'
   | 'patrol_uncertain'
 
+export type SourceQualificationStatus =
+  | 'eligible'
+  | 'disqualified'
+  | 'invalid_meta'
+  | 'missing_meta'
+  | 'fingerprint_mismatch'
+  | 'expired'
+
+export interface SourceMetaRecord {
+  source: string
+  profileId: string
+  configHash: string
+  proxyFingerprint?: string
+  country: string
+  advertisedBps: number | null
+  speedUnit: string
+  totalUsers: number | null
+  qualification: 'eligible' | 'disqualified' | 'invalid_meta'
+  reason?: string
+  observedAt: number
+}
+
 export interface ScreeningConditions {
   maxFraudScore: number
   requireResidential: boolean
@@ -32,6 +54,8 @@ export interface ScreeningConditions {
   publishMode: PublishMode
   publishLimit: number
   retestCooldownMs: number
+  /** Optional real-exit country ISO-2 whitelist (e.g. `['JP']`). */
+  targetCountries?: string[]
 }
 
 export interface ExitIpObservation {
@@ -44,6 +68,7 @@ export interface ExitIpObservation {
 export interface QualityAssessment {
   status: QualityStatus
   exitIp?: string
+  country?: string
   fraudScore?: number
   residential?: boolean | null
   speedMbps?: number | null
@@ -57,6 +82,8 @@ export interface QualityNodeEntry {
   displayName: string
   source: string
   favorite: boolean
+  /** User-designated manual primary flag (R27-02); only valid when `favorite === true`. */
+  primary?: boolean
   liveStatus: LiveNodeStatus
   recheckReason?: RecheckReason
   inLatestRound?: boolean
@@ -77,6 +104,8 @@ export interface QualityNodeEntry {
 
 export interface ScreeningMeasurement {
   exitIp?: string | null
+  /** Real exit ISO-2 country code (e.g. `'JP'`). Display `location` never vetoes. */
+  countryCode?: string | null
   location?: string
   fraudScore?: number | string | null
   residential?: boolean | string | null
@@ -373,11 +402,30 @@ export function evaluateCoreQuality(
     reasons.push('invalid_fraud_score')
   }
   if (residential === undefined) reasons.push('missing_residential_flag')
+  const targetCountries = Array.isArray(conditions.targetCountries)
+    ? conditions.targetCountries
+        .map((c) => String(c || '').trim().toUpperCase())
+        .filter(Boolean)
+    : []
+  const measuredCountry =
+    typeof measurement.countryCode === 'string'
+      ? measurement.countryCode.trim().toUpperCase()
+      : ''
+  if (targetCountries.length > 0 && !measuredCountry) {
+    reasons.push('missing_exit_country')
+  }
   if (reasons.length > 0) {
     return { verdict: 'incomplete', pruneEligible: false, reasons }
   }
 
   const coreFailures: string[] = []
+  if (
+    targetCountries.length > 0 &&
+    measuredCountry &&
+    !targetCountries.includes(measuredCountry)
+  ) {
+    coreFailures.push('exit_country_mismatch')
+  }
   if (score > conditions.maxFraudScore) {
     coreFailures.push('fraud_score_exceeded')
   }
@@ -675,6 +723,11 @@ export function applyScreeningResult(
   const prevLiveTs = effectiveLiveTimestamp(entry)
   const score = parseFraudScore(measurement.fraudScore)
   const residential = parseResidentialFlag(measurement.residential)
+  const measuredCountry =
+    typeof measurement.countryCode === 'string' &&
+    measurement.countryCode.trim()
+      ? measurement.countryCode.trim().toUpperCase()
+      : undefined
 
   // A2-2 (P1-07): Late screening data OR a screening whose IPPure observation
   // (`ipObsTs`) preceded a newer patrol IP-change/offline/incomplete observation
@@ -700,6 +753,7 @@ export function applyScreeningResult(
       next.lastPassed = {
         status: 'passed',
         exitIp: observedIp,
+        ...(measuredCountry ? { country: measuredCountry } : {}),
         fraudScore: score,
         residential: residential ?? null,
         speedMbps: measurement.speedMbps ?? null,
@@ -747,6 +801,7 @@ export function applyScreeningResult(
     next.quality = {
       status: 'rejected',
       exitIp: observedIp,
+      ...(measuredCountry ? { country: measuredCountry } : {}),
       fraudScore: score,
       residential: residential ?? null,
       speedMbps: measurement.speedMbps ?? null,
@@ -767,6 +822,7 @@ export function applyScreeningResult(
     next.quality = {
       status: 'unverified',
       exitIp: observedIp,
+      ...(measuredCountry ? { country: measuredCountry } : {}),
       fraudScore: score,
       residential: residential ?? null,
       speedMbps: measurement.speedMbps ?? null,
@@ -783,6 +839,7 @@ export function applyScreeningResult(
   const passedAssessment: QualityAssessment = {
     status: 'passed',
     exitIp: observedIp,
+    ...(measuredCountry ? { country: measuredCountry } : {}),
     fraudScore: score,
     residential: residential ?? null,
     speedMbps: measurement.speedMbps ?? null,
@@ -1012,6 +1069,157 @@ export function selectPublishableEntries(
     conditions,
     ...options,
   }).selected
+}
+
+export interface AutoFailoverCandidate {
+  entry: QualityNodeEntry
+  tier: 'primary' | 'backup'
+}
+
+export interface AutoFailoverExclusion {
+  identity: string
+  reason: string
+}
+
+export interface AutoFailoverSelection {
+  primaries: QualityNodeEntry[]
+  backups: QualityNodeEntry[]
+  ordered: AutoFailoverCandidate[]
+  excluded: AutoFailoverExclusion[]
+}
+
+export interface AutoFailoverSelectionInput {
+  entries: QualityNodeEntry[]
+  conditions: ScreeningConditions
+  /**
+   * Explicit set of user-designated primary identities (uppercase).
+   * Combined with `entry.primary === true`; unfavorited entries are NEVER promoted.
+   */
+  primaryIds?: ReadonlySet<string> | readonly string[]
+  /**
+   * Authoritative per-identity source qualification status (R27-02).
+   * Only entries explicitly marked `'eligible'` may take over automatically;
+   * missing/revoked/expired/fingerprint-mismatched entries are excluded.
+   */
+  sourceEligibilityById: ReadonlyMap<string, SourceQualificationStatus> | Record<string, SourceQualificationStatus>
+  /** Maximum age in ms for quality evidence to be considered fresh (default 7 days). */
+  maxQualityAgeMs?: number
+  now?: number
+}
+
+const DEFAULT_AUTO_FAILOVER_QUALITY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+
+/**
+ * R27-02 automatic failover candidate classifier (shared domain truth):
+ * - Tier 1 (`primary`): user-designated primary favorites that are online,
+ *   hold fresh core-quality `passed` verdicts matching current `conditions`,
+ *   AND pass current `sourceEligibilityById === 'eligible'`.
+ * - Tier 2 (`backup`): other online favorites meeting the exact same quality
+ *   and source eligibility gates.
+ * - Unfavorited candidates, offline lines, patrol-only-ok lines without passed
+ *   quality, recheck_needed / IP-changed / rejected / expired lines, and
+ *   missing/revoked/tampered source entries are strictly excluded (never auto-takeover).
+ */
+export function selectAutoFailoverCandidates(
+  input: AutoFailoverSelectionInput,
+): AutoFailoverSelection {
+  const deduped = deduplicateByIdentity(input.entries)
+  const primarySet = toUpperIdSet(input.primaryIds) ?? new Set<string>()
+  const now =
+    typeof input.now === 'number' && Number.isFinite(input.now)
+      ? input.now
+      : Date.now()
+  const maxQualityAgeMs =
+    typeof input.maxQualityAgeMs === 'number' &&
+    Number.isFinite(input.maxQualityAgeMs) &&
+    input.maxQualityAgeMs > 0
+      ? input.maxQualityAgeMs
+      : DEFAULT_AUTO_FAILOVER_QUALITY_MAX_AGE_MS
+
+  const lookupSourceStatus = (id: string): SourceQualificationStatus => {
+    if (input.sourceEligibilityById instanceof Map) {
+      return input.sourceEligibilityById.get(id) ?? 'missing_meta'
+    }
+    return (
+      (input.sourceEligibilityById as Record<string, SourceQualificationStatus>)[
+        id
+      ] ?? 'missing_meta'
+    )
+  }
+
+  const primaries: QualityNodeEntry[] = []
+  const backups: QualityNodeEntry[] = []
+  const excluded: AutoFailoverExclusion[] = []
+
+  for (const entry of deduped) {
+    const id = entry.identity.trim().toUpperCase()
+    if (!entry.favorite) {
+      excluded.push({ identity: id, reason: 'not_favorite' })
+      continue
+    }
+    const sourceStatus = lookupSourceStatus(id)
+    if (sourceStatus !== 'eligible') {
+      excluded.push({ identity: id, reason: `source_${sourceStatus}` })
+      continue
+    }
+    if (entry.liveStatus !== 'online') {
+      excluded.push({ identity: id, reason: `live_${entry.liveStatus}` })
+      continue
+    }
+    if (entry.recheckReason) {
+      excluded.push({ identity: id, reason: `recheck_${entry.recheckReason}` })
+      continue
+    }
+    if (isRejectedForPublish(entry) || entry.quality.status !== 'passed') {
+      excluded.push({ identity: id, reason: `quality_${entry.quality.status}` })
+      continue
+    }
+    const currentIp = normalizeIp(entry.currentExitIp)
+    const qualityIp = normalizeIp(entry.quality.exitIp)
+    if (!qualityIp || (currentIp && currentIp !== qualityIp)) {
+      excluded.push({ identity: id, reason: 'exit_ip_unverified_or_changed' })
+      continue
+    }
+    const measuredAt = entry.quality.measuredAt
+    if (
+      typeof measuredAt !== 'number' ||
+      !Number.isFinite(measuredAt) ||
+      now - measuredAt > maxQualityAgeMs
+    ) {
+      excluded.push({ identity: id, reason: 'quality_expired' })
+      continue
+    }
+    const verdict = evaluateCoreQuality(
+      {
+        exitIp: entry.quality.exitIp,
+        countryCode: entry.quality.country,
+        fraudScore: entry.quality.fraudScore,
+        residential: entry.quality.residential,
+        speedMbps: entry.quality.speedMbps,
+        delayMs: entry.quality.delayMs,
+      },
+      input.conditions,
+    )
+    if (verdict.verdict !== 'passed') {
+      excluded.push({
+        identity: id,
+        reason: `conditions_${verdict.reasons.join('+') || verdict.verdict}`,
+      })
+      continue
+    }
+
+    const isPrimary = Boolean(entry.primary) || primarySet.has(id)
+    if (isPrimary) primaries.push({ ...entry, primary: true })
+    else backups.push({ ...entry, primary: false })
+  }
+
+  primaries.sort(comparePublishCandidates)
+  backups.sort(comparePublishCandidates)
+  const ordered: AutoFailoverCandidate[] = [
+    ...primaries.map((entry) => ({ entry, tier: 'primary' as const })),
+    ...backups.map((entry) => ({ entry, tier: 'backup' as const })),
+  ]
+  return { primaries, backups, ordered, excluded }
 }
 
 function mapArchivePatrolState(state: Check['state']): PatrolOutcome['state'] {

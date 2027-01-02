@@ -10,13 +10,20 @@ const { createHash, randomBytes, randomUUID } = require('node:crypto')
 const { performance } = require('node:perf_hooks')
 
 const {
+  SOURCE_META_MAX_AGE_MS,
+  DEFAULT_SOURCE_COUNTRIES,
+  DEFAULT_MIN_ADVERTISED_MBPS,
+  DEFAULT_MAX_TOTAL_USERS,
   atomicWrite,
+  computeProxyConfigFingerprint,
+  evaluateSourceQualification,
   fetchVpnGateCandidates,
   httpGetViaProxy,
   httpGetViaProxyWithMeta,
   httpsDownloadViaProxy,
   loadCachedOvpnCandidates,
   probeEndpointViaProxy,
+  readSourceMetaStore,
 } = require('./ovpn-feed.cjs')
 const {
   buildFavoriteRef,
@@ -807,6 +814,7 @@ function syncScreeningQualityState({
       baseEntry,
       {
         exitIp: row.ExitIP ?? null,
+        countryCode: row.Country ?? null,
         location,
         fraudScore: row.FraudScore ?? null,
         residential: row.Residential ?? null,
@@ -857,26 +865,105 @@ function syncScreeningQualityState({
   return { state, appliedOutcomes, cooldownClears }
 }
 
+function readPrimaryKeys(engineDir) {
+  const file = path.join(engineDir, 'primary-lines.json')
+  const raw = readJsonSafe(file, null)
+  if (!raw || !Array.isArray(raw.keys)) return []
+  const seen = new Set()
+  const out = []
+  for (const k of raw.keys) {
+    if (typeof k === 'string' && /^[a-f0-9]{64}$/.test(k) && !seen.has(k)) {
+      seen.add(k)
+      out.push(k)
+    }
+  }
+  return out
+}
+
+function writePrimaryKeys(engineDir, keys, now = Date.now()) {
+  const seen = new Set()
+  const clean = []
+  for (const k of keys || []) {
+    if (typeof k === 'string' && /^[a-f0-9]{64}$/.test(k) && !seen.has(k)) {
+      seen.add(k)
+      clean.push(k)
+    }
+  }
+  atomicWrite(
+    path.join(engineDir, 'primary-lines.json'),
+    JSON.stringify({ version: 1, keys: clean, updatedAt: now }, null, 2),
+  )
+  return clean
+}
+
+function readEffectivePrimaryKeys(engineDir) {
+  const favDir = path.join(engineDir, 'favorites')
+  const existingFavs = new Set()
+  if (fs.existsSync(favDir)) {
+    for (const entry of fs.readdirSync(favDir, { withFileTypes: true })) {
+      if (entry.isFile() && /^[a-f0-9]{64}\.json$/.test(entry.name)) {
+        existingFavs.add(entry.name.slice(0, 64))
+      }
+    }
+  }
+  return readPrimaryKeys(engineDir).filter((k) => existingFavs.has(k))
+}
+
 /**
- * Selects screening candidates respecting persisted `quality-state.json`
- * re-screen markers (IP drift / offline recovery) AND 30-day cooldowns (A2).
+ * Selects screening candidates respecting R27-02 source qualification (when
+ * `sourceMeta` / `enforceSourceGate` is provided), persisted `quality-state.json`
+ * re-screen markers (IP drift / offline recovery), AND 30-day cooldowns (A2).
+ *
+ * When source gate is enforced, EVERY candidate (normal, favorite, primary,
+ * forced-recheck) must hold valid, unexpired, fingerprint-matching `source-meta`
+ * before entering automatic screening. Disqualified/missing-meta items remain
+ * visible for manual selection and are never deleted here.
  */
 function planScreeningCandidates({
   cached,
   favoriteIds = new Set(),
   cooldowns = new Set(),
   qualityState,
+  sourceMeta = null,
+  enforceSourceGate = Boolean(sourceMeta),
+  sourceCountries = DEFAULT_SOURCE_COUNTRIES,
+  minAdvertisedMbps = DEFAULT_MIN_ADVERTISED_MBPS,
+  maxTotalUsers = DEFAULT_MAX_TOTAL_USERS,
+  sourceMetaMaxAgeMs = SOURCE_META_MAX_AGE_MS,
   now = Date.now(),
   qualityLib,
 }) {
   const toTest = []
   const skippedByCooldown = []
+  const skippedBySourceGate = []
   const recheckForced = []
   const entries = qualityState?.entries || {}
+  const metaEntries = sourceMeta?.entries || {}
 
   for (const item of cached || []) {
     const id = String(item?.node?.name || '').trim().toUpperCase()
     if (!id) continue
+    if (enforceSourceGate) {
+      const qual = evaluateSourceQualification(metaEntries[id], {
+        expectedConfigHash: item.contentHash || '',
+        expectedProxyFingerprint:
+          item.proxyFingerprint || computeProxyConfigFingerprint(item.node),
+        hashMatchesFilename: item.hashMatchesFilename,
+        countries: sourceCountries,
+        minAdvertisedMbps,
+        maxTotalUsers,
+        maxAgeMs: sourceMetaMaxAgeMs,
+        now,
+      })
+      if (!qual.eligible) {
+        skippedBySourceGate.push({
+          id,
+          status: qual.status,
+          reason: qual.reason,
+        })
+        continue
+      }
+    }
     if (favoriteIds.has(id)) {
       toTest.push(item.node)
       continue
@@ -910,7 +997,7 @@ function planScreeningCandidates({
     toTest.push(item.node)
   }
 
-  return { toTest, skippedByCooldown, recheckForced }
+  return { toTest, skippedByCooldown, skippedBySourceGate, recheckForced }
 }
 
 function getExcludedFavoriteKeysFromQualityState({
@@ -1555,14 +1642,22 @@ async function screenCandidateWithDeps({
       signal?.throwIfAborted?.()
     }
 
+    const targetCountries =
+      Array.isArray(cond.targetCountries) && cond.targetCountries.length > 0
+        ? cond.targetCountries
+        : Array.isArray(cond.countries) && cond.countries.length > 0
+          ? cond.countries
+          : DEFAULT_SOURCE_COUNTRIES
+
     const coreCheck = qualityLib.evaluateCoreQuality(
       {
         exitIp: row.ExitIP,
+        countryCode: row.Country,
         fraudScore: row.FraudScore,
         residential: row.Residential,
         delayMs: row.DelayMs,
       },
-      { ...cond, minMbps: 0 },
+      { ...cond, minMbps: 0, targetCountries },
     )
     if (coreCheck.verdict !== 'passed') {
       row.Status = 'Filtered'
@@ -1572,6 +1667,7 @@ async function screenCandidateWithDeps({
     }
 
     // Enrich passed node location with ip-api.com lang=zh-CN (regionName + city)
+    // Display city/region enrichment NEVER vetoes qualification (R27-02).
     const ipApiGeo = await lookupGeoFn(row.ExitIP, entryPort, signal)
     if (ipApiGeo) {
       if (ipApiGeo.countryCode) row.Country = ipApiGeo.countryCode
@@ -1597,12 +1693,13 @@ async function screenCandidateWithDeps({
     const fullCheck = qualityLib.evaluateCoreQuality(
       {
         exitIp: row.ExitIP,
+        countryCode: row.Country,
         fraudScore: row.FraudScore,
         residential: row.Residential,
         speedMbps: row.Mbps,
         delayMs: row.DelayMs,
       },
-      cond,
+      { ...cond, targetCountries },
     )
     row.Status = fullCheck.verdict === 'passed' ? 'Passed' : 'Filtered'
     if (fullCheck.verdict !== 'passed') {
@@ -1633,6 +1730,8 @@ async function settleScreeningRound({
   rows,
   byProfileId,
   conditions: cond,
+  sourceMeta = null,
+  enforceSourceGate = Boolean(sourceMeta),
   publishBaseline,
   onPublishExits,
   verifyPublishBaseline,
@@ -1771,6 +1870,8 @@ async function settleScreeningRound({
       labels,
       qualityState: qualityStateAfter,
       conditions: cond,
+      sourceMeta,
+      enforceSourceGate,
       now,
       qualityLib,
     })
@@ -1895,11 +1996,18 @@ function buildEnginePublishPlan({
   labels = {},
   qualityState,
   conditions,
+  sourceMeta = null,
+  enforceSourceGate = Boolean(sourceMeta),
+  sourceCountries = DEFAULT_SOURCE_COUNTRIES,
+  minAdvertisedMbps = DEFAULT_MIN_ADVERTISED_MBPS,
+  maxTotalUsers = DEFAULT_MAX_TOTAL_USERS,
+  sourceMetaMaxAgeMs = SOURCE_META_MAX_AGE_MS,
   activeProtectedNames = [],
   now = Date.now(),
   qualityLib,
 }) {
   const stateEntries = qualityState?.entries || {}
+  const metaEntries = sourceMeta?.entries || {}
   const entryById = new Map()
   const sourceById = new Map()
   const nameToIdentity = new Map()
@@ -1938,6 +2046,24 @@ function buildEnginePublishPlan({
   for (const row of passedRows || []) {
     const identity = String(row?.Profile || '').trim().toUpperCase()
     if (!identity) continue
+    const item = byProfileId?.get?.(identity)
+    // R27-02: Re-verify source qualification & full config fingerprint before
+    // admitting a non-favorite candidate into automatic round publication.
+    if (enforceSourceGate && !entryById.get(identity)?.favorite) {
+      const qual = evaluateSourceQualification(metaEntries[identity], {
+        expectedConfigHash: item?.contentHash || '',
+        expectedProxyFingerprint:
+          item?.proxyFingerprint ||
+          (item?.node ? computeProxyConfigFingerprint(item.node) : ''),
+        hashMatchesFilename: item?.hashMatchesFilename,
+        countries: sourceCountries,
+        minAdvertisedMbps,
+        maxTotalUsers,
+        maxAgeMs: sourceMetaMaxAgeMs,
+        now,
+      })
+      if (!qual.eligible) continue
+    }
     const name = labels[identity] || formatDisplayLabel(row)
     currentRoundPassedIds.add(identity)
 
@@ -1963,6 +2089,7 @@ function buildEnginePublishPlan({
         created,
         {
           exitIp: row.ExitIP ?? null,
+          countryCode: row.Country ?? null,
           fraudScore: row.FraudScore ?? null,
           residential: row.Residential ?? null,
           speedMbps: Number.isFinite(row.Mbps) ? row.Mbps : null,
@@ -1977,7 +2104,6 @@ function buildEnginePublishPlan({
     entryById.set(identity, entry)
     nameToIdentity.set(name, identity)
 
-    const item = byProfileId?.get?.(identity)
     if (item && !sourceById.has(identity)) {
       sourceById.set(identity, {
         node: { ...item.node, name },
@@ -2029,6 +2155,155 @@ function buildEnginePublishPlan({
     publishRefs,
     excludedFavoriteKeys,
   }
+}
+
+/**
+ * R27-02 engine-level automatic failover candidate selector:
+ * Re-verifies every persisted favorite's actual proxy config fingerprint against
+ * `source-meta.json` (plus threshold & expiry checks), combines with persisted
+ * `primary-lines.json` and `quality-state.json`, and delegates to
+ * `qualityLib.selectAutoFailoverCandidates`.
+ */
+function selectEngineAutoFailoverCandidates({
+  engineDir,
+  favorites = null,
+  labels = null,
+  qualityState = null,
+  sourceMeta = null,
+  primaryKeys = null,
+  conditions,
+  sourceCountries = DEFAULT_SOURCE_COUNTRIES,
+  minAdvertisedMbps = DEFAULT_MIN_ADVERTISED_MBPS,
+  maxTotalUsers = DEFAULT_MAX_TOTAL_USERS,
+  sourceMetaMaxAgeMs = SOURCE_META_MAX_AGE_MS,
+  maxQualityAgeMs,
+  now = Date.now(),
+  qualityLib,
+  composerLib,
+}) {
+  const favNodes = Array.isArray(favorites)
+    ? favorites
+    : readFavoriteNodes(engineDir)
+  const effectiveLabels =
+    labels || readJsonSafe(path.join(engineDir, 'stable-labels.json'), {})
+  const qState = qualityState || readQualityState(engineDir)
+  const metaStore =
+    sourceMeta || readSourceMetaStore(path.join(engineDir, 'source-meta.json'))
+  const metaEntries = metaStore?.entries || {}
+  const effectivePrimaryKeySet = new Set(
+    Array.isArray(primaryKeys) ? primaryKeys : readEffectivePrimaryKeys(engineDir),
+  )
+
+  const cachedById = new Map()
+  for (const item of loadCachedOvpnCandidates(path.join(engineDir, 'profiles'))) {
+    const id = String(item?.node?.name || '').trim().toUpperCase()
+    if (id) cachedById.set(id, item)
+  }
+
+  const primaryIds = new Set()
+  const sourceEligibilityById = new Map()
+  const entryById = new Map()
+
+  for (const [id, entry] of Object.entries(qState?.entries || {})) {
+    if (!entry) continue
+    entryById.set(id.toUpperCase(), {
+      ...structuredClone(entry),
+      identity: id.toUpperCase(),
+      favorite: false,
+      primary: false,
+    })
+  }
+
+  for (const fav of favNodes) {
+    if (!fav?.name) continue
+    const refKey = sha256(fav.name)
+    const { identity, protocol } = resolveNodeIdentity(
+      fav,
+      effectiveLabels,
+      qualityLib,
+      composerLib,
+    )
+    if (!identity) continue
+    const upperId = identity.toUpperCase()
+    const isPrimary = effectivePrimaryKeySet.has(refKey)
+    if (isPrimary) primaryIds.add(upperId)
+
+    const existing = entryById.get(upperId)
+    const merged = existing
+      ? {
+          ...existing,
+          displayName: fav.name,
+          favorite: true,
+          primary: isPrimary,
+        }
+      : {
+          ...qualityLib.createQualityEntry({
+            identity: upperId,
+            protocol,
+            displayName: fav.name,
+            source: protocol === 'https' ? 'urnetwork' : 'engine',
+            favorite: true,
+          }),
+          primary: isPrimary,
+        }
+    entryById.set(upperId, merged)
+
+    const cachedItem = cachedById.get(upperId)
+    const favFp = computeProxyConfigFingerprint(fav)
+    const qual = evaluateSourceQualification(metaEntries[upperId], {
+      ...(cachedItem
+        ? {
+            expectedConfigHash: cachedItem.contentHash,
+            hashMatchesFilename: cachedItem.hashMatchesFilename,
+          }
+        : {}),
+      expectedProxyFingerprint: favFp,
+      countries: sourceCountries,
+      minAdvertisedMbps,
+      maxTotalUsers,
+      maxAgeMs: sourceMetaMaxAgeMs,
+      now,
+    })
+    sourceEligibilityById.set(upperId, qual.status)
+  }
+
+  for (const id of entryById.keys()) {
+    if (sourceEligibilityById.has(id)) continue
+    const cachedItem = cachedById.get(id)
+    const qual = evaluateSourceQualification(metaEntries[id], {
+      ...(cachedItem
+        ? {
+            expectedConfigHash: cachedItem.contentHash,
+            expectedProxyFingerprint: cachedItem.proxyFingerprint,
+            hashMatchesFilename: cachedItem.hashMatchesFilename,
+          }
+        : {}),
+      countries: sourceCountries,
+      minAdvertisedMbps,
+      maxTotalUsers,
+      maxAgeMs: sourceMetaMaxAgeMs,
+      now,
+    })
+    sourceEligibilityById.set(id, qual.status)
+  }
+
+  const effectiveCond = {
+    ...conditions,
+    targetCountries:
+      Array.isArray(conditions?.targetCountries) &&
+      conditions.targetCountries.length > 0
+        ? conditions.targetCountries
+        : sourceCountries,
+  }
+
+  return qualityLib.selectAutoFailoverCandidates({
+    entries: [...entryById.values()],
+    conditions: effectiveCond,
+    primaryIds,
+    sourceEligibilityById,
+    maxQualityAgeMs,
+    now,
+  })
 }
 
 function formatDisplayLabel(row) {
@@ -3444,15 +3719,18 @@ function createLineEngine({
             try {
               const feed = await fetchVpnGateCandidates({
                 profilesDir,
+                sourceMetaFile: path.join(engineDir, 'source-meta.json'),
                 proxyPort: entry.port,
-                countries: cond.countries || ['JP'],
-                maxTotalUsers: cond.maxTotalUsers ?? 100000,
-                minAdvertisedMbps: cond.minAdvertisedMbps ?? 700,
+                countries: cond.countries || DEFAULT_SOURCE_COUNTRIES,
+                maxTotalUsers: cond.maxTotalUsers ?? DEFAULT_MAX_TOTAL_USERS,
+                minAdvertisedMbps:
+                  cond.minAdvertisedMbps ?? DEFAULT_MIN_ADVERTISED_MBPS,
+                now: nowFn(),
                 signal,
               })
               writeLog(
                 'INFO',
-                `VPN Gate feed fetched: eligible=${feed.eligible}, added=${feed.added}`,
+                `VPN Gate feed fetched: eligible=${feed.eligible}, disqualified=${feed.disqualified}, invalidMeta=${feed.invalidMeta}, added=${feed.added}, metaRevoked=${feed.metaRevoked}`,
               )
             } catch (err) {
               if (signal.aborted) throw err
@@ -3484,6 +3762,9 @@ function createLineEngine({
           )
           const cooldowns = readActiveCooldowns(engineDir)
           const qualityStateBefore = readQualityState(engineDir)
+          const sourceMetaStore = readSourceMetaStore(
+            path.join(engineDir, 'source-meta.json'),
+          )
           const cached = loadCachedOvpnCandidates(profilesDir)
 
           for (const item of cached) {
@@ -3494,6 +3775,12 @@ function createLineEngine({
             favoriteIds: favIds,
             cooldowns,
             qualityState: qualityStateBefore,
+            sourceMeta: sourceMetaStore,
+            enforceSourceGate: true,
+            sourceCountries: cond.countries || DEFAULT_SOURCE_COUNTRIES,
+            minAdvertisedMbps:
+              cond.minAdvertisedMbps ?? DEFAULT_MIN_ADVERTISED_MBPS,
+            maxTotalUsers: cond.maxTotalUsers ?? DEFAULT_MAX_TOTAL_USERS,
             now: nowFn(),
             qualityLib,
           })
@@ -3584,6 +3871,14 @@ function createLineEngine({
           rows,
           byProfileId,
           conditions: cond,
+          ...(typeof _screenProbe === 'function'
+            ? {}
+            : {
+                sourceMeta: readSourceMetaStore(
+                  path.join(engineDir, 'source-meta.json'),
+                ),
+                enforceSourceGate: true,
+              }),
           publishBaseline,
           onPublishExits,
           verifyPublishBaseline,
@@ -3904,12 +4199,21 @@ function createLineEngine({
       } else {
         fs.rmSync(favFile, { force: true })
       }
-      // Keep quality-state.json favorite flag in sync on unfavorite
+      // Keep quality-state.json favorite & primary flags in sync on unfavorite (R27-02)
+      const prevPrimaries = readPrimaryKeys(engineDir)
+      if (prevPrimaries.includes(hash)) {
+        writePrimaryKeys(
+          engineDir,
+          prevPrimaries.filter((k) => k !== hash),
+          nowFn(),
+        )
+      }
       const qState = readQualityState(engineDir)
       let qChanged = false
       for (const entry of Object.values(qState.entries)) {
         if (entry?.displayName && sha256(entry.displayName) === hash) {
           entry.favorite = false
+          entry.primary = false
           qChanged = true
         }
       }
@@ -4106,6 +4410,75 @@ function createLineEngine({
     }
   }
 
+  /**
+   * R27-02: Independently persist user-designated manual primary favorites
+   * (`primary-lines.json` + mirrored `quality-state.json` flag) without mutating
+   * node display names, proxy groups, base user YAML, or active chain selection.
+   */
+  function togglePrimary({ key, label, primary }) {
+    const cleanLabel = typeof label === 'string' ? label.trim() : ''
+    const hash =
+      typeof key === 'string' && /^[a-f0-9]{64}$/.test(key)
+        ? key
+        : cleanLabel
+          ? sha256(cleanLabel)
+          : ''
+    if (!hash) throw new Error('无效的线路标识。')
+
+    const wantPrimary = Boolean(primary)
+    const favFile = path.join(engineDir, 'favorites', `${hash}.json`)
+    if (wantPrimary && !fs.existsSync(favFile)) {
+      const err = new Error('只有已收藏线路才能手动设为主力。')
+      err.code = 'PRIMARY_REQUIRES_FAVORITE'
+      err.statusCode = 400
+      throw err
+    }
+
+    const currentKeys = readEffectivePrimaryKeys(engineDir)
+    const nextKeys = wantPrimary
+      ? currentKeys.includes(hash)
+        ? currentKeys
+        : [...currentKeys, hash]
+      : currentKeys.filter((k) => k !== hash)
+    writePrimaryKeys(engineDir, nextKeys, nowFn())
+
+    const qState = readQualityState(engineDir)
+    let qChanged = false
+    for (const entry of Object.values(qState.entries)) {
+      if (entry?.displayName && sha256(entry.displayName) === hash) {
+        entry.primary = wantPrimary
+        qChanged = true
+      }
+    }
+    if (qChanged) writeQualityState(engineDir, qState)
+
+    writeLog(
+      'INFO',
+      `${wantPrimary ? 'Designated' : 'Cleared'} manual primary favorite (${hash.slice(0, 8)}, totalPrimaries=${nextKeys.length}).`,
+    )
+    return {
+      ok: true,
+      key: hash,
+      primary: wantPrimary,
+      primaryKeys: nextKeys,
+    }
+  }
+
+  function getAutoFailoverCandidates(options = {}) {
+    return selectEngineAutoFailoverCandidates({
+      engineDir,
+      conditions,
+      sourceCountries: conditions.countries || DEFAULT_SOURCE_COUNTRIES,
+      minAdvertisedMbps:
+        conditions.minAdvertisedMbps ?? DEFAULT_MIN_ADVERTISED_MBPS,
+      maxTotalUsers: conditions.maxTotalUsers ?? DEFAULT_MAX_TOTAL_USERS,
+      now: options.now ?? nowFn(),
+      maxQualityAgeMs: options.maxQualityAgeMs,
+      qualityLib,
+      composerLib,
+    })
+  }
+
   // E3 · UI-05: Lightweight stat-signature cache for `getStatus()` counts &
   // history fallback so 1.5s status polls never synchronously re-parse all
   // `.ovpn`, `favorites/*.json`, `retest-cooldown/*.json`, or `patrol-history.json`
@@ -4275,8 +4648,10 @@ function createLineEngine({
         nextAutoRunAt: screenSched.nextAutoRunAt,
       },
       conditions: { ...conditions },
+      primaries: readEffectivePrimaryKeys(engineDir),
       counts: {
         favorites: favCount,
+        primaries: readEffectivePrimaryKeys(engineDir).length,
         cachedProfiles: cachedCount,
         frozenCooldowns: frozenCount,
       },
@@ -4366,6 +4741,8 @@ function createLineEngine({
     runScheduledTick,
     updateConditions,
     toggleFavorite,
+    togglePrimary,
+    getAutoFailoverCandidates,
     startPatrol,
     stopPatrol,
     startScreen,
@@ -4397,6 +4774,10 @@ module.exports = {
   readExcludedIdentitiesForEngine,
   checkDiskFavoriteIdentityConflict,
   buildEnginePublishPlan,
+  readPrimaryKeys,
+  writePrimaryKeys,
+  readEffectivePrimaryKeys,
+  selectEngineAutoFailoverCandidates,
   createServiceRateLimiter,
   createIpGeoCache,
   preProbeScreeningCandidates,

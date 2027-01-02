@@ -630,6 +630,7 @@ fn route_for_action(action: &str) -> Result<(reqwest::Method, &'static str)> {
         "stopScreen" => Ok((reqwest::Method::POST, "/api/line-engine/screen/stop")),
         "updateConditions" => Ok((reqwest::Method::POST, "/api/line-engine/conditions")),
         "toggleFavorite" => Ok((reqwest::Method::POST, "/api/line-engine/favorite")),
+        "togglePrimary" => Ok((reqwest::Method::POST, "/api/line-engine/primary")),
         "archiveStamp" => Ok((reqwest::Method::GET, "/api/line-archive/stamp")),
         "archiveBundle" => Ok((reqwest::Method::GET, "/api/line-archive/bundle")),
         _ => bail!("Unsupported line engine action: {action}"),
@@ -739,6 +740,10 @@ mod tests {
         assert_eq!(read_committed_overlay_revision(&live)?, Some(2));
         assert!(std::fs::read_to_string(&live)?.contains("\"removed\":true"));
 
+        assert_eq!(
+            route_for_action("togglePrimary")?.1,
+            "/api/line-engine/primary"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
     }

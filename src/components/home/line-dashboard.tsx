@@ -1026,6 +1026,7 @@ export function LineDashboard({ text: rawText, runtime }: Props) {
                                   }}
                                 >
                                   {line.location}
+                                  {line.primary ? ' · 主力' : ''}
                                 </button>
                               </td>
 

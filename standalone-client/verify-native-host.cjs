@@ -4809,6 +4809,589 @@ async function testBatchF2CoreDiscoveryAndOpenVpnCapability() {
   )
 }
 
+async function testR2702SourceQualificationRevocationAndManualPrimary() {
+  const { pathToFileURL } = require('node:url')
+  const {
+    parseStrictNonNegativeInt,
+    parseVpnGateCsv,
+    readSourceMetaStore,
+    writeSourceMetaStore,
+    mergeSourceMetaObservations,
+    evaluateSourceQualification,
+    loadCachedOvpnCandidates,
+    computeProxyConfigFingerprint,
+    atomicWrite,
+    SOURCE_META_MAX_AGE_MS,
+  } = require('./runtime/ovpn-feed.cjs')
+  const {
+    createLineEngine,
+    planScreeningCandidates,
+    buildEnginePublishPlan,
+    syncPatrolQualityState,
+    readQualityState,
+    writeQualityState,
+    readPrimaryKeys,
+    selectEngineAutoFailoverCandidates,
+    screenCandidateWithDeps,
+  } = require('./runtime/line-engine.cjs')
+  const { readArchiveSnapshot } = require('./runtime/desktop-client.cjs')
+  const qualityLib = await import(
+    pathToFileURL(path.join(REPO_ROOT, 'src', 'services', 'quality-library.ts')).href
+  )
+  const composerLib = await import(
+    pathToFileURL(path.join(REPO_ROOT, 'src', 'services', 'profile-composer.ts')).href
+  )
+
+  const makeOvpnB64 = (ip, port, extraLine = 'cipher AES-256-GCM') => {
+    const text = [
+      'client',
+      'dev tun',
+      'proto tcp',
+      `remote ${ip} ${port}`,
+      extraLine,
+      '<ca>',
+      '-----BEGIN CERTIFICATE-----',
+      'MIIBTESTCA',
+      '-----END CERTIFICATE-----',
+      '</ca>',
+      '<cert>',
+      '-----BEGIN CERTIFICATE-----',
+      'MIIBTESTCERT',
+      '-----END CERTIFICATE-----',
+      '</cert>',
+      '<key>',
+      '-----BEGIN PRIVATE KEY-----',
+      'MIIBTESTKEY',
+      '-----END PRIVATE KEY-----',
+      '</key>',
+    ].join('\n')
+    return Buffer.from(text, 'utf8').toString('base64')
+  }
+
+  const makeCsv = (rows, headers = 'HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,Uptime,TotalUsers,TotalTraffic,LogType,Operator,Message,OpenVPN_ConfigData_Base64') =>
+    ['*vpn_servers', `#${headers}`, ...rows, '*'].join('\n')
+
+  const makeRow = ({
+    host = 'vpn-test',
+    ip = '198.51.100.10',
+    speed = '700000001',
+    country = 'JP',
+    sessions = '12',
+    totalUsers = '99999',
+    b64,
+  }) =>
+    [
+      host,
+      ip,
+      '100',
+      '20',
+      speed,
+      country === 'JP' ? 'Japan' : 'Other',
+      country,
+      sessions,
+      '10000',
+      totalUsers,
+      '1000',
+      '2weeks',
+      'op',
+      '',
+      b64 ?? makeOvpnB64(ip, 1194),
+    ].join(',')
+
+  // 1. Strict decimal safe-integer checks & boundary matrix
+  assert.equal(parseStrictNonNegativeInt('0'), 0)
+  assert.equal(parseStrictNonNegativeInt('99999'), 99999)
+  assert.equal(parseStrictNonNegativeInt('700000001'), 700000001)
+  for (const bad of ['', '   ', '-1', '+1', '1.5', '1e2', '1E2', '10,000', 'NaN', '700Mbps', null, undefined]) {
+    assert.equal(parseStrictNonNegativeInt(bad), null, `invalid integer must fail: ${String(bad)}`)
+  }
+
+  const t1 = 1_800_000_000_000
+  const b64GoodZero = makeOvpnB64('198.51.100.11', 1194)
+  const b64Good99999 = makeOvpnB64('198.51.100.12', 1194)
+  const boundaryCsv = makeCsv([
+    makeRow({ ip: '198.51.100.11', speed: '700000001', totalUsers: '0', b64: b64GoodZero }),
+    makeRow({ ip: '198.51.100.12', speed: '700000001', totalUsers: '99999', b64: b64Good99999 }),
+    makeRow({ ip: '198.51.100.13', speed: '700000000', totalUsers: '50000' }), // exact 700 Mbps -> disqualified
+    makeRow({ ip: '198.51.100.14', speed: '900000000', totalUsers: '100000' }), // exact 100000 -> disqualified
+    makeRow({ ip: '198.51.100.15', speed: '900000000', totalUsers: '-1' }),
+    makeRow({ ip: '198.51.100.16', speed: '900000000', totalUsers: '' }),
+    makeRow({ ip: '198.51.100.17', speed: '900000000', totalUsers: '   ' }),
+    makeRow({ ip: '198.51.100.18', speed: '900000000', totalUsers: '1.5' }),
+    makeRow({ ip: '198.51.100.19', speed: '900000000', totalUsers: '1e2' }),
+    makeRow({ ip: '198.51.100.20', speed: '900000000', totalUsers: 'NaN' }),
+    makeRow({ ip: '198.51.100.21', speed: '900000000', totalUsers: '100', country: 'US' }),
+    makeRow({ ip: '198.51.100.22', speed: '700000001.5', totalUsers: '100' }),
+    makeRow({ ip: '198.51.100.23', speed: '1e9', totalUsers: '100' }),
+  ])
+  const parsedBoundary = parseVpnGateCsv(boundaryCsv, { now: t1 })
+  assert.equal(parsedBoundary.eligible, 2, 'only literal 0 and 99999 with 700000001 bps in JP pass')
+  assert.equal(parsedBoundary.disqualified, 3, '700M, 100000 users, and US are disqualified')
+  assert.equal(parsedBoundary.invalidMeta, 8, 'empty/space/-1/1.5/1e2/NaN/bad-speed are invalid_meta')
+  assert.equal(parsedBoundary.observations.length, 13, 'all parseable rows emit observations for cross-round revocation')
+
+  // CSV missing TotalUsers column MUST NOT substitute NumVpnSessions
+  const noTotalUsersCsv = makeCsv(
+    [
+      [
+        'vpn-no-col',
+        '198.51.100.25',
+        '100',
+        '20',
+        '900000000',
+        'Japan',
+        'JP',
+        '5',
+        '10000',
+        '1000',
+        '2weeks',
+        'op',
+        '',
+        makeOvpnB64('198.51.100.25', 1194),
+      ].join(','),
+    ],
+    'HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,Uptime,TotalTraffic,LogType,Operator,Message,OpenVPN_ConfigData_Base64',
+  )
+  const parsedNoCol = parseVpnGateCsv(noTotalUsersCsv, { now: t1 })
+  assert.equal(parsedNoCol.eligible, 0)
+  assert.equal(parsedNoCol.invalidMeta, 1)
+
+  // 2. End-to-end cross-round revocation (99999 -> 100000 -> stale out-of-order -> restart -> re-qualify),
+  //    fingerprint tamper, legacy no-meta file, expiry, partial feed, download failure, and manual primary!
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vfc-r2702-'))
+  try {
+    const engDir = path.join(tmp, 'engine')
+    const profilesDir = path.join(engDir, 'profiles')
+    const metaFile = path.join(engDir, 'source-meta.json')
+    fs.mkdirSync(profilesDir, { recursive: true })
+
+    // Seed two eligible profiles from Round 1 (t1) + one legacy profile with NO source-meta
+    const pPrimary = parsedBoundary.profiles[0] // 198.51.100.11 (TotalUsers=0)
+    const pRevoke = parsedBoundary.profiles[1] // 198.51.100.12 (TotalUsers=99999)
+    atomicWrite(path.join(profilesDir, pPrimary.filename), pPrimary.text)
+    atomicWrite(path.join(profilesDir, pRevoke.filename), pRevoke.text)
+    const legacyParsed = parseVpnGateCsv(
+      makeCsv([makeRow({ ip: '198.51.100.30', speed: '900000000', totalUsers: '100' })]),
+      { now: t1 },
+    ).profiles[0]
+    atomicWrite(path.join(profilesDir, legacyParsed.filename), legacyParsed.text)
+
+    // Write Round 1 source-meta ONLY for pPrimary & pRevoke (legacyParsed has NO source-meta!)
+    const m1 = mergeSourceMetaObservations(
+      readSourceMetaStore(metaFile),
+      [pPrimary.sourceMeta, pRevoke.sourceMeta],
+      { markFeedSuccess: true, now: t1 },
+    )
+    writeSourceMetaStore(metaFile, m1.store)
+
+    const cached1 = loadCachedOvpnCandidates(profilesDir)
+    const plan1 = planScreeningCandidates({
+      cached: cached1,
+      favoriteIds: new Set([legacyParsed.profileId]),
+      sourceMeta: readSourceMetaStore(metaFile),
+      enforceSourceGate: true,
+      now: t1 + 1000,
+      qualityLib,
+    })
+    assert.deepEqual(
+      plan1.toTest.map((n) => n.name.toUpperCase()).sort(),
+      [pPrimary.profileId, pRevoke.profileId].sort(),
+      'eligible profiles enter screening while no-meta legacy favorite is excluded',
+    )
+    assert.equal(
+      plan1.skippedBySourceGate.some(
+        (x) => x.id === legacyParsed.profileId && x.status === 'missing_meta',
+      ),
+      true,
+    )
+
+    // Create engine instance, favorite all three, designate pPrimary & pRevoke as manual primaries,
+    // and populate fresh passed quality-state for all three.
+    const cond = {
+      ...qualityLib.createDefaultScreeningConditions(),
+      maxFraudScore: 7,
+      requireResidential: true,
+      minMbps: 0,
+      maxDelayMs: 0,
+      targetCountries: ['JP'],
+    }
+    const labelPrimary = `OVPN TCP | 60.0 Mbps / 70 ms | 住宅·风险1 | JP 东京 | 203.0.113.11 | ${pPrimary.hash.slice(0, 8)}`
+    const labelRevoke = `OVPN TCP | 55.0 Mbps / 75 ms | 住宅·风险2 | JP 大阪 | 203.0.113.12 | ${pRevoke.hash.slice(0, 8)}`
+    const labelLegacy = `OVPN TCP | 50.0 Mbps / 80 ms | 住宅·风险2 | JP 东京 | 203.0.113.30 | ${legacyParsed.hash.slice(0, 8)}`
+
+    const eng1 = createLineEngine({
+      engineDir: engDir,
+      mihomoBin: resolveVerifyMihomoBin().path,
+      qualityLib,
+      composerLib,
+      getActiveConfig: () => ({ proxies: [], 'proxy-groups': [], rules: [] }),
+      onPublishExits: async () => ({ published: 0 }),
+      nowFn: () => t1 + 5000,
+      autoSchedule: false,
+    })
+    try {
+      // Non-favorite primary designation MUST fail with PRIMARY_REQUIRES_FAVORITE (never auto-favorites!)
+      assert.throws(
+        () => eng1.togglePrimary({ label: labelPrimary, primary: true }),
+        (err) => err && err.code === 'PRIMARY_REQUIRES_FAVORITE',
+      )
+
+      // Seed stable-labels.json so toggleFavorite resolves cached .ovpn candidates by display label
+      const labelsMap = {
+        [pPrimary.profileId]: labelPrimary,
+        [pRevoke.profileId]: labelRevoke,
+        [legacyParsed.profileId]: labelLegacy,
+      }
+      atomicWrite(path.join(engDir, 'stable-labels.json'), JSON.stringify(labelsMap, null, 2))
+
+      const f1 = await eng1.toggleFavorite({ label: labelPrimary, favorite: true })
+      const f2 = await eng1.toggleFavorite({ label: labelRevoke, favorite: true })
+      const f3 = await eng1.toggleFavorite({ label: labelLegacy, favorite: true })
+
+      // Designate multiple manual primaries without changing node names or YAML
+      const pr1 = eng1.togglePrimary({ key: f1.key, label: labelPrimary, primary: true })
+      const pr2 = eng1.togglePrimary({ key: f2.key, label: labelRevoke, primary: true })
+      const pr3 = eng1.togglePrimary({ key: f3.key, label: labelLegacy, primary: true })
+      assert.equal(pr1.primary, true)
+      assert.equal(pr2.primary, true)
+      assert.equal(pr3.primary, true)
+      assert.deepEqual(readPrimaryKeys(engDir), [f1.key, f2.key, f3.key])
+
+      // Seed fresh online passed quality entries for all three
+      const qState = readQualityState(engDir)
+      for (const [prof, lbl, ip] of [
+        [pPrimary, labelPrimary, '203.0.113.11'],
+        [pRevoke, labelRevoke, '203.0.113.12'],
+        [legacyParsed, labelLegacy, '203.0.113.30'],
+      ]) {
+        const created = qualityLib.createQualityEntry({
+          identity: prof.profileId,
+          protocol: 'openvpn',
+          displayName: lbl,
+          source: 'vpngate',
+          favorite: true,
+        })
+        qState.entries[prof.profileId] = {
+          ...qualityLib.applyScreeningResult(
+            created,
+            { exitIp: ip, countryCode: 'JP', fraudScore: 2, residential: true, speedMbps: 55, delayMs: 75 },
+            cond,
+            t1 + 4000,
+          ).entry,
+          primary: true,
+        }
+      }
+      writeQualityState(engDir, qState)
+
+      // Before revocation: pPrimary & pRevoke are eligible Tier 1 primaries; legacyParsed is excluded (missing_meta)
+      const foBefore = eng1.getAutoFailoverCandidates({ now: t1 + 10_000 })
+      assert.deepEqual(
+        foBefore.primaries.map((e) => e.identity).sort(),
+        [pPrimary.profileId, pRevoke.profileId].sort(),
+      )
+      assert.equal(
+        foBefore.excluded.some((x) => x.identity === legacyParsed.profileId && x.reason === 'source_missing_meta'),
+        true,
+      )
+
+      // Round 2 (t2): EXACT SAME pRevoke config now has TotalUsers=100000 -> cross-round REVOCATION!
+      const t2 = t1 + 60_000
+      const round2Parsed = parseVpnGateCsv(
+        makeCsv([
+          makeRow({ ip: '198.51.100.12', speed: '700000001', totalUsers: '100000', b64: b64Good99999 }),
+        ]),
+        { now: t2 },
+      )
+      assert.equal(round2Parsed.eligible, 0)
+      assert.equal(round2Parsed.disqualified, 1)
+      assert.equal(round2Parsed.observations[0].configHash, pRevoke.hash, 'identical full configHash')
+      const m2 = mergeSourceMetaObservations(
+        readSourceMetaStore(metaFile),
+        round2Parsed.observations,
+        { markFeedSuccess: true, now: t2 },
+      )
+      assert.equal(m2.revoked, 1)
+      // Partial feed omitted pPrimary -> pPrimary MUST retain original t1 observedAt untouched!
+      assert.equal(m2.store.entries[pPrimary.profileId].observedAt, t1)
+      assert.equal(m2.store.entries[pRevoke.profileId].qualification, 'disqualified')
+
+      // Stale out-of-order response (t1 + 30s < t2) with TotalUsers=99999 MUST NOT overwrite revocation!
+      const staleObs = parseVpnGateCsv(
+        makeCsv([
+          makeRow({ ip: '198.51.100.12', speed: '700000001', totalUsers: '99999', b64: b64Good99999 }),
+        ]),
+        { now: t1 + 30_000 },
+      ).observations
+      const mStale = mergeSourceMetaObservations(m2.store, staleObs, { now: t1 + 30_000 })
+      assert.equal(mStale.ignoredStale, 1)
+      assert.equal(mStale.store.entries[pRevoke.profileId].qualification, 'disqualified')
+      writeSourceMetaStore(metaFile, mStale.store)
+
+      // Patrol ok on revoked node MUST NOT rehabilitate source eligibility
+      syncPatrolQualityState({
+        engineDir: engDir,
+        patrolResults: [{ key: f2.key, name: labelRevoke, state: 'ok', ip: '203.0.113.12', ms: 70 }],
+        labels: labelsMap,
+        favoriteIds: new Set([pPrimary.profileId, pRevoke.profileId, legacyParsed.profileId]),
+        now: t2 + 5000,
+        qualityLib,
+      })
+
+      // Mark pRevoke as recheck_needed too -> even forced-recheck + favorite + primary MUST NOT bypass source gate!
+      const qRev = readQualityState(engDir)
+      qRev.entries[pRevoke.profileId].liveStatus = 'recheck_needed'
+      qRev.entries[pRevoke.profileId].recheckReason = 'ip_changed'
+      writeQualityState(engDir, qRev)
+    } finally {
+      await eng1.dispose()
+    }
+
+    // Restart engine from disk: verify primaries preserved, revoked excluded across ALL paths,
+    // manual favorite files untouched, and readArchiveSnapshot exposes primary-lines.json + source-meta.json!
+    const tAfterRestart = t1 + 120_000
+    const eng2 = createLineEngine({
+      engineDir: engDir,
+      mihomoBin: resolveVerifyMihomoBin().path,
+      qualityLib,
+      composerLib,
+      getActiveConfig: () => ({ proxies: [], 'proxy-groups': [], rules: [] }),
+      onPublishExits: async () => ({ published: 0 }),
+      nowFn: () => tAfterRestart,
+      autoSchedule: false,
+    })
+    try {
+      const st2 = eng2.getStatus()
+      assert.equal(st2.counts.primaries, 3, 'primaries survive restart')
+      assert.equal(st2.counts.favorites, 3, 'old/revoked favorites are NOT deleted')
+
+      const snap = readArchiveSnapshot(engDir)
+      assert.ok(snap['primary-lines.json'], 'archive snapshot includes primary-lines.json')
+      assert.ok(snap['source-meta.json'], 'archive snapshot includes source-meta.json')
+      assert.ok(!snap['source-meta.json'].includes('BEGIN PRIVATE KEY'), 'source-meta contains zero credentials')
+
+      // Screening plan after restart excludes revoked pRevoke (even as favorite + primary + forced-recheck!)
+      const cachedAfter = loadCachedOvpnCandidates(profilesDir)
+      const planAfter = planScreeningCandidates({
+        cached: cachedAfter,
+        favoriteIds: new Set([pPrimary.profileId, pRevoke.profileId, legacyParsed.profileId]),
+        qualityState: readQualityState(engDir),
+        sourceMeta: readSourceMetaStore(metaFile),
+        enforceSourceGate: true,
+        now: tAfterRestart,
+        qualityLib,
+      })
+      assert.deepEqual(
+        planAfter.toTest.map((n) => n.name.toUpperCase()),
+        [pPrimary.profileId],
+      )
+      assert.equal(
+        planAfter.skippedBySourceGate.some(
+          (x) => x.id === pRevoke.profileId && x.status === 'disqualified',
+        ),
+        true,
+      )
+
+      // Automatic candidate publish plan excludes revoked non-favorite candidate
+      const byId = new Map(cachedAfter.map((c) => [c.node.name.toUpperCase(), c]))
+      const pubRevoked = buildEnginePublishPlan({
+        latestFavorites: [],
+        passedRows: [
+          {
+            Profile: pRevoke.profileId,
+            Status: 'Passed',
+            ExitIP: '203.0.113.12',
+            Country: 'JP',
+            FraudScore: 2,
+            Residential: true,
+            Mbps: 55,
+            DelayMs: 75,
+            CheckedAt: new Date(tAfterRestart).toISOString(),
+          },
+        ],
+        byProfileId: byId,
+        labels: {},
+        qualityState: readQualityState(engDir),
+        conditions: { ...cond, publishMode: 'tested' },
+        sourceMeta: readSourceMetaStore(metaFile),
+        enforceSourceGate: true,
+        now: tAfterRestart,
+        qualityLib,
+      })
+      assert.equal(pubRevoked.publishExits.length, 0, 'revoked non-favorite candidate must not auto-publish')
+
+      // Auto-failover after restart excludes pRevoke (disqualified) & legacyParsed (missing_meta), keeps pPrimary
+      const foAfter = eng2.getAutoFailoverCandidates({ now: tAfterRestart })
+      assert.deepEqual(foAfter.primaries.map((e) => e.identity), [pPrimary.profileId])
+      assert.equal(
+        foAfter.excluded.some((x) => x.identity === pRevoke.profileId && x.reason === 'source_disqualified'),
+        true,
+      )
+
+      // Expiry check: advancing past SOURCE_META_MAX_AGE_MS expires pPrimary without deleting files
+      const foExpired = eng2.getAutoFailoverCandidates({
+        now: t1 + SOURCE_META_MAX_AGE_MS + 1000,
+        maxQualityAgeMs: SOURCE_META_MAX_AGE_MS * 2,
+      })
+      assert.equal(foExpired.primaries.length, 0)
+      assert.equal(
+        foExpired.excluded.some((x) => x.identity === pPrimary.profileId && x.reason === 'source_expired'),
+        true,
+      )
+
+      // Round 3: Fresh valid observation (TotalUsers=99998) re-qualifies pRevoke for screening,
+      // while auto-failover STILL stays blocked until full re-screening clears recheck_needed!
+      const t3 = tAfterRestart + 10_000
+      const round3Obs = parseVpnGateCsv(
+        makeCsv([
+          makeRow({ ip: '198.51.100.12', speed: '700000001', totalUsers: '99998', b64: b64Good99999 }),
+        ]),
+        { now: t3 },
+      ).observations
+      const m3 = mergeSourceMetaObservations(readSourceMetaStore(metaFile), round3Obs, {
+        markFeedSuccess: true,
+        now: t3,
+      })
+      writeSourceMetaStore(metaFile, m3.store)
+      const planRequal = planScreeningCandidates({
+        cached: cachedAfter,
+        favoriteIds: new Set([pPrimary.profileId, pRevoke.profileId]),
+        qualityState: readQualityState(engDir),
+        sourceMeta: readSourceMetaStore(metaFile),
+        enforceSourceGate: true,
+        now: t3 + 1000,
+        qualityLib,
+      })
+      assert.equal(
+        planRequal.toTest.some((n) => n.name.toUpperCase() === pRevoke.profileId),
+        true,
+        're-qualified node enters screening first',
+      )
+      const foBeforeRescreen = eng2.getAutoFailoverCandidates({ now: t3 + 1000 })
+      assert.equal(
+        foBeforeRescreen.excluded.some((x) => x.identity === pRevoke.profileId && x.reason === 'live_recheck_needed'),
+        true,
+        're-qualified node cannot auto-takeover before completing full re-screening',
+      )
+
+      // In-place `.ovpn` tamper keeping identical filename MUST fail fingerprint verification!
+      const origOvpnPath = path.join(profilesDir, pPrimary.filename)
+      const origOvpnText = fs.readFileSync(origOvpnPath, 'utf8')
+      fs.writeFileSync(origOvpnPath, origOvpnText.replace('AES-256-GCM', 'AES-128-CBC'), 'utf8')
+      const tamperedCached = loadCachedOvpnCandidates(profilesDir)
+      const tamperedItem = tamperedCached.find((c) => c.filename === pPrimary.filename)
+      assert.equal(tamperedItem.hashMatchesFilename, false)
+      const tamperedPlan = planScreeningCandidates({
+        cached: tamperedCached,
+        favoriteIds: new Set([pPrimary.profileId]),
+        sourceMeta: readSourceMetaStore(metaFile),
+        enforceSourceGate: true,
+        now: t3 + 2000,
+        qualityLib,
+      })
+      assert.equal(
+        tamperedPlan.skippedBySourceGate.some(
+          (x) => x.id === pPrimary.profileId && x.status === 'fingerprint_mismatch',
+        ),
+        true,
+        'in-place modified .ovpn under same filename must never inherit old source-meta',
+      )
+      // Restore original .ovpn
+      fs.writeFileSync(origOvpnPath, origOvpnText, 'utf8')
+
+      // Tampering a favorite JSON proxy field must also break proxyFingerprint check
+      const favKey1 = crypto.createHash('sha256').update(labelPrimary, 'utf8').digest('hex')
+      const favPath1 = path.join(engDir, 'favorites', `${favKey1}.json`)
+      const favObj1 = JSON.parse(fs.readFileSync(favPath1, 'utf8'))
+      const tamperedFavObj = { ...favObj1, cipher: 'AES-128-CBC' }
+      assert.notEqual(
+        computeProxyConfigFingerprint(tamperedFavObj),
+        computeProxyConfigFingerprint(favObj1),
+      )
+      const foTamperedFav = selectEngineAutoFailoverCandidates({
+        engineDir: engDir,
+        favorites: [tamperedFavObj],
+        conditions: cond,
+        now: t3 + 2000,
+        qualityLib,
+        composerLib,
+      })
+      assert.equal(foTamperedFav.primaries.length, 0)
+      assert.equal(
+        foTamperedFav.excluded.some((x) => x.identity === pPrimary.profileId && x.reason === 'source_fingerprint_mismatch'),
+        true,
+      )
+
+      // Unfavoriting a primary MUST automatically revoke its primary designation!
+      const unfav = await eng2.toggleFavorite({ key: favKey1, label: labelPrimary, favorite: false })
+      assert.equal(unfav.favorite, false)
+      assert.equal(readPrimaryKeys(engDir).includes(favKey1), false, 'unfavoriting revokes primary key')
+      assert.equal(readQualityState(engDir).entries[pPrimary.profileId].primary, false)
+
+      // Real exit check in screenCandidateWithDeps: US rejected, JP+risk7 passes even with null geo, JP+risk8 rejected
+      const rowUs = await screenCandidateWithDeps({
+        bench: { endpoint: { port: 1 }, benchNameOf: (n) => n.name },
+        slot: { name: 'S1', port: 1081 },
+        node: { name: pPrimary.profileId, type: 'openvpn', proto: 'tcp', server: '198.51.100.11', port: 1194 },
+        frontName: 'HK-01',
+        entryPort: 1080,
+        cond,
+        mihomoApiFn: async (_ep, route) => (route.includes('/delay') ? { delay: 80 } : {}),
+        httpsDownloadFn: async ({ host }) =>
+          host === 'my.ippure.com'
+            ? JSON.stringify({ ip: '203.0.113.88', fraudScore: 1, isResidential: true, countryCode: 'US', region: 'CA', city: 'LA' })
+            : JSON.stringify({ mbps: 90 }),
+        lookupGeoFn: async () => null,
+        qualityLib,
+      })
+      assert.equal(rowUs.Status, 'Filtered')
+      assert.match(rowUs.Detail, /exit_country_mismatch/)
+
+      const rowRisk7 = await screenCandidateWithDeps({
+        bench: { endpoint: { port: 1 }, benchNameOf: (n) => n.name },
+        slot: { name: 'S1', port: 1081 },
+        node: { name: pPrimary.profileId, type: 'openvpn', proto: 'tcp', server: '198.51.100.11', port: 1194 },
+        frontName: 'HK-01',
+        entryPort: 1080,
+        cond,
+        mihomoApiFn: async (_ep, route) => (route.includes('/delay') ? { delay: 95 } : {}),
+        httpsDownloadFn: async ({ host }) =>
+          host === 'my.ippure.com'
+            ? JSON.stringify({ ip: '203.0.113.89', fraudScore: 7, isResidential: true, countryCode: 'JP', region: '', city: '' })
+            : JSON.stringify({ mbps: 12 }),
+        lookupGeoFn: async () => null,
+        qualityLib,
+      })
+      assert.equal(rowRisk7.Status, 'Passed', 'risk=7 in JP with empty display location passes when minMbps=0/maxDelayMs=0')
+
+      const rowRisk8 = await screenCandidateWithDeps({
+        bench: { endpoint: { port: 1 }, benchNameOf: (n) => n.name },
+        slot: { name: 'S1', port: 1081 },
+        node: { name: pPrimary.profileId, type: 'openvpn', proto: 'tcp', server: '198.51.100.11', port: 1194 },
+        frontName: 'HK-01',
+        entryPort: 1080,
+        cond,
+        mihomoApiFn: async (_ep, route) => (route.includes('/delay') ? { delay: 95 } : {}),
+        httpsDownloadFn: async ({ host }) =>
+          host === 'my.ippure.com'
+            ? JSON.stringify({ ip: '203.0.113.90', fraudScore: 8, isResidential: true, countryCode: 'JP', region: 'Tokyo', city: 'Minato' })
+            : JSON.stringify({ mbps: 90 }),
+        lookupGeoFn: async () => null,
+        qualityLib,
+      })
+      assert.equal(rowRisk8.Status, 'Filtered')
+      assert.match(rowRisk8.Detail, /fraud_score_exceeded/)
+    } finally {
+      await eng2.dispose()
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+
+  console.log(
+    '[PASS] R27-02 strict source gate (700/701, 99999/100000, safe-int), cross-round revocation, fingerprint tamper, expiry, and manual primary verified.',
+  )
+}
+
 async function main() {
   await testN1OutOfRepoIsolatedBundle()
   await testN2RealSharedModulesAndProviders()
@@ -4827,7 +5410,8 @@ async function main() {
   await testBatchF1GeoCacheRateLimitAndStableIdentity()
   await testStage0TcpPreProbeAndFrontGuard()
   await testBatchF2CoreDiscoveryAndOpenVpnCapability()
-  console.log('[ALL PASS] Native host N1-N4, IP1, Batch E2/E3, Stage 0, and Batch F1/F2 regression suite completed cleanly.')
+  await testR2702SourceQualificationRevocationAndManualPrimary()
+  console.log('[ALL PASS] Native host N1-N4, IP1, Batch E2/E3, Stage 0, Batch F1/F2, and R27-02 regression suite completed cleanly.')
 }
 
 main().catch((err) => {

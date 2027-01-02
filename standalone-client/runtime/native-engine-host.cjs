@@ -117,6 +117,8 @@ function readArchiveStamp(archiveDir) {
     statInfo('patrol-history.json'),
     statInfo('stable-labels.json'),
     statInfo('last-screen.json'),
+    statInfo('primary-lines.json'),
+    statInfo('source-meta.json'),
   ]
   let latestReport = null
   const reportsDir = path.join(root, 'reports')
@@ -172,6 +174,8 @@ function readArchiveSnapshot(archiveDir) {
   readAllowedFile('patrol-status.json')
   readAllowedFile('patrol-history.json')
   readAllowedFile('last-screen.json')
+  readAllowedFile('primary-lines.json')
+  readAllowedFile('source-meta.json')
 
   try {
     const favDir = path.join(root, 'favorites')
@@ -1557,6 +1561,16 @@ async function createNativeEngineHost({
             key: typeof body?.key === 'string' ? body.key : '',
             label: typeof body?.label === 'string' ? body.label : '',
             favorite: Boolean(body?.favorite),
+          })
+          sendJson(200, out)
+          return
+        }
+        if (pathname === '/api/line-engine/primary' && req.method === 'POST') {
+          const body = await readJsonBody(req)
+          const out = lineEngine.togglePrimary({
+            key: typeof body?.key === 'string' ? body.key : '',
+            label: typeof body?.label === 'string' ? body.label : '',
+            primary: Boolean(body?.primary),
           })
           sendJson(200, out)
           return
