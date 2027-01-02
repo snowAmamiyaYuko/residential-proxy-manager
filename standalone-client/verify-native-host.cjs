@@ -5597,8 +5597,18 @@ async function testR2702SourceQualificationRevocationAndManualPrimary() {
         await engA2.dispose()
       }
 
-      // --- R27-02b: Pre-commit expiration (manual & auto favoriteMode) + mid-screening file tamper ---
-      const runCaseB = async ({ label, favoriteMode, settleOffsetMs, mutateBeforeCommit }) => {
+      // --- R27-02b: Pre-commit expiration, mid-screening tamper + restore, and in-lock missing source-meta ---
+      const runCaseB = async ({
+        label,
+        favoriteMode,
+        settleOffsetMs,
+        mutateBeforeCommit = false,
+        deleteSourceMetaInLock = false,
+        revokeSourceMetaInLock = false,
+        restoreAndReplan = false,
+        seedManualFavorite = false,
+        seedPriorQuality = null,
+      }) => {
         const dirB = path.join(r2Tmp, `case-b-${label}`)
         const profDirB = path.join(dirB, 'profiles')
         const metaFileB = path.join(dirB, 'source-meta.json')
@@ -5612,8 +5622,9 @@ async function testR2702SourceQualificationRevocationAndManualPrimary() {
         ].join('\n')
         fs.mkdirSync(profDirB, { recursive: true })
         const tB0 = 1_820_000_000_000
+        const b64B = makeOvpnB64('198.51.100.71', 1194)
         const pB = parseVpnGateCsv(
-          makeCsv([makeRow({ ip: '198.51.100.71', speed: '800000000', totalUsers: '100', b64: makeOvpnB64('198.51.100.71', 1194) })]),
+          makeCsv([makeRow({ ip: '198.51.100.71', speed: '800000000', totalUsers: '100', b64: b64B })]),
           { now: tB0 },
         )
         const cand = pB.profiles[0]
@@ -5626,6 +5637,37 @@ async function testR2702SourceQualificationRevocationAndManualPrimary() {
             now: tB0,
           }).store,
         )
+
+        if (seedManualFavorite) {
+          const favDirB = path.join(dirB, 'favorites')
+          fs.mkdirSync(favDirB, { recursive: true })
+          const keptNode = {
+            name: 'kept-manual',
+            type: 'http',
+            server: '198.51.100.250',
+            port: 8443,
+            tls: true,
+          }
+          const keptKey = crypto.createHash('sha256').update(keptNode.name).digest('hex')
+          atomicWrite(path.join(favDirB, `${keptKey}.json`), JSON.stringify(keptNode, null, 2))
+        }
+
+        if (seedPriorQuality) {
+          const priorState = readQualityState(dirB)
+          const baseEntry = qualityLib.createQualityEntry({
+            identity: cand.profileId,
+            protocol: 'openvpn',
+            displayName: cand.profileId,
+            source: 'vpngate',
+            favorite: Boolean(seedPriorQuality.favorite),
+          })
+          priorState.entries[cand.profileId] = {
+            ...baseEntry,
+            ...seedPriorQuality,
+            identity: cand.profileId,
+          }
+          writeQualityState(dirB, priorState)
+        }
 
         // Queue 1ms before 7d expiry: eligible at queue time!
         const tQueue = tB0 + SOURCE_META_MAX_AGE_MS - 1
@@ -5649,12 +5691,82 @@ async function testR2702SourceQualificationRevocationAndManualPrimary() {
           composerLib,
           getCurrentUid: () => 'u1',
           readBaseProfileYaml: () => baseYaml,
+          getProtectedActiveNodeNames: async () =>
+            seedManualFavorite ? new Set(['kept-manual']) : new Set(),
+          beforeProfileWrite: async () => {
+            // Mutate disk source-meta AFTER initial settleScreeningRound staging
+            // and RIGHT BEFORE `onBeforeCommit` executes inside the serialized lock!
+            if (deleteSourceMetaInLock) {
+              fs.rmSync(metaFileB, { force: true })
+            }
+            if (revokeSourceMetaInLock) {
+              const revObs = parseVpnGateCsv(
+                makeCsv([makeRow({ ip: '198.51.100.71', speed: '800000000', totalUsers: '100000', b64: b64B })]),
+                { now: tB0 + settleOffsetMs - 100 },
+              ).observations
+              writeSourceMetaStore(
+                metaFileB,
+                mergeSourceMetaObservations(readSourceMetaStore(metaFileB), revObs, {
+                  markFeedSuccess: true,
+                  now: tB0 + settleOffsetMs - 100,
+                }).store,
+              )
+            }
+          },
           reloadCoreConfig: async () => ({ ok: true }),
-          getActiveRuntimeExitNames: async () => [],
         })
-        const baseline = publisher.captureBaseline('u1')
+        if (seedManualFavorite) {
+          const keptKey = crypto.createHash('sha256').update('kept-manual').digest('hex')
+          // Pre-publish existing active manual favorite ref before the screening round
+          // (without firing deleteSourceMetaInLock / revokeSourceMetaInLock yet!)
+          const prePub = createProfilePublisher({
+            engineDir: dirB,
+            composerLib,
+            getCurrentUid: () => 'u1',
+            readBaseProfileYaml: () => baseYaml,
+            reloadCoreConfig: async () => ({ ok: true }),
+          })
+          await prePub.publishOverlay({
+            targetUid: 'u1',
+            baseline: prePub.captureBaseline('u1'),
+            refs: [{ sourceKind: 'favorite', refKey: keptKey, name: 'kept-manual' }],
+            isAutoPublish: false,
+            allowEmptyReplace: false,
+          })
+        }
+        // Recreate publisher after pre-publish so manifest reflects pre-existing active ref
+        const activePublisher = seedManualFavorite
+          ? createProfilePublisher({
+              engineDir: dirB,
+              composerLib,
+              getCurrentUid: () => 'u1',
+              readBaseProfileYaml: () => baseYaml,
+              getProtectedActiveNodeNames: async () => new Set(['kept-manual']),
+              beforeProfileWrite: async () => {
+                if (deleteSourceMetaInLock) {
+                  fs.rmSync(metaFileB, { force: true })
+                }
+                if (revokeSourceMetaInLock) {
+                  const revObs = parseVpnGateCsv(
+                    makeCsv([makeRow({ ip: '198.51.100.71', speed: '800000000', totalUsers: '100000', b64: b64B })]),
+                    { now: tB0 + settleOffsetMs - 100 },
+                  ).observations
+                  writeSourceMetaStore(
+                    metaFileB,
+                    mergeSourceMetaObservations(readSourceMetaStore(metaFileB), revObs, {
+                      markFeedSuccess: true,
+                      now: tB0 + settleOffsetMs - 100,
+                    }).store,
+                  )
+                }
+              },
+              reloadCoreConfig: async () => ({ ok: true }),
+            })
+          : publisher
+        const baseline = activePublisher.captureBaseline('u1')
         const tSettle = tB0 + settleOffsetMs
         const byIdB = new Map(cachedB.map((c) => [c.node.name.toUpperCase(), c]))
+        const acB = new AbortController()
         const resB = await settleScreeningRound({
           engineDir: dirB,
           rows: [
@@ -5677,10 +5789,12 @@ async function testR2702SourceQualificationRevocationAndManualPrimary() {
             favoriteMode,
             publishMode: 'combined',
           },
+          // Pass pre-lock snapshot too to prove lock-time missing file NEVER falls back to it!
           sourceMeta: readSourceMetaStore(metaFileB),
           enforceSourceGate: true,
           publishBaseline: baseline,
-          onPublishExits: (payload) => publisher.publishOverlay(payload),
+          onPublishExits: (payload) => activePublisher.publishOverlay(payload),
+          signal: acB.signal,
           now: tSettle,
           nowFn: () => tSettle,
           qualityLib,
@@ -5693,49 +5807,166 @@ async function testR2702SourceQualificationRevocationAndManualPrimary() {
           composerLib,
           getCurrentUid: () => 'u1',
           readBaseProfileYaml: () => baseYaml,
+          getProtectedActiveNodeNames: async () =>
+            seedManualFavorite ? new Set(['kept-manual']) : new Set(),
           reloadCoreConfig: async () => ({ ok: true }),
-          getActiveRuntimeExitNames: async () => [],
         })
         const persistedRefs = rebuiltPub.getOverlayExitsForProfile('u1')
+        const composedBase = rebuiltPub.applyOverlayToParsedBase(
+          {
+            proxies: [
+              {
+                name: 'HK-01',
+                type: 'ss',
+                server: '198.51.100.2',
+                port: 443,
+                cipher: 'aes-128-gcm',
+                password: 'p',
+              },
+            ],
+            'proxy-groups': [
+              { name: 'Proxy', type: 'select', proxies: ['HK-01'] },
+            ],
+            rules: ['MATCH,Proxy'],
+          },
+          'u1',
+        )
+        const composedProxyNames = Array.isArray(composedBase?.proxies)
+          ? composedBase.proxies.map((p) => p?.name)
+          : []
         const favCount = fs.existsSync(path.join(dirB, 'favorites'))
           ? fs.readdirSync(path.join(dirB, 'favorites')).filter((f) => f.endsWith('.json')).length
           : 0
         const cooldownCount = fs.existsSync(path.join(dirB, 'retest-cooldown'))
           ? fs.readdirSync(path.join(dirB, 'retest-cooldown')).filter((f) => f.endsWith('.json')).length
           : 0
-        return { resB, favCount, cooldownCount, persistedRefs }
+        const qAfterDisk = readQualityState(dirB)
+        const qEntry = qAfterDisk.entries[cand.profileId]
+        const qCooldownUntil = qEntry?.cooldownUntil
+
+        let replanAfterRestore = null
+        let failoverAfterRestore = null
+        if (restoreAndReplan) {
+          // Restore original valid `.ovpn`, rebuild fresh engine view from disk,
+          // and run planScreeningCandidates with EMPTY file-cooldown set!
+          atomicWrite(candPath, cand.text)
+          replanAfterRestore = planScreeningCandidates({
+            cached: loadCachedOvpnCandidates(profDirB),
+            cooldowns: new Set(),
+            qualityState: readQualityState(dirB),
+            sourceMeta: readSourceMetaStore(metaFileB),
+            enforceSourceGate: true,
+            now: tSettle + 5000,
+            qualityLib,
+          })
+          failoverAfterRestore = selectEngineAutoFailoverCandidates({
+            engineDir: dirB,
+            conditions: {
+              ...qualityLib.createDefaultScreeningConditions(),
+              countries: ['JP'],
+            },
+            now: tSettle + 5000,
+            qualityLib,
+            composerLib,
+          })
+        }
+
+        return {
+          resB,
+          favCount,
+          cooldownCount,
+          qEntry,
+          qCooldownUntil,
+          persistedRefs,
+          composedProxyNames,
+          replanAfterRestore,
+          failoverAfterRestore,
+        }
       }
 
       const bValidManual = await runCaseB({
         label: 'valid-manual',
         favoriteMode: 'manual',
         settleOffsetMs: 10_000,
-        mutateBeforeCommit: false,
       })
       assert.equal(bValidManual.favCount, 0)
       assert.equal(bValidManual.persistedRefs.length, 1)
       assert.equal(bValidManual.cooldownCount, 1)
+      assert.ok(Number.isFinite(bValidManual.qCooldownUntil), 'valid manual pass gets 30d cooldown in quality-state')
+
+      const bValidAuto = await runCaseB({
+        label: 'valid-auto',
+        favoriteMode: 'auto',
+        settleOffsetMs: 10_000,
+      })
+      assert.equal(bValidAuto.favCount, 1)
+      assert.equal(bValidAuto.persistedRefs.length, 1)
+      assert.equal(bValidAuto.cooldownCount, 0)
+      assert.equal(bValidAuto.qCooldownUntil, undefined)
 
       const bExpiredManual = await runCaseB({
         label: 'expired-manual',
         favoriteMode: 'manual',
         settleOffsetMs: SOURCE_META_MAX_AGE_MS + 5000,
-        mutateBeforeCommit: false,
       })
       assert.equal(bExpiredManual.favCount, 0)
       assert.equal(bExpiredManual.persistedRefs.length, 0)
-      assert.equal(bExpiredManual.cooldownCount, 0, 'expired at commit must NOT write pass cooldown')
+      assert.equal(bExpiredManual.cooldownCount, 0)
+      assert.equal(bExpiredManual.qCooldownUntil, undefined, 'expired at commit must NOT write quality-state cooldownUntil')
       assert.equal(bExpiredManual.resB.sourceBlockedAtCommit[0]?.status, 'expired')
 
       const bExpiredAuto = await runCaseB({
         label: 'expired-auto',
         favoriteMode: 'auto',
         settleOffsetMs: SOURCE_META_MAX_AGE_MS + 5000,
-        mutateBeforeCommit: false,
       })
-      assert.equal(bExpiredAuto.favCount, 0, 'expired at commit in auto favoriteMode must NOT create favorite')
-      assert.equal(bExpiredAuto.persistedRefs.length, 0, 'expired at commit in auto favoriteMode must NOT publish')
+      assert.equal(bExpiredAuto.favCount, 0)
+      assert.equal(bExpiredAuto.persistedRefs.length, 0)
       assert.equal(bExpiredAuto.cooldownCount, 0)
+      assert.equal(bExpiredAuto.qCooldownUntil, undefined)
+
+      const bTamperedManual = await runCaseB({
+        label: 'tampered-manual-restore',
+        favoriteMode: 'manual',
+        settleOffsetMs: 10_000,
+        mutateBeforeCommit: true,
+        restoreAndReplan: true,
+      })
+      assert.equal(bTamperedManual.favCount, 0)
+      assert.equal(bTamperedManual.persistedRefs.length, 0)
+      assert.equal(bTamperedManual.cooldownCount, 0)
+      assert.equal(bTamperedManual.qEntry, undefined, 'tampered at commit must NOT smuggle passed/cooldown into quality-state')
+      assert.equal(bTamperedManual.qCooldownUntil, undefined, 'tampered at commit must NOT write quality-state cooldownUntil')
+      assert.equal(bTamperedManual.resB.sourceBlockedAtCommit[0]?.reason, 'file_changed_during_screening')
+      assert.equal(bTamperedManual.replanAfterRestore.toTest.length, 1, 'after restoring original .ovpn, next plan MUST queue candidate (0 skippedByCooldown!)')
+      assert.equal(bTamperedManual.replanAfterRestore.skippedByCooldown.length, 0)
+      assert.equal(bTamperedManual.failoverAfterRestore.ordered.length, 0, 'blocked tamper round must NOT qualify node for auto-failover before re-screening')
+
+      // Prior valid quality entry & prior cooldownUntil MUST be preserved untouched on commit block!
+      const priorCooldownTs = 1_820_000_000_000 + 7 * 24 * 60 * 60 * 1000
+      const bPriorPreserved = await runCaseB({
+        label: 'prior-preserved-on-block',
+        favoriteMode: 'manual',
+        settleOffsetMs: 10_000,
+        mutateBeforeCommit: true,
+        seedPriorQuality: {
+          favorite: false,
+          liveStatus: 'online',
+          quality: {
+            status: 'rejected',
+            exitIp: '203.0.113.1',
+            country: 'JP',
+            fraudScore: 15,
+            residential: false,
+            speedMbps: 50,
+            delayMs: 80,
+            measuredAt: 1_820_000_000_000 - 10_000,
+          },
+          cooldownUntil: priorCooldownTs,
+        },
+      })
+      assert.equal(bPriorPreserved.qEntry?.quality?.status, 'rejected', 'prior quality status preserved on commit block')
+      assert.equal(bPriorPreserved.qCooldownUntil, priorCooldownTs, 'prior cooldownUntil preserved verbatim (neither cleared nor extended to 30d)')
 
       const bTamperedAuto = await runCaseB({
         label: 'tampered-auto',
@@ -5743,10 +5974,71 @@ async function testR2702SourceQualificationRevocationAndManualPrimary() {
         settleOffsetMs: 10_000,
         mutateBeforeCommit: true,
       })
-      assert.equal(bTamperedAuto.favCount, 0, 'mid-screening tampered file must NOT auto-favorite')
-      assert.equal(bTamperedAuto.persistedRefs.length, 0, 'mid-screening tampered file must NOT publish')
+      assert.equal(bTamperedAuto.favCount, 0)
+      assert.equal(bTamperedAuto.persistedRefs.length, 0)
       assert.equal(bTamperedAuto.cooldownCount, 0)
-      assert.equal(bTamperedAuto.resB.sourceBlockedAtCommit[0]?.reason, 'file_changed_during_screening')
+      assert.equal(bTamperedAuto.qCooldownUntil, undefined)
+
+      const bRevokedInLock = await runCaseB({
+        label: 'revoked-in-lock',
+        favoriteMode: 'manual',
+        settleOffsetMs: 10_000,
+        revokeSourceMetaInLock: true,
+      })
+      assert.equal(bRevokedInLock.favCount, 0)
+      assert.equal(bRevokedInLock.persistedRefs.length, 0)
+      assert.equal(bRevokedInLock.cooldownCount, 0)
+      assert.equal(bRevokedInLock.qCooldownUntil, undefined)
+      assert.equal(bRevokedInLock.resB.sourceBlockedAtCommit[0]?.status, 'disqualified')
+
+      // In-lock missing source-meta.json (existed before lock, deleted right before onBeforeCommit):
+      // BOTH manual and auto modes MUST produce 0 NEW published refs, 0 NEW favorites,
+      // 0 cooldowns, while preserving pre-existing manual favorite, active runtime ref, and base config!
+      const bMissingMetaManual = await runCaseB({
+        label: 'missing-meta-in-lock-manual',
+        favoriteMode: 'manual',
+        settleOffsetMs: 10_000,
+        deleteSourceMetaInLock: true,
+        seedManualFavorite: true,
+      })
+      assert.equal(bMissingMetaManual.favCount, 1, 'pre-existing manual favorite preserved, 0 new favorites added')
+      assert.deepEqual(
+        bMissingMetaManual.persistedRefs.map((r) => r.name),
+        ['kept-manual'],
+        'in-lock missing source-meta.json must publish ONLY preserved manual/active ref and 0 new refs (manual)',
+      )
+      assert.deepEqual(
+        bMissingMetaManual.composedProxyNames,
+        ['HK-01', 'kept-manual'],
+        'base profile front proxy HK-01 and kept-manual preserved with 0 new exits',
+      )
+      assert.equal(bMissingMetaManual.cooldownCount, 0)
+      assert.equal(bMissingMetaManual.qEntry, undefined)
+      assert.equal(bMissingMetaManual.qCooldownUntil, undefined)
+      assert.equal(bMissingMetaManual.resB.sourceBlockedAtCommit[0]?.status, 'missing_meta')
+
+      const bMissingMetaAuto = await runCaseB({
+        label: 'missing-meta-in-lock-auto',
+        favoriteMode: 'auto',
+        settleOffsetMs: 10_000,
+        deleteSourceMetaInLock: true,
+        seedManualFavorite: true,
+      })
+      assert.equal(bMissingMetaAuto.favCount, 1, 'in-lock missing source-meta.json must NOT auto-favorite (only pre-existing manual kept)')
+      assert.deepEqual(
+        bMissingMetaAuto.persistedRefs.map((r) => r.name),
+        ['kept-manual'],
+        'in-lock missing source-meta.json must publish ONLY preserved manual/active ref and 0 new refs (auto)',
+      )
+      assert.deepEqual(
+        bMissingMetaAuto.composedProxyNames,
+        ['HK-01', 'kept-manual'],
+        'base profile front proxy HK-01 and kept-manual preserved with 0 new exits (auto)',
+      )
+      assert.equal(bMissingMetaAuto.cooldownCount, 0)
+      assert.equal(bMissingMetaAuto.qEntry, undefined)
+      assert.equal(bMissingMetaAuto.qCooldownUntil, undefined)
+      assert.equal(bMissingMetaAuto.resB.sourceBlockedAtCommit[0]?.status, 'missing_meta')
 
       // --- R27-02c: Real default conditions `{ countries: ['JP'] }` (NO targetCountries injected!) ---
       const dirC = path.join(r2Tmp, 'case-c')

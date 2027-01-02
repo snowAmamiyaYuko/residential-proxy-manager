@@ -1772,7 +1772,8 @@ async function settleScreeningRound({
   byProfileId,
   conditions: rawCond,
   sourceMeta = null,
-  enforceSourceGate = Boolean(sourceMeta),
+  readSourceMetaFn = null,
+  enforceSourceGate = Boolean(sourceMeta || readSourceMetaFn),
   sourceMetaMaxAgeMs = SOURCE_META_MAX_AGE_MS,
   publishBaseline,
   onPublishExits,
@@ -1832,6 +1833,7 @@ async function settleScreeningRound({
   const buildStagedCommitPlan = (commitNow) => {
     const labels = readJsonSafe(labelsFile, {})
     const diskFavorites = readFavoriteNodes(engineDir)
+    const diskQualityState = readQualityState(engineDir)
     const diskFavIds = new Set(
       diskFavorites
         .map((n) =>
@@ -1841,10 +1843,14 @@ async function settleScreeningRound({
     )
     const qualityStateAfter = structuredClone(baseQualityStateAfter)
 
+    // R27-02b: Always read authoritative current source-meta at commit time;
+    // NEVER fall back to a stale pre-lock snapshot when `source-meta.json`
+    // is missing from disk! Callers needing pure in-memory data may pass an
+    // explicit `readSourceMetaFn`.
     const activeSourceMeta = enforceSourceGate
-      ? fs.existsSync(sourceMetaFile)
-        ? readSourceMetaStore(sourceMetaFile)
-        : sourceMeta
+      ? typeof readSourceMetaFn === 'function'
+        ? readSourceMetaFn()
+        : readSourceMetaStore(sourceMetaFile)
       : null
     const metaEntries = activeSourceMeta?.entries || {}
 
@@ -1947,6 +1953,20 @@ async function settleScreeningRound({
           proxyFingerprint: checkProxyFp,
           hashMatchesFilename: checkHashMatchesFilename,
         })
+      }
+    }
+
+    // R27-02b: Commit-blocked passed rows MUST NOT add/extend `quality-state.json`
+    // pass cooldown OR smuggle an uncommitted `passed` verdict into quality-state
+    // (the CSV report still preserves the raw measurement). Restore the exact
+    // prior quality entry if one existed (preserving prior valid state & user
+    // freezes untouched), or remove the newly created uncommitted entry.
+    for (const blocked of sourceBlockedAtCommit) {
+      const priorEntry = diskQualityState?.entries?.[blocked.id]
+      if (priorEntry) {
+        qualityStateAfter.entries[blocked.id] = structuredClone(priorEntry)
+      } else {
+        delete qualityStateAfter.entries[blocked.id]
       }
     }
 
@@ -4094,9 +4114,6 @@ function createLineEngine({
           ...(typeof _screenProbe === 'function'
             ? {}
             : {
-                sourceMeta: readSourceMetaStore(
-                  path.join(engineDir, 'source-meta.json'),
-                ),
                 enforceSourceGate: true,
               }),
           publishBaseline,

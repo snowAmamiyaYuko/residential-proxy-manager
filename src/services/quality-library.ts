@@ -1407,6 +1407,7 @@ export function entriesFromArchive(
           ev: {
             status: 'Passed',
             ip: line.ip || '',
+            ...(line.country ? { country: line.country } : {}),
             risk: line.risk,
             residential: line.residential ?? null,
             speed: line.speed,
@@ -1472,7 +1473,7 @@ export function entriesFromArchive(
           entry,
           {
             exitIp: ev.ip || null,
-            countryCode: ev.country ?? line.country ?? null,
+            countryCode: ev.country ?? null,
             location,
             fraudScore: ev.risk,
             residential: ev.residential,
