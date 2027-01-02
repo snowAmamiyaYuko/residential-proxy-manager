@@ -149,6 +149,7 @@ async fn write_stdin_json(stdin: &Mutex<ChildStdin>, payload: &Value) {
     let mut guard = stdin.lock().await;
     let _ = guard.write_all(line.as_bytes()).await;
     let _ = guard.flush().await;
+    drop(guard);
 }
 
 fn cleanup_candidate_file(path: Option<&Path>) {
@@ -618,6 +619,7 @@ async fn ensure_started() -> Result<(u16, String)> {
     let spawned = spawn_engine_process().await?;
     let endpoint = (spawned.port, spawned.token.clone());
     *guard = Some(spawned);
+    drop(guard);
     Ok(endpoint)
 }
 

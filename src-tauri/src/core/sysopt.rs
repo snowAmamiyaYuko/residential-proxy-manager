@@ -908,6 +908,18 @@ impl Sysopt {
         }
     }
 
+    async fn ensure_runtime_mutex_clear(sys_enable: bool) -> Result<()> {
+        if !sys_enable {
+            return Ok(());
+        }
+        tokio::task::spawn_blocking(|| {
+            crate::core::runtime_mutex::check_before_takeover("enable_system_proxy")
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("runtime mutex check task failed: {err}"))??;
+        Ok(())
+    }
+
     /// init the sysproxy
     #[allow(
         clippy::significant_drop_tightening,
@@ -965,13 +977,7 @@ impl Sysopt {
 
         // R27-01d: Enforce bidirectional runtime mutual exclusion with original
         // Clash Verge BEFORE acquiring/writing OS system proxy state!
-        if sys_enable {
-            tokio::task::spawn_blocking(|| {
-                crate::core::runtime_mutex::check_before_takeover("enable_system_proxy")
-            })
-            .await
-            .map_err(|err| anyhow::anyhow!("runtime mutex check task failed: {err}"))??;
-        }
+        Self::ensure_runtime_mutex_clear(sys_enable).await?;
 
         let mut guard = self.guard.lock().await;
 

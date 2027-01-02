@@ -346,8 +346,8 @@ mod tests {
     #[test]
     fn scoped_protected_connection_matcher_preserves_direct_and_shared_front_groups() {
         let chain = format!("{}Front-A → Exit-B 〔ProtectedGroup〕", crate::enhance::proxy_chain::PREFIX);
-        let groups: HashSet<&str> = ["ProtectedGroup"].into_iter().collect();
-        let chains: HashSet<&str> = [chain.as_str()].into_iter().collect();
+        let groups: HashSet<&str> = std::iter::once("ProtectedGroup").collect();
+        let chains: HashSet<&str> = std::iter::once(chain.as_str()).collect();
 
         assert!(connection_in_protected_scope(
             &[chain.clone(), "ProtectedGroup".to_owned()],
