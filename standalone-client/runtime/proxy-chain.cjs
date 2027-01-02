@@ -116,16 +116,37 @@ function detectLegacyUnselectedChains(profileItem) {
  * - Strips any colliding stale base/chain nodes with the same final or
  *   intermediate name so a broken chain ALWAYS becomes a `reject` adapter
  *   (never shadowed by a pre-existing HTTP/bare node — R-P1-04).
+ * - R27-01 Mode A protected groups (`options.protectedGroups` / `options.protectionState`
+ *   / `profileItem.protected_groups`): strictly constrains group members to
+ *   `[verifiedChain, 'REJECT']` when verified, or `['REJECT']` when blocked/verifying/
+ *   unverified/broken, stripping `use`, `include-all*`, `DIRECT`, bare fronts, bare
+ *   exits, and nested fallback subgroups so business traffic is ALWAYS fail-closed
+ *   before verification succeeds.
  */
-function applyProxyChainsToConfig(cfg, profileItem) {
+function applyProxyChainsToConfig(cfg, profileItem, options = {}) {
   cfg.proxies = Array.isArray(cfg.proxies) ? cfg.proxies : []
   cfg['proxy-groups'] = Array.isArray(cfg['proxy-groups'])
     ? cfg['proxy-groups']
     : []
 
   const activeChains = getActiveSelectedChains(profileItem)
-  if (activeChains.size === 0) {
-    return { cfg, brokenChains: [] }
+  const protectedGroupSet = new Set()
+  const addProtectedNames = (list) => {
+    if (!list) return
+    const iter = list instanceof Set || Array.isArray(list) ? list : []
+    for (const name of iter) {
+      if (typeof name === 'string' && name.trim()) {
+        protectedGroupSet.add(name.trim())
+      }
+    }
+  }
+  addProtectedNames(profileItem?.protected_groups)
+  addProtectedNames(options?.protectedGroups)
+  addProtectedNames(options?.protectionState?.protectedGroups)
+  const protectionByGroup = options?.protectionState?.byGroup || {}
+
+  if (activeChains.size === 0 && protectedGroupSet.size === 0) {
+    return { cfg, brokenChains: [], sealedProtectedGroups: [] }
   }
 
   const originals = new Map()
@@ -170,19 +191,85 @@ function applyProxyChainsToConfig(cfg, profileItem) {
   const generated = []
   const generatedNames = new Set(cfg.proxies.map((p) => p?.name).filter(Boolean))
   const brokenChains = []
+  const sealedProtectedGroups = []
 
   for (const group of groups) {
     if (!group || typeof group !== 'object') continue
-    if (group['include-all'] === true || group['include-all-proxies'] === true) {
+    const groupName = group.name
+    const isProtected =
+      typeof groupName === 'string' && protectedGroupSet.has(groupName)
+
+    if (isProtected) {
+      // R27-01: Strip dynamic provider / include-all fields from protected groups
+      // so external/provider/bare proxies can NEVER leak into a protected group.
+      delete group.use
+      delete group['include-all']
+      delete group['include-all-proxies']
+      delete group['include-all-providers']
+      delete group.filter
+      delete group['exclude-filter']
+      delete group['exclude-type']
+      group.type = 'select'
+    } else if (
+      group['include-all'] === true ||
+      group['include-all-proxies'] === true
+    ) {
       const existing = typeof group.filter === 'string' ? group.filter : ''
       group.filter = existing
         .split('`')
         .map((pattern) => `^(?!${CHAIN_PREFIX}).*(?:${pattern})`)
         .join('`')
     }
-    const groupName = group.name
+
     if (typeof groupName !== 'string') continue
     const chain = activeChains.get(groupName)
+
+    if (isProtected) {
+      const pState = protectionByGroup[groupName]
+      const isVerifiedForChain = Boolean(
+        chain &&
+          pState &&
+          pState.state === 'verified' &&
+          pState.chainName === chain.name &&
+          (!pState.uid || !profileItem?.uid || pState.uid === profileItem.uid),
+      )
+
+      if (isVerifiedForChain) {
+        const copies = buildChainCopies(chain, originals)
+        if (copies) {
+          for (const copy of copies) {
+            if (!generatedNames.has(copy.name)) {
+              generated.push(copy)
+              generatedNames.add(copy.name)
+            }
+          }
+          group.proxies = [chain.name, 'REJECT']
+          sealedProtectedGroups.push({
+            groupName,
+            state: 'verified',
+            allowedMembers: [chain.name, 'REJECT'],
+          })
+          continue
+        }
+        // Verified state pointed to a chain whose hops disappeared -> fail closed!
+        brokenChains.push({ groupName, chainName: chain.name })
+      } else if (chain) {
+        const copies = buildChainCopies(chain, originals)
+        if (!copies) {
+          brokenChains.push({ groupName, chainName: chain.name })
+        }
+      }
+
+      // Fail-closed: protected group allows ONLY REJECT until verified!
+      group.proxies = ['REJECT']
+      sealedProtectedGroups.push({
+        groupName,
+        state: pState?.state || 'blocked',
+        allowedMembers: ['REJECT'],
+      })
+      continue
+    }
+
     if (!chain) continue
 
     // Pin runtime group type to select while chain is active so url-test cannot
@@ -221,7 +308,7 @@ function applyProxyChainsToConfig(cfg, profileItem) {
     cfg.proxies.push(...generated)
   }
 
-  return { cfg, brokenChains }
+  return { cfg, brokenChains, sealedProtectedGroups }
 }
 
 /**

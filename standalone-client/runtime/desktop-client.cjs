@@ -16,9 +16,16 @@ const {
   restoreSystemProxy,
 } = require('./sysproxy.cjs')
 const {
-  DEFAULT_CLASH_VERGE_DIR,
   importClashVergeProfiles,
 } = require('./import-clash.cjs')
+const {
+  cutProtectedConnections,
+  buildProtectionCapabilityMatrix,
+  createModeAProtectionController,
+} = require('./protection-guard.cjs')
+const {
+  createRuntimeMutexGuard,
+} = require('./runtime-mutex.cjs')
 const {
   createLineEngine,
   createServiceRateLimiter,
@@ -427,7 +434,10 @@ function parseArgs(argv, env = process.env) {
   const envProvided = Object.prototype.hasOwnProperty.call(env || {}, 'MIHOMO_BIN')
   const opts = {
     stateDir: path.join(rootDir, 'state'),
-    clashDir: DEFAULT_CLASH_VERGE_DIR,
+    // R27-01: Never auto-read original Clash Verge directory by default.
+    // Only explicit `--reimport --clash-dir <path>` performs directory import.
+    clashDir: '',
+    clashDirProvided: false,
     archiveDir: (env && env.ARCHIVE_STATE_DIR) || DEFAULT_ARCHIVE_STATE_DIR,
     mihomoCli: '',
     mihomoCliProvided: false,
@@ -445,8 +455,10 @@ function parseArgs(argv, env = process.env) {
     else if (argv[i] === '--no-sysproxy') opts.noSysProxy = true
     else if (argv[i] === '--auto-sysproxy') opts.autoEnableSysProxy = true
     else if (argv[i] === '--state' && argv[i + 1]) opts.stateDir = argv[++i]
-    else if (argv[i] === '--clash-dir' && argv[i + 1]) opts.clashDir = argv[++i]
-    else if (argv[i] === '--archive-dir' && argv[i + 1])
+    else if (argv[i] === '--clash-dir' && argv[i + 1]) {
+      opts.clashDir = argv[++i]
+      opts.clashDirProvided = true
+    } else if (argv[i] === '--archive-dir' && argv[i + 1])
       opts.archiveDir = argv[++i]
     else if (argv[i] === '--mihomo') {
       opts.mihomoCliProvided = true
@@ -490,7 +502,16 @@ async function mihomoRequest(apiPort, secret, method, urlPath, body) {
 
 function applyRuntimeOverrides(
   baseObj,
-  { apiPort, mixedPort, secret, mode, profileItem, onBrokenChains },
+  {
+    apiPort,
+    mixedPort,
+    secret,
+    mode,
+    profileItem,
+    onBrokenChains,
+    protectionState,
+    protectedGroups,
+  },
 ) {
   const cfg = structuredClone(baseObj)
   cfg['mixed-port'] = mixedPort
@@ -515,7 +536,10 @@ function applyRuntimeOverrides(
     ? cfg['proxy-groups']
     : []
 
-  const { brokenChains } = applyProxyChainsToConfig(cfg, profileItem)
+  const { brokenChains } = applyProxyChainsToConfig(cfg, profileItem, {
+    protectionState,
+    protectedGroups,
+  })
   if (brokenChains.length > 0 && typeof onBrokenChains === 'function') {
     onBrokenChains(brokenChains)
   }
@@ -1586,25 +1610,33 @@ async function startDesktopClient(options = {}) {
     return parsed
   }
 
-  // First-run or --reimport: read-only import from user's Clash Verge directory
+  // R27-01: Data independence — NEVER auto-read original Clash Verge directory
+  // on first run or when original Clash Verge exits. Only perform explicit
+  // read-only directory import when BOTH `--reimport` AND an explicit
+  // `--clash-dir <path>` are provided; preserve all existing local copies.
   const registryFile = path.join(stateDir, 'profiles.json')
   let preferredMixedPort = 7897
   let importedInfo = null
-  if (opts.reimport || !fs.existsSync(registryFile)) {
-    if (fs.existsSync(opts.clashDir)) {
-      writeLauncherLog('INFO', 'Importing Clash Verge profiles (read-only)...')
-      importedInfo = importClashVergeProfiles({
-        sourceDir: opts.clashDir,
-        stateDir,
-        yamlLib,
-        validateYaml: validateYamlWithRealMihomo,
-      })
-      preferredMixedPort = importedInfo.mixedPort || 7897
-      writeLauncherLog(
-        'INFO',
-        `Imported ${importedInfo.importedCount} profile(s), active=${importedInfo.currentUid}`,
-      )
-    }
+  const explicitClashDir =
+    typeof opts.clashDir === 'string' && opts.clashDir.trim()
+      ? opts.clashDir.trim()
+      : ''
+  if (opts.reimport && explicitClashDir && fs.existsSync(explicitClashDir)) {
+    writeLauncherLog(
+      'INFO',
+      'Importing explicit Clash profile directory (read-only)...',
+    )
+    importedInfo = importClashVergeProfiles({
+      sourceDir: explicitClashDir,
+      stateDir,
+      yamlLib,
+      validateYaml: validateYamlWithRealMihomo,
+    })
+    preferredMixedPort = importedInfo.mixedPort || 7897
+    writeLauncherLog(
+      'INFO',
+      `Imported ${importedInfo.importedCount} profile(s), active=${importedInfo.currentUid}`,
+    )
   }
 
   let profilesRegistry = { current: '', items: [] }
@@ -1612,7 +1644,7 @@ async function startDesktopClient(options = {}) {
     profilesRegistry = JSON.parse(fs.readFileSync(registryFile, 'utf8'))
   }
   if (!profilesRegistry.items.length) {
-    // Fallback minimal valid profile if no Clash Verge directory existed
+    // Fallback minimal valid profile — explicitly NOT eligible for Mode A protected takeover
     const fallbackUid = 'default-direct'
     const fallbackYaml = yamlLib.dump(
       {
@@ -1638,10 +1670,11 @@ async function startDesktopClient(options = {}) {
           uid: fallbackUid,
           type: 'local',
           name: '空白默认配置',
-          desc: '未检测到 Clash 配置，请在订阅页导入',
+          desc: '独立客户端空白初始配置（未自动读取原版 Clash Verge），请在订阅页导入本地配置',
           file: `${fallbackUid}.yaml`,
           updated: Math.floor(Date.now() / 1000),
           proxy_chains: {},
+          protectedEligible: false,
         },
       ],
     }
@@ -1660,7 +1693,24 @@ async function startDesktopClient(options = {}) {
     } catch {}
   }
 
-  let initialSysProxySnapshot = opts.noSysProxy ? null : getSystemProxy()
+  const sysproxyApi = {
+    getSystemProxy:
+      typeof opts._sysproxy?.getSystemProxy === 'function'
+        ? opts._sysproxy.getSystemProxy
+        : getSystemProxy,
+    setSystemProxy:
+      typeof opts._sysproxy?.setSystemProxy === 'function'
+        ? opts._sysproxy.setSystemProxy
+        : setSystemProxy,
+    restoreSystemProxy:
+      typeof opts._sysproxy?.restoreSystemProxy === 'function'
+        ? opts._sysproxy.restoreSystemProxy
+        : restoreSystemProxy,
+  }
+
+  let initialSysProxySnapshot = opts.noSysProxy
+    ? null
+    : sysproxyApi.getSystemProxy()
   let weTouchedSysProxy = false
 
   const mixedPort = await freePort([
@@ -1763,9 +1813,57 @@ async function startDesktopClient(options = {}) {
   }
 
   const engineDir = path.join(stateDir, 'line-engine')
+  const modeAProtection = createModeAProtectionController()
+  let coreProcessRef = null
+  let appWindowProc = null
   let profilePublisher = null
   let candidateSeq = 0
   let configMutationTail = Promise.resolve()
+
+  const runtimeMutex = createRuntimeMutexGuard({
+    ...(typeof opts._inspectOs === 'function'
+      ? { inspectOs: opts._inspectOs }
+      : {}),
+    getManagedPids: () =>
+      [coreProcessRef?.pid, appWindowProc?.pid].filter(
+        (p) => Number.isInteger(p) && p > 0,
+      ),
+    getOwnAppDirs: () =>
+      [
+        opts.standaloneRoot || STANDALONE_ROOT,
+        stateDir,
+        coreHome,
+        path.dirname(opts.mihomo),
+        ...(Array.isArray(opts.ownAppDirs) ? opts.ownAppDirs : []),
+      ].filter(Boolean),
+    pollIntervalMs:
+      typeof opts.mutexPollIntervalMs === 'number'
+        ? opts.mutexPollIntervalMs
+        : opts.noWindow
+          ? 0
+          : 5000,
+    onReverseConflict: (conflictResult) => {
+      // R27-01: Original Clash Verge launched while we were running.
+      // Stop contending immediately: never kill original, never overwrite an
+      // external proxy takeover; restore ONLY if our ProxyServer is still active.
+      if (weTouchedSysProxy && !opts.noSysProxy) {
+        const res = sysproxyApi.restoreSystemProxy(initialSysProxySnapshot, {
+          expectedServer: ownedSysProxyServer,
+          logger: writeLauncherLog,
+        })
+        if (res.ok) {
+          weTouchedSysProxy = false
+        }
+      }
+      state.vergeConfig.enable_system_proxy = false
+      state.vergeConfig.enable_tun_mode = false
+      writeLauncherLog(
+        'WARN',
+        `Yielded system proxy due to reverse Clash Verge conflict: ${conflictResult.message}`,
+      )
+    },
+    logger: writeLauncherLog,
+  })
 
   // Single serialized queue for ALL kernel/profile/overlay/chain mutations (R-P0-04).
   // Long-running screening and patrol probing stay outside this queue.
@@ -1885,6 +1983,7 @@ async function startDesktopClient(options = {}) {
       secret,
       mode: state.mode,
       profileItem,
+      protectionState: modeAProtection.getSnapshot(),
       onBrokenChains: (broken) => {
         writeLauncherLog(
           'WARN',
@@ -1916,6 +2015,7 @@ async function startDesktopClient(options = {}) {
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
+  coreProcessRef = core
 
   const normalizeMihomoLogType = (raw) => {
     const v = String(raw || '').trim().toLowerCase()
@@ -2129,8 +2229,20 @@ async function startDesktopClient(options = {}) {
 
     const mustVerify = new Set()
     const applied = []
+    const protectionSnap = modeAProtection.getSnapshot()
     for (const sel of selections) {
       if (!sel?.name || !sel?.now) continue
+      // R27-01: Never restore a non-REJECT selection on a sealed Mode A group
+      // whose state is blocked/verifying!
+      const pEntry = protectionSnap.byGroup[sel.name]
+      if (pEntry && pEntry.state !== 'verified' && sel.now !== 'REJECT') {
+        try {
+          await callMihomo('PUT', `/proxies/${encodeURIComponent(sel.name)}`, {
+            name: 'REJECT',
+          })
+        } catch {}
+        continue
+      }
       const existsInRendered =
         renderedGroupMembers.has(sel.name) &&
         renderedGroupMembers.get(sel.name).has(sel.now)
@@ -2246,7 +2358,25 @@ async function startDesktopClient(options = {}) {
     strictExistingSelections = false,
     verifyGroups = null,
     rollbackProfileItem = null,
+    preserveVerifiedProtection = false,
   } = {}) {
+    if (!preserveVerifiedProtection) {
+      const targetUidForBlock =
+        uidOverride || state.profiles.current || state.profiles.items[0]?.uid || ''
+      const blockedEntries = modeAProtection.blockAllForReload({
+        uid: targetUidForBlock,
+        reason: 'reload_fail_closed',
+      })
+      if (blockedEntries.length > 0) {
+        await cutProtectedConnections({
+          mihomoRequest: (m, p, b) => callMihomo(m, p, b),
+          protectedGroups: blockedEntries.map((e) => e.groupName),
+          switchToReject: true,
+          rescanPasses: 1,
+          rescanDelayMs: 25,
+        }).catch(() => {})
+      }
+    }
     const diskPrevYaml = fs.existsSync(configPath)
       ? fs.readFileSync(configPath, 'utf8')
       : null
@@ -2444,21 +2574,25 @@ async function startDesktopClient(options = {}) {
   }
 
   function applySysProxyToggle(enable) {
+    const want = Boolean(enable)
+    if (want) {
+      // R27-01: Check bidirectional mutual exclusion BEFORE any OS proxy write!
+      runtimeMutex.checkBeforeTakeover('enable_system_proxy')
+    }
     if (opts.noSysProxy) {
-      state.vergeConfig.enable_system_proxy = Boolean(enable)
+      state.vergeConfig.enable_system_proxy = want
       return
     }
-    const want = Boolean(enable)
     if (want && !weTouchedSysProxy) {
       // Refresh pre-takeover snapshot right before our first takeover
-      initialSysProxySnapshot = getSystemProxy()
-      setSystemProxy(true, ownedSysProxyServer)
+      initialSysProxySnapshot = sysproxyApi.getSystemProxy()
+      sysproxyApi.setSystemProxy(true, ownedSysProxyServer)
       weTouchedSysProxy = true
     } else if (want) {
-      setSystemProxy(true, ownedSysProxyServer)
+      sysproxyApi.setSystemProxy(true, ownedSysProxyServer)
     } else if (weTouchedSysProxy) {
       // Restore only if we still own ProxyServer; never overwrite another app's proxy
-      const res = restoreSystemProxy(initialSysProxySnapshot, {
+      const res = sysproxyApi.restoreSystemProxy(initialSysProxySnapshot, {
         expectedServer: ownedSysProxyServer,
         logger: writeLauncherLog,
       })
@@ -2479,6 +2613,156 @@ async function startDesktopClient(options = {}) {
       return
     }
     state.vergeConfig.enable_system_proxy = want
+  }
+
+  async function tripProtectedFailClosed({
+    groups,
+    chainNames = [],
+    reason = 'manual_or_fault_trip',
+    reloadSealed = true,
+  } = {}) {
+    return runConfigMutation(async () => {
+      const targetGroups =
+        Array.isArray(groups) && groups.length > 0
+          ? groups
+          : modeAProtection.getProtectedGroupNames()
+      const uid = state.profiles.current || state.profiles.items[0]?.uid || ''
+      const activeChains = getActiveSelectedChains(
+        state.profiles.items.find((i) => i.uid === uid),
+      )
+      const targetChains = new Set(chainNames)
+      for (const g of targetGroups) {
+        if (!modeAProtection.getGroupState(g)) {
+          modeAProtection.registerProtectedGroup(g, { uid, reason })
+        } else {
+          modeAProtection.markBlocked(g, { uid, reason })
+        }
+        const ch = activeChains.get(g)
+        if (ch?.name) targetChains.add(ch.name)
+      }
+      const cutResult = await cutProtectedConnections({
+        mihomoRequest: (m, p, b) => callMihomo(m, p, b),
+        protectedGroups: targetGroups,
+        protectedChainNames: targetChains,
+        switchToReject: true,
+        rescanPasses: 2,
+        rescanDelayMs: 30,
+      })
+      if (reloadSealed && targetGroups.length > 0) {
+        await reloadCoreConfig({ preserveVerifiedProtection: true })
+      }
+      return {
+        cutResult,
+        protection: modeAProtection.getSnapshot(),
+      }
+    })
+  }
+
+  async function verifyAndOpenProtectedGroup({
+    groupName,
+    chainName,
+    nodes,
+    verifyFn,
+  }) {
+    const uid = state.profiles.current || state.profiles.items[0]?.uid || ''
+    const currentItem = state.profiles.items.find((i) => i.uid === uid)
+    const began = modeAProtection.beginVerification({
+      profileItem: currentItem,
+      groupName,
+      chainName,
+      nodes,
+    })
+
+    // Ensure group is sealed to REJECT and existing protected connections are cut
+    // BEFORE running verification (R27-01: 先阻断后核验).
+    await runConfigMutation(async () => {
+      await cutProtectedConnections({
+        mihomoRequest: (m, p, b) => callMihomo(m, p, b),
+        protectedGroups: [groupName],
+        protectedChainNames: [chainName],
+        switchToReject: true,
+        rescanPasses: 1,
+        rescanDelayMs: 25,
+      }).catch(() => {})
+      await reloadCoreConfig({ preserveVerifiedProtection: true })
+    })
+
+    let verifyRes = { ok: false, exitIp: '', reason: 'no_verifier' }
+    try {
+      if (typeof verifyFn === 'function') {
+        const out = await verifyFn({
+          uid,
+          groupName,
+          chainName,
+          nodes,
+          epoch: began.epoch,
+        })
+        verifyRes = {
+          ok: Boolean(out?.ok),
+          exitIp: typeof out?.exitIp === 'string' ? out.exitIp : '',
+          reason: typeof out?.reason === 'string' ? out.reason : '',
+        }
+      }
+    } catch (err) {
+      verifyRes = {
+        ok: false,
+        exitIp: '',
+        reason: err?.message || String(err),
+      }
+    }
+
+    return runConfigMutation(async () => {
+      const committed = modeAProtection.commitVerification({
+        groupName,
+        epoch: began.epoch,
+        uid,
+        chainName,
+        nodes,
+        exitIp: verifyRes.exitIp,
+        ok: verifyRes.ok,
+        reason: verifyRes.reason,
+      })
+      if (!committed.applied || !verifyRes.ok) {
+        return {
+          opened: false,
+          stale: committed.stale,
+          reason: committed.reason || verifyRes.reason || 'verification_failed',
+          protection: modeAProtection.getSnapshot(),
+        }
+      }
+      await reloadCoreConfig({
+        preserveVerifiedProtection: true,
+        strictExistingSelections: false,
+      })
+      await callMihomo('PUT', `/proxies/${encodeURIComponent(groupName)}`, {
+        name: chainName,
+      })
+      return {
+        opened: true,
+        stale: false,
+        exitIp: verifyRes.exitIp,
+        protection: modeAProtection.getSnapshot(),
+      }
+    })
+  }
+
+  function getProtectionStatusSnapshot() {
+    const snap = modeAProtection.getSnapshot()
+    const mutexStatus = runtimeMutex.getLastResult()
+    return {
+      ...snap,
+      capabilities: buildProtectionCapabilityMatrix({
+        protectedGroups: snap.protectedGroups,
+        verifiedGroups: snap.verifiedGroups,
+        blockedGroups: snap.blockedGroups,
+        systemProxyEnabled: Boolean(state.vergeConfig.enable_system_proxy),
+        tunEnabled: Boolean(state.vergeConfig.enable_tun_mode),
+        isElevated: false,
+        tunVerified: false,
+        mutexStatus,
+      }),
+      runtimeMutex: mutexStatus,
+    }
   }
 
   function createLocalProfileAtomic({ item = {}, fileData, composedMeta }) {
@@ -2579,6 +2863,9 @@ async function startDesktopClient(options = {}) {
           state.vergeConfig.language = payload.language
         }
         if ('enable_tun_mode' in payload) {
+          if (Boolean(payload.enable_tun_mode)) {
+            runtimeMutex.checkBeforeTakeover('enable_tun_mode')
+          }
           // Keep TUN off in non-service standalone mode to avoid broken elevated errors
           state.vergeConfig.enable_tun_mode = false
         }
@@ -3162,6 +3449,25 @@ async function startDesktopClient(options = {}) {
           'DELETE',
           `/connections/${encodeURIComponent(args.id)}`,
         )
+      case 'get_protection_status':
+        return getProtectionStatusSnapshot()
+      case 'check_runtime_conflict':
+        return runtimeMutex.evaluateNow({
+          reason:
+            typeof args?.reason === 'string' && args.reason
+              ? args.reason
+              : 'ipc_check',
+        })
+      case 'trip_protected_fail_closed':
+        return tripProtectedFailClosed({
+          groups: Array.isArray(args?.groups) ? args.groups : undefined,
+          chainNames: Array.isArray(args?.chainNames) ? args.chainNames : [],
+          reason:
+            typeof args?.reason === 'string' && args.reason
+              ? args.reason
+              : 'ipc_trip',
+          reloadSealed: args?.reloadSealed !== false,
+        })
       case 'plugin:mihomo|get_base_config':
         return mihomoRequest(apiPort, secret, 'GET', '/configs')
       case 'get_runtime_config': {
@@ -3390,13 +3696,17 @@ async function startDesktopClient(options = {}) {
     if (closed) return
     closed = true
     sessionAuth.revoke()
+    runtimeMutex.dispose()
     lineEngine.dispose()
     if (closeTimer) clearTimeout(closeTimer)
     if (weTouchedSysProxy && !opts.noSysProxy) {
-      const restoreRes = restoreSystemProxy(initialSysProxySnapshot, {
-        expectedServer: ownedSysProxyServer,
-        logger: writeLauncherLog,
-      })
+      const restoreRes = sysproxyApi.restoreSystemProxy(
+        initialSysProxySnapshot,
+        {
+          expectedServer: ownedSysProxyServer,
+          logger: writeLauncherLog,
+        },
+      )
       if (!restoreRes.ok) {
         const msg = `退出时恢复系统代理失败，请检查 Windows 代理设置：${restoreRes.error || 'unknown error'}`
         console.error(msg)
@@ -3714,14 +4024,16 @@ async function startDesktopClient(options = {}) {
   // so `--auto-sysproxy` and Mihomo are always cleaned up if startup fails late.
   const uiUrl = `http://127.0.0.1:${uiPort}`
   const bootstrapUrl = `${uiUrl}${sessionAuth.bootstrapPath}`
-  let appWindowProc = null
   try {
     server.listen(uiPort, '127.0.0.1')
     await once(server, 'listening')
 
-    // R-P1-08: Take over Windows system proxy ONLY inside the shutdown()-guarded
-    // startup block after server.listen succeeds so any late failure (including
-    // Edge host launch failure) cleanly restores OS proxy and stops Mihomo.
+    // R27-01: Run initial runtime mutual exclusion check and start periodic watcher
+    runtimeMutex.evaluateNow({ markActive: true, reason: 'startup' })
+    runtimeMutex.startWatcher()
+
+    // R-P1-08 + R27-01: Take over Windows system proxy ONLY inside the shutdown()-guarded
+    // startup block after server.listen succeeds AND after mutual exclusion passes!
     if (opts.autoEnableSysProxy && !opts.noSysProxy) {
       applySysProxyToggle(true)
     }
@@ -3779,8 +4091,16 @@ async function startDesktopClient(options = {}) {
     url: uiUrl,
     bootstrapUrl: opts.noWindow ? bootstrapUrl : undefined,
     profilePublisher: opts.noWindow ? profilePublisher : undefined,
+    modeAProtection: opts.noWindow ? modeAProtection : undefined,
+    runtimeMutex: opts.noWindow ? runtimeMutex : undefined,
+    tripProtectedFailClosed: opts.noWindow ? tripProtectedFailClosed : undefined,
+    verifyAndOpenProtectedGroup: opts.noWindow
+      ? verifyAndOpenProtectedGroup
+      : undefined,
+    getProtectionStatus: opts.noWindow ? getProtectionStatusSnapshot : undefined,
     mixedPort,
     apiPort,
+    apiSecret: opts.noWindow ? secret : undefined,
     mihomoPath: opts.mihomo,
     mihomoSource: opts.mihomoSource,
     mihomoVersion: versionInfo?.version || 'unknown',

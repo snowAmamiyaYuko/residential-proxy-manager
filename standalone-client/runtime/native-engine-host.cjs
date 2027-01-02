@@ -19,6 +19,11 @@ const {
 } = require('./profile-publisher.cjs')
 const { loadTrustedFileProviders } = require('./provider-loader.cjs')
 const { getActiveSelectedChains, isChainNodeName } = require('./proxy-chain.cjs')
+const {
+  buildProtectionCapabilityMatrix,
+  cutProtectedConnections,
+} = require('./protection-guard.cjs')
+const { createRuntimeMutexGuard } = require('./runtime-mutex.cjs')
 
 const ARCHIVE_REPORT_RE = /^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_[a-f0-9]{6}$/
 const ARCHIVE_FAVORITE_RE = /^[a-f0-9]{64}\.json$/
@@ -316,6 +321,8 @@ async function createNativeEngineHost({
   _patrolRunner,
   _screenRunner,
   _screenProbe,
+  _inspectOs,
+  ownAppDirs = [],
   reloadTimeoutMs = 25000,
   liveProxiesTimeoutMs = 5000,
   bindHttp = true,
@@ -1431,6 +1438,21 @@ async function createNativeEngineHost({
 
   const startupReconciliation = reconcilePendingStateOnStartup()
 
+  const nativeMutex = createRuntimeMutexGuard({
+    ...(typeof _inspectOs === 'function' ? { inspectOs: _inspectOs } : {}),
+    getManagedPids: () => [process.pid, process.ppid].filter((p) => Number.isInteger(p) && p > 0),
+    getOwnAppDirs: () =>
+      [
+        resolvedAppHome,
+        resolvedEngineDir,
+        path.dirname(resolvedMihomoBin),
+        ...(Array.isArray(ownAppDirs) ? ownAppDirs : []),
+      ].filter(Boolean),
+    pollIntervalMs: 0,
+    logger: logToParent,
+  })
+  nativeMutex.evaluateNow({ markActive: true, reason: 'native_host_startup' })
+
   lineEngine = createLineEngine({
     mihomoBin: resolvedMihomoBin,
     coreHome: resolvedAppHome,
@@ -1583,6 +1605,33 @@ async function createNativeEngineHost({
           sendJson(200, { files: readArchiveSnapshot(resolvedEngineDir) })
           return
         }
+        if (
+          pathname === '/api/line-engine/protection/status' &&
+          req.method === 'GET'
+        ) {
+          const mutexStatus = nativeMutex.getLastResult()
+          sendJson(200, {
+            capabilities: buildProtectionCapabilityMatrix({
+              mutexStatus,
+            }),
+            runtimeMutex: mutexStatus,
+          })
+          return
+        }
+        if (
+          pathname === '/api/line-engine/protection/check-conflict' &&
+          req.method === 'POST'
+        ) {
+          const body = await readJsonBody(req)
+          const resMutex = nativeMutex.evaluateNow({
+            reason:
+              typeof body?.reason === 'string' && body.reason
+                ? body.reason
+                : 'native_host_check',
+          })
+          sendJson(200, resMutex)
+          return
+        }
 
         sendJson(404, { error: 'Not found' })
       } catch (err) {
@@ -1614,6 +1663,7 @@ async function createNativeEngineHost({
     const drainDeadline = Date.now() + Math.max(100, budgetMs - tailMarginMs)
 
     shutdownPromise = (async () => {
+      nativeMutex.dispose()
       const drainBudget = Math.max(50, drainDeadline - Date.now())
       const drain = await lineEngine.disposeAndWait(drainBudget)
 

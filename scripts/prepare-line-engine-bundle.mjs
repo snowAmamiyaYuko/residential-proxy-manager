@@ -11,6 +11,8 @@ const FILES = [
   ['standalone-client/runtime/ovpn-feed.cjs', 'ovpn-feed.cjs'],
   ['standalone-client/runtime/provider-loader.cjs', 'provider-loader.cjs'],
   ['standalone-client/runtime/proxy-chain.cjs', 'proxy-chain.cjs'],
+  ['standalone-client/runtime/protection-guard.cjs', 'protection-guard.cjs'],
+  ['standalone-client/runtime/runtime-mutex.cjs', 'runtime-mutex.cjs'],
   ['node_modules/js-yaml/dist/js-yaml.mjs', 'js-yaml.mjs'],
   ['src/services/profile-composer.ts', 'profile-composer.ts'],
   ['src/services/quality-library.ts', 'quality-library.ts'],
