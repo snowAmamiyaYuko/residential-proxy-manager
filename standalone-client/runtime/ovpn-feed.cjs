@@ -765,6 +765,16 @@ function computeProxyConfigFingerprint(node) {
     key: String(node.key || '').trim(),
     tlsAuth: String(node['tls-auth'] || '').trim(),
     tlsCrypt: String(node['tls-crypt'] || '').trim(),
+    tlsCryptV2: String(node['tls-crypt-v2'] || '').trim(),
+    remoteDnsResolve:
+      node['remote-dns-resolve'] === undefined
+        ? null
+        : Boolean(node['remote-dns-resolve']),
+    dns: Array.isArray(node.dns)
+      ? node.dns.map((x) => String(x).trim())
+      : typeof node.dns === 'string'
+        ? [node.dns.trim()]
+        : [],
     username: String(node.username || '').trim(),
     password: String(node.password || '').trim(),
   }
@@ -835,6 +845,14 @@ function writeSourceMetaStore(metaFile, store) {
       qualification: String(val.qualification || 'invalid_meta'),
       reason: String(val.reason || ''),
       observedAt: Number(val.observedAt || 0),
+      ...(Number.isFinite(Number(val.qualifiedSince)) &&
+      Number(val.qualifiedSince) > 0
+        ? { qualifiedSince: Number(val.qualifiedSince) }
+        : {}),
+      ...(Number.isFinite(Number(val.lastRevokedAt)) &&
+      Number(val.lastRevokedAt) > 0
+        ? { lastRevokedAt: Number(val.lastRevokedAt) }
+        : {}),
     }
   }
   atomicWrite(
@@ -868,6 +886,9 @@ function mergeSourceMetaObservations(store, observations = [], options = {}) {
     lastFeedSuccessAt: store?.lastFeedSuccessAt ?? null,
     entries: { ...(store?.entries || {}) },
   }
+  const maxAgeMs = Number.isFinite(Number(options.maxAgeMs))
+    ? Number(options.maxAgeMs)
+    : SOURCE_META_MAX_AGE_MS
   let updated = 0
   let revoked = 0
   let ignoredStale = 0
@@ -879,14 +900,29 @@ function mergeSourceMetaObservations(store, observations = [], options = {}) {
     if (!Number.isFinite(obsAt) || obsAt <= 0) continue
 
     const prev = next.entries[id]
-    if (prev && Number.isFinite(Number(prev.observedAt))) {
-      if (obsAt < Number(prev.observedAt)) {
+    const prevObservedAt =
+      prev && Number.isFinite(Number(prev.observedAt))
+        ? Number(prev.observedAt)
+        : 0
+    const prevQualifiedSince =
+      prev && Number.isFinite(Number(prev.qualifiedSince))
+        ? Number(prev.qualifiedSince)
+        : prev?.qualification === 'eligible' && prevObservedAt > 0
+          ? prevObservedAt
+          : 0
+    const prevLastRevokedAt =
+      prev && Number.isFinite(Number(prev.lastRevokedAt))
+        ? Number(prev.lastRevokedAt)
+        : 0
+
+    if (prev && prevObservedAt > 0) {
+      if (obsAt < prevObservedAt) {
         ignoredStale++
         continue
       }
       // Same timestamp in a single batch: if an entry already became non-eligible
       // or had a different configHash (prefix collision), fail closed.
-      if (obsAt === Number(prev.observedAt)) {
+      if (obsAt === prevObservedAt) {
         if (
           prev.configHash &&
           obs.configHash &&
@@ -897,6 +933,7 @@ function mergeSourceMetaObservations(store, observations = [], options = {}) {
             profileId: id,
             qualification: 'invalid_meta',
             reason: 'fingerprint_conflict',
+            lastRevokedAt: Math.max(prevLastRevokedAt, obsAt),
           }
           revoked++
           continue
@@ -907,17 +944,53 @@ function mergeSourceMetaObservations(store, observations = [], options = {}) {
       }
     }
 
-    if (
-      prev &&
-      prev.qualification === 'eligible' &&
-      obs.qualification !== 'eligible'
-    ) {
-      revoked++
+    const incomingHash = String(obs.configHash || '').trim().toUpperCase()
+    const prevHash = String(prev?.configHash || '').trim().toUpperCase()
+    const hashChanged = Boolean(prevHash && incomingHash && prevHash !== incomingHash)
+
+    let qualifiedSince = 0
+    let lastRevokedAt = prevLastRevokedAt
+
+    if (obs.qualification === 'eligible') {
+      const hadExpiryGap = Boolean(
+        prev &&
+          prev.qualification === 'eligible' &&
+          prevObservedAt > 0 &&
+          maxAgeMs > 0 &&
+          obsAt - prevObservedAt > maxAgeMs,
+      )
+      const wasRevokedOrInvalid = Boolean(
+        prev && prev.qualification !== 'eligible',
+      )
+      if (!prev) {
+        // Brand-new eligible observation starts a fresh qualification epoch.
+        qualifiedSince = obsAt
+      } else if (wasRevokedOrInvalid || hadExpiryGap || hashChanged) {
+        // R27-02a: Re-qualifying after revocation, invalid metadata, expiry gap,
+        // or config hash change starts a NEW qualification epoch so pre-revocation
+        // quality scores cannot silently resurrect without a fresh full re-screen!
+        qualifiedSince = obsAt
+        const gapBoundary = hadExpiryGap
+          ? prevObservedAt + maxAgeMs
+          : prevObservedAt || obsAt
+        lastRevokedAt = Math.max(prevLastRevokedAt, gapBoundary)
+      } else {
+        // Continuous unbroken eligible refresh preserves the existing epoch!
+        qualifiedSince = prevQualifiedSince || obsAt
+      }
+    } else {
+      // Explicit disqualification or invalid_meta revokes the current epoch.
+      if (prev && prev.qualification === 'eligible') {
+        revoked++
+      }
+      qualifiedSince = 0
+      lastRevokedAt = Math.max(prevLastRevokedAt, obsAt)
     }
+
     next.entries[id] = {
       source: String(obs.source || 'vpngate'),
       profileId: id,
-      configHash: String(obs.configHash || '').trim().toUpperCase(),
+      configHash: incomingHash,
       ...(obs.proxyFingerprint
         ? { proxyFingerprint: String(obs.proxyFingerprint).trim().toUpperCase() }
         : {}),
@@ -928,6 +1001,8 @@ function mergeSourceMetaObservations(store, observations = [], options = {}) {
       qualification: String(obs.qualification || 'invalid_meta'),
       reason: String(obs.reason || ''),
       observedAt: obsAt,
+      ...(qualifiedSince > 0 ? { qualifiedSince } : {}),
+      ...(lastRevokedAt > 0 ? { lastRevokedAt } : {}),
     }
     updated++
   }
@@ -1083,10 +1158,26 @@ function evaluateSourceQualification(metaEntry, options = {}) {
     }
   }
 
+  const qualifiedSince =
+    Number.isFinite(Number(metaEntry.qualifiedSince)) &&
+    Number(metaEntry.qualifiedSince) > 0
+      ? Number(metaEntry.qualifiedSince)
+      : observedAt
+  const lastRevokedAt =
+    Number.isFinite(Number(metaEntry.lastRevokedAt)) &&
+    Number(metaEntry.lastRevokedAt) > 0
+      ? Number(metaEntry.lastRevokedAt)
+      : 0
+
   return {
     eligible: true,
     status: 'eligible',
     reason: 'ok',
+    qualifiedSince,
+    lastRevokedAt,
+    // R27-02a: Any quality measurement older than a post-revocation / post-expiry
+    // re-qualification boundary cannot authorize automatic failover or skip rescreen.
+    minQualityMeasuredAt: lastRevokedAt > 0 ? qualifiedSince : 0,
   }
 }
 

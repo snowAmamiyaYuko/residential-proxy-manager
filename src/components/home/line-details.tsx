@@ -222,9 +222,13 @@ export function LineDetails({
       sm.totalUsers != null
         ? `累计 ${sm.totalUsers.toLocaleString()} 人`
         : '人数未知'
+    const expired =
+      sm.observedAt > 0 && Date.now() - sm.observedAt > 7 * 24 * 60 * 60 * 1000
     const statusStr =
       sm.qualification === 'eligible'
-        ? '来源合格'
+        ? expired
+          ? '来源已过期（仅可手选）'
+          : '来源合格'
         : sm.qualification === 'disqualified'
           ? '来源已越线（仅可手选）'
           : '来源资料不足（仅可手选）'

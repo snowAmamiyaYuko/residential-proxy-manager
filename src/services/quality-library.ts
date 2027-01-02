@@ -44,6 +44,8 @@ export interface SourceMetaRecord {
   qualification: 'eligible' | 'disqualified' | 'invalid_meta'
   reason?: string
   observedAt: number
+  qualifiedSince?: number
+  lastRevokedAt?: number
 }
 
 export interface ScreeningConditions {
@@ -56,6 +58,8 @@ export interface ScreeningConditions {
   retestCooldownMs: number
   /** Optional real-exit country ISO-2 whitelist (e.g. `['JP']`). */
   targetCountries?: string[]
+  /** Engine alias for `targetCountries` (R27-02c unified normalization). */
+  countries?: string[]
 }
 
 export interface ExitIpObservation {
@@ -402,11 +406,16 @@ export function evaluateCoreQuality(
     reasons.push('invalid_fraud_score')
   }
   if (residential === undefined) reasons.push('missing_residential_flag')
-  const targetCountries = Array.isArray(conditions.targetCountries)
-    ? conditions.targetCountries
-        .map((c) => String(c || '').trim().toUpperCase())
-        .filter(Boolean)
-    : []
+  const rawCountries =
+    Array.isArray(conditions.targetCountries) &&
+    conditions.targetCountries.length > 0
+      ? conditions.targetCountries
+      : Array.isArray(conditions.countries) && conditions.countries.length > 0
+        ? conditions.countries
+        : []
+  const targetCountries = rawCountries
+    .map((c) => String(c || '').trim().toUpperCase())
+    .filter(Boolean)
   const measuredCountry =
     typeof measurement.countryCode === 'string'
       ? measurement.countryCode.trim().toUpperCase()
@@ -1102,6 +1111,12 @@ export interface AutoFailoverSelectionInput {
    * missing/revoked/expired/fingerprint-mismatched entries are excluded.
    */
   sourceEligibilityById: ReadonlyMap<string, SourceQualificationStatus> | Record<string, SourceQualificationStatus>
+  /**
+   * Optional per-identity minimum `quality.measuredAt` timestamp required after
+   * a source revocation / invalid / expiry gap (R27-02a). Quality assessments
+   * predating `minQualityMeasuredAt` cannot authorize automatic failover.
+   */
+  minQualityMeasuredAtById?: ReadonlyMap<string, number> | Record<string, number>
   /** Maximum age in ms for quality evidence to be considered fresh (default 7 days). */
   maxQualityAgeMs?: number
   now?: number
@@ -1147,6 +1162,16 @@ export function selectAutoFailoverCandidates(
     )
   }
 
+  const lookupMinQualityMeasuredAt = (id: string): number => {
+    const m = input.minQualityMeasuredAtById
+    if (!m) return 0
+    const raw =
+      m instanceof Map
+        ? m.get(id)
+        : (m as Record<string, number>)[id]
+    return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0
+  }
+
   const primaries: QualityNodeEntry[] = []
   const backups: QualityNodeEntry[] = []
   const excluded: AutoFailoverExclusion[] = []
@@ -1187,6 +1212,14 @@ export function selectAutoFailoverCandidates(
       now - measuredAt > maxQualityAgeMs
     ) {
       excluded.push({ identity: id, reason: 'quality_expired' })
+      continue
+    }
+    const minMeasuredAt = lookupMinQualityMeasuredAt(id)
+    if (minMeasuredAt > 0 && measuredAt < minMeasuredAt) {
+      excluded.push({
+        identity: id,
+        reason: 'quality_predates_source_requalification',
+      })
       continue
     }
     const verdict = evaluateCoreQuality(
@@ -1439,6 +1472,7 @@ export function entriesFromArchive(
           entry,
           {
             exitIp: ev.ip || null,
+            countryCode: ev.country ?? line.country ?? null,
             location,
             fraudScore: ev.risk,
             residential: ev.residential,

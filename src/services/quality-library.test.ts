@@ -2168,5 +2168,43 @@ describe('quality-library', () => {
     // keyB was listed in primary-lines.json but is NOT favorited -> MUST NOT appear as primary!
     expect(recB.favorite).toBe(false)
     expect(recB.primary).toBe(false)
+
+    // R27-02c: entriesFromArchive preserves authoritative CSV `Country` (never inferred from Chinese location)
+    // and enforces `countries: ['JP']` alias identically to `targetCountries: ['JP']`.
+    const usId = 'OVPN TCP 198.51.100.44:443 44444444'
+    const noCountryId = 'OVPN TCP 198.51.100.45:443 55555555'
+    const keyUs = await sha256Hex(usId)
+    const keyNoCountry = await sha256Hex(noCountryId)
+    const replayFiles = new Map<string, () => Promise<string>>([
+      ['stable-labels.json', async () => '{}'],
+      [`favorites/${keyUs}.json`, async () => ''],
+      [`favorites/${keyNoCountry}.json`, async () => ''],
+      [
+        'reports/2027-01-02_13-00-00_abcdef/results.csv',
+        async () =>
+          [
+            ['Profile', 'Status', 'ExitIP', 'FraudScore', 'Residential', 'Mbps', 'DelayMs', 'Country', 'Region', 'City', 'ASN', 'ASOrganization', 'Front', 'CheckedAt'],
+            [usId, 'Filtered', '203.0.113.44', '1', 'true', '60', '70', 'US', 'Tokyo', 'Minato', 'AS1', 'ISP', 'HK-01', '2027-01-02T05:00:00Z'],
+            [noCountryId, 'Filtered', '203.0.113.45', '1', 'true', '60', '70', '', 'Tokyo', 'Minato', 'AS1', 'ISP', 'HK-01', '2027-01-02T05:00:00Z'],
+          ]
+            .map((cols) => cols.map((c) => `"${c}"`).join(','))
+            .join('\n'),
+      ],
+    ])
+    const replayArchive = await loadArchive(async () => replayFiles)
+    const defaultWithCountries = {
+      ...createDefaultScreeningConditions(),
+      countries: ['JP'],
+    }
+    const replayedEntries = entriesFromArchive(
+      replayArchive,
+      defaultWithCountries,
+      now,
+    )
+    const usEntry = replayedEntries.find((e) => e.identity === usId)!
+    const noCountryEntry = replayedEntries.find((e) => e.identity === noCountryId)!
+    expect(usEntry.quality.status).toBe('rejected')
+    expect(noCountryEntry.quality.status).not.toBe('passed')
+    expect(noCountryEntry.liveStatus).toBe('recheck_needed')
   })
 })

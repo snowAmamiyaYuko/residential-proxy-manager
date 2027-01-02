@@ -15,6 +15,7 @@ const {
   DEFAULT_MIN_ADVERTISED_MBPS,
   DEFAULT_MAX_TOTAL_USERS,
   atomicWrite,
+  computeOvpnContentHash,
   computeProxyConfigFingerprint,
   evaluateSourceQualification,
   fetchVpnGateCandidates,
@@ -22,6 +23,7 @@ const {
   httpGetViaProxyWithMeta,
   httpsDownloadViaProxy,
   loadCachedOvpnCandidates,
+  parseOvpnToMihomoNode,
   probeEndpointViaProxy,
   readSourceMetaStore,
 } = require('./ovpn-feed.cjs')
@@ -520,9 +522,33 @@ function seedEngineDirFromPredecessor(sourceDir, targetDir) {
   return true
 }
 
+function normalizeTargetCountries(cond, fallback = null) {
+  const raw =
+    Array.isArray(cond?.targetCountries) && cond.targetCountries.length > 0
+      ? cond.targetCountries
+      : Array.isArray(cond?.countries) && cond.countries.length > 0
+        ? cond.countries
+        : fallback
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const clean = raw
+    .map((c) => String(c || '').trim().toUpperCase())
+    .filter(Boolean)
+  return clean.length > 0 ? clean : undefined
+}
+
+function normalizeEngineConditions(cond = {}) {
+  const targetCountries = normalizeTargetCountries(cond)
+  if (!targetCountries) return { ...cond }
+  return {
+    ...cond,
+    countries: targetCountries,
+    targetCountries,
+  }
+}
+
 function defaultEngineConditions(qualityLib) {
   const base = qualityLib.createDefaultScreeningConditions()
-  return {
+  return normalizeEngineConditions({
     ...base,
     favoriteMode: 'manual',
     parallel: 3,
@@ -531,9 +557,10 @@ function defaultEngineConditions(qualityLib) {
     patrolIntervalMinutes: 60,
     screenIntervalHours: 0,
     countries: ['JP'],
+    targetCountries: ['JP'],
     maxTotalUsers: 100000,
     minAdvertisedMbps: 700,
-  }
+  })
 }
 
 function readFavoriteNodes(engineDir) {
@@ -777,6 +804,7 @@ function syncScreeningQualityState({
   qualityLib,
   persist = true,
 }) {
+  const normConditions = normalizeEngineConditions(conditions)
   const state = readQualityState(engineDir)
   const appliedOutcomes = new Map()
   const cooldownClears = []
@@ -823,7 +851,7 @@ function syncScreeningQualityState({
         stepFailed,
         ipObservedAt,
       },
-      conditions,
+      normConditions,
       rowNow,
     )
     state.entries[identity] = updated
@@ -943,6 +971,7 @@ function planScreeningCandidates({
   for (const item of cached || []) {
     const id = String(item?.node?.name || '').trim().toUpperCase()
     if (!id) continue
+    let minQualityMeasuredAt = 0
     if (enforceSourceGate) {
       const qual = evaluateSourceQualification(metaEntries[id], {
         expectedConfigHash: item.contentHash || '',
@@ -963,12 +992,27 @@ function planScreeningCandidates({
         })
         continue
       }
+      minQualityMeasuredAt = Number(qual.minQualityMeasuredAt || 0)
     }
     if (favoriteIds.has(id)) {
       toTest.push(item.node)
       continue
     }
     const existing = entries[id]
+    // R27-02a: When a source re-qualifies after revocation/invalid/expiry gap,
+    // any prior pass cooldown predating the new qualification epoch MUST NOT
+    // block mandatory full re-screening.
+    const predatesSourceEpoch = Boolean(
+      minQualityMeasuredAt > 0 &&
+        (!existing ||
+          !Number.isFinite(Number(existing?.quality?.measuredAt)) ||
+          Number(existing.quality.measuredAt) < minQualityMeasuredAt),
+    )
+    if (predatesSourceEpoch) {
+      recheckForced.push(id)
+      toTest.push(item.node)
+      continue
+    }
     if (existing) {
       const candidate = { ...existing, favorite: false }
       if (
@@ -1642,12 +1686,9 @@ async function screenCandidateWithDeps({
       signal?.throwIfAborted?.()
     }
 
+    const normCond = normalizeEngineConditions(cond)
     const targetCountries =
-      Array.isArray(cond.targetCountries) && cond.targetCountries.length > 0
-        ? cond.targetCountries
-        : Array.isArray(cond.countries) && cond.countries.length > 0
-          ? cond.countries
-          : DEFAULT_SOURCE_COUNTRIES
+      normalizeTargetCountries(normCond, DEFAULT_SOURCE_COUNTRIES)
 
     const coreCheck = qualityLib.evaluateCoreQuality(
       {
@@ -1657,7 +1698,7 @@ async function screenCandidateWithDeps({
         residential: row.Residential,
         delayMs: row.DelayMs,
       },
-      { ...cond, minMbps: 0, targetCountries },
+      { ...normCond, minMbps: 0, targetCountries },
     )
     if (coreCheck.verdict !== 'passed') {
       row.Status = 'Filtered'
@@ -1666,17 +1707,17 @@ async function screenCandidateWithDeps({
       return row
     }
 
-    // Enrich passed node location with ip-api.com lang=zh-CN (regionName + city)
-    // Display city/region enrichment NEVER vetoes qualification (R27-02).
+    // Enrich passed node display location with ip-api.com lang=zh-CN (regionName + city).
+    // R27-02c: Display enrichment NEVER overwrites authoritative IPPure `row.Country`
+    // and NEVER vetoes pass/prune/failover qualification!
     const ipApiGeo = await lookupGeoFn(row.ExitIP, entryPort, signal)
     if (ipApiGeo) {
-      if (ipApiGeo.countryCode) row.Country = ipApiGeo.countryCode
       if (ipApiGeo.regionName) row.Region = ipApiGeo.regionName
       if (ipApiGeo.city) row.City = ipApiGeo.city
     }
 
     const speedBytes =
-      Math.max(1, Math.min(64, Number(cond.speedTestMiB || 8))) * 1024 * 1024
+      Math.max(1, Math.min(64, Number(normCond.speedTestMiB || 8))) * 1024 * 1024
     const speedRes = JSON.parse(
       await httpsDownloadFn({
         host: 'speed.cloudflare.com',
@@ -1699,7 +1740,7 @@ async function screenCandidateWithDeps({
         speedMbps: row.Mbps,
         delayMs: row.DelayMs,
       },
-      { ...cond, targetCountries },
+      { ...normCond, targetCountries },
     )
     row.Status = fullCheck.verdict === 'passed' ? 'Passed' : 'Filtered'
     if (fullCheck.verdict !== 'passed') {
@@ -1729,9 +1770,10 @@ async function settleScreeningRound({
   engineDir,
   rows,
   byProfileId,
-  conditions: cond,
+  conditions: rawCond,
   sourceMeta = null,
   enforceSourceGate = Boolean(sourceMeta),
+  sourceMetaMaxAgeMs = SOURCE_META_MAX_AGE_MS,
   publishBaseline,
   onPublishExits,
   verifyPublishBaseline,
@@ -1739,101 +1781,272 @@ async function settleScreeningRound({
   signal,
   onEnterCommit,
   now = Date.now(),
+  nowFn = null,
   qualityLib,
   composerLib,
 }) {
   signal?.throwIfAborted?.()
+  const cond = normalizeEngineConditions(rawCond)
+  const sourceCountries =
+    normalizeTargetCountries(cond, DEFAULT_SOURCE_COUNTRIES)
+  const minAdvertisedMbps = cond.minAdvertisedMbps ?? DEFAULT_MIN_ADVERTISED_MBPS
+  const maxTotalUsers = cond.maxTotalUsers ?? DEFAULT_MAX_TOTAL_USERS
   const labelsFile = path.join(engineDir, 'stable-labels.json')
-  const labels = readJsonSafe(labelsFile, {})
-  const latestFavorites = readFavoriteNodes(engineDir)
-  const latestFavIds = new Set(
-    latestFavorites
-      .map((n) => resolveNodeIdentity(n, labels, qualityLib, composerLib).identity)
+  const sourceMetaFile = path.join(engineDir, 'source-meta.json')
+
+  const preExistingFavorites = readFavoriteNodes(engineDir)
+  const initialLabels = readJsonSafe(labelsFile, {})
+  const preExistingFavIds = new Set(
+    preExistingFavorites
+      .map((n) =>
+        resolveNodeIdentity(n, initialLabels, qualityLib, composerLib).identity,
+      )
       .filter(Boolean),
   )
 
   const {
-    state: qualityStateAfter,
+    state: baseQualityStateAfter,
     appliedOutcomes,
     cooldownClears,
   } = syncScreeningQualityState({
     engineDir,
     rows,
-    labels,
-    favoriteIds: latestFavIds,
+    labels: initialLabels,
+    favoriteIds: preExistingFavIds,
     conditions: cond,
     now,
     qualityLib,
     persist: false,
   })
 
-  // A2-2: Only rows that actually produced a fresh, non-superseded Passed state
-  // may drive stable labels, auto-favorite, 30-day cooldown, or publish.
+  // A2-2: Measured rows that produced a fresh, non-superseded Passed state.
+  // R27-02b: Keep "measured passed" (`freshPassedRows`) strictly distinct from
+  // "allowed automatic side effects at commit" (`staged.autoEligiblePassedRows`)
+  // so expired, revoked, or mid-screening-tampered configs NEVER trigger
+  // auto-favorite, pass cooldown, or automatic candidate publish!
   const freshPassedRows = sortScreenRows(rows).filter((r) => {
     const id = String(r?.Profile || '').trim().toUpperCase()
     return appliedOutcomes.get(id)?.freshPassed === true
   })
 
-  // C2 · P2-08: Stage all local disk side effects (favorites, cooldowns,
-  // stable-labels, quality-state) in memory so cancellation while queued in
-  // the publish lock produces ZERO reloads and ZERO partial disk mutations.
-  const pendingFavWrites = []
-  const pendingCooldownClears = new Set(cooldownClears || [])
-  const pendingCooldownWrites = []
-  const autoFavorite = cond.favoriteMode === 'auto'
-  for (const row of freshPassedRows) {
-    const id = row.Profile.toUpperCase()
-    if (!labels[id]) {
-      labels[id] = formatDisplayLabel(row)
-    }
-    const finalLabel = labels[id]
-    if (autoFavorite) {
-      const item = byProfileId?.get?.(id)
-      let addedAutoFavorite = false
-      let autoFavoriteConflicted = false
-      if (item && !latestFavIds.has(id)) {
-        const savedNode = structuredClone(item.node)
-        delete savedNode['dialer-proxy']
-        savedNode.name = finalLabel
-        const favHash = sha256(finalLabel)
-        const conflict = checkDiskFavoriteIdentityConflict({
-          engineDir,
-          refKey: favHash,
-          incomingNode: savedNode,
-          incomingId: id,
-          labels,
-          qualityLib,
-        })
-        if (!conflict.conflict) {
-          pendingFavWrites.push({ favHash, savedNode })
-          latestFavorites.push(savedNode)
-          latestFavIds.add(id)
-          addedAutoFavorite = true
-        } else {
-          autoFavoriteConflicted = true
+  const buildStagedCommitPlan = (commitNow) => {
+    const labels = readJsonSafe(labelsFile, {})
+    const diskFavorites = readFavoriteNodes(engineDir)
+    const diskFavIds = new Set(
+      diskFavorites
+        .map((n) =>
+          resolveNodeIdentity(n, labels, qualityLib, composerLib).identity,
+        )
+        .filter(Boolean),
+    )
+    const qualityStateAfter = structuredClone(baseQualityStateAfter)
+
+    const activeSourceMeta = enforceSourceGate
+      ? fs.existsSync(sourceMetaFile)
+        ? readSourceMetaStore(sourceMetaFile)
+        : sourceMeta
+      : null
+    const metaEntries = activeSourceMeta?.entries || {}
+
+    const verifiedByProfileId = new Map()
+    const autoEligiblePassedRows = []
+    const sourceBlockedAtCommit = []
+
+    for (const row of freshPassedRows) {
+      const id = String(row?.Profile || '').trim().toUpperCase()
+      const origItem = byProfileId?.get?.(id)
+      if (!enforceSourceGate) {
+        autoEligiblePassedRows.push(row)
+        if (origItem) verifiedByProfileId.set(id, origItem)
+        continue
+      }
+
+      // R27-02b: Re-read ACTUAL disk `.ovpn` file right before commit and verify:
+      // 1) content hash matches what was screened (no mid-flight swap under same filename),
+      // 2) filename 16-hex prefix matches content hash,
+      // 3) fresh `source-meta` is still eligible & unexpired at `commitNow`.
+      let checkHash = origItem?.contentHash || ''
+      let checkProxyFp =
+        origItem?.proxyFingerprint ||
+        (origItem?.node ? computeProxyConfigFingerprint(origItem.node) : '')
+      let checkHashMatchesFilename = origItem?.hashMatchesFilename
+      let freshNode = origItem?.node || null
+
+      if (origItem?.fullPath) {
+        if (!fs.existsSync(origItem.fullPath)) {
+          sourceBlockedAtCommit.push({
+            id,
+            status: 'missing_file',
+            reason: 'candidate_file_missing_at_commit',
+          })
+          continue
+        }
+        try {
+          const rawText = fs.readFileSync(origItem.fullPath, 'utf8')
+          const baseName = path.basename(origItem.fullPath)
+          const parsedNode = parseOvpnToMihomoNode(baseName, rawText)
+          if (!parsedNode) {
+            sourceBlockedAtCommit.push({
+              id,
+              status: 'invalid_file',
+              reason: 'candidate_file_unparseable_at_commit',
+            })
+            continue
+          }
+          const diskHash = computeOvpnContentHash(rawText)
+          const idMatch = /-([a-f0-9]{16})\.ovpn$/i.exec(baseName)
+          const fnPrefix = idMatch ? idMatch[1].toUpperCase() : ''
+          const fnMatches = Boolean(fnPrefix && diskHash.startsWith(fnPrefix))
+          if (origItem.contentHash && diskHash !== origItem.contentHash) {
+            sourceBlockedAtCommit.push({
+              id,
+              status: 'fingerprint_mismatch',
+              reason: 'file_changed_during_screening',
+            })
+            continue
+          }
+          checkHash = diskHash
+          checkProxyFp = computeProxyConfigFingerprint(parsedNode)
+          checkHashMatchesFilename = fnMatches
+          freshNode = parsedNode
+        } catch {
+          sourceBlockedAtCommit.push({
+            id,
+            status: 'invalid_file',
+            reason: 'candidate_file_read_failed_at_commit',
+          })
+          continue
         }
       }
-      if (addedAutoFavorite || (!autoFavoriteConflicted && latestFavIds.has(id))) {
-        pendingCooldownClears.add(id)
-        if (qualityStateAfter.entries[id]) {
-          qualityStateAfter.entries[id].favorite = true
-          qualityStateAfter.entries[id].displayName = finalLabel
-          qualityStateAfter.entries[id].cooldownUntil = undefined
+
+      const qual = evaluateSourceQualification(metaEntries[id], {
+        expectedConfigHash: checkHash,
+        expectedProxyFingerprint: checkProxyFp,
+        hashMatchesFilename: checkHashMatchesFilename,
+        countries: sourceCountries,
+        minAdvertisedMbps,
+        maxTotalUsers,
+        maxAgeMs: sourceMetaMaxAgeMs,
+        now: commitNow,
+      })
+      if (!qual.eligible) {
+        sourceBlockedAtCommit.push({
+          id,
+          status: qual.status,
+          reason: qual.reason,
+        })
+        continue
+      }
+
+      autoEligiblePassedRows.push(row)
+      if (origItem) {
+        verifiedByProfileId.set(id, {
+          ...origItem,
+          node: freshNode || origItem.node,
+          contentHash: checkHash,
+          proxyFingerprint: checkProxyFp,
+          hashMatchesFilename: checkHashMatchesFilename,
+        })
+      }
+    }
+
+    // C2 · P2-08 + R27-02b: Stage local disk side effects ONLY for
+    // `autoEligiblePassedRows` (never auto-favorite or write pass-cooldown for
+    // expired/revoked/tampered rows). Keep pre-existing manual favorites separate!
+    const pendingFavWrites = []
+    const pendingCooldownClears = new Set(cooldownClears || [])
+    const pendingCooldownWrites = []
+    const nextFavorites = [...diskFavorites]
+    const nextFavIds = new Set(diskFavIds)
+    const autoFavorite = cond.favoriteMode === 'auto'
+
+    for (const row of autoEligiblePassedRows) {
+      const id = row.Profile.toUpperCase()
+      if (!labels[id]) {
+        labels[id] = formatDisplayLabel(row)
+      }
+      const finalLabel = labels[id]
+      if (autoFavorite) {
+        const item = verifiedByProfileId.get(id)
+        let addedAutoFavorite = false
+        let autoFavoriteConflicted = false
+        if (item && !nextFavIds.has(id)) {
+          const savedNode = structuredClone(item.node)
+          delete savedNode['dialer-proxy']
+          savedNode.name = finalLabel
+          const favHash = sha256(finalLabel)
+          const conflict = checkDiskFavoriteIdentityConflict({
+            engineDir,
+            refKey: favHash,
+            incomingNode: savedNode,
+            incomingId: id,
+            labels,
+            qualityLib,
+          })
+          if (!conflict.conflict) {
+            pendingFavWrites.push({ favHash, savedNode })
+            nextFavorites.push(savedNode)
+            nextFavIds.add(id)
+            addedAutoFavorite = true
+          } else {
+            autoFavoriteConflicted = true
+          }
         }
-      } else if (autoFavoriteConflicted) {
+        if (
+          addedAutoFavorite ||
+          (!autoFavoriteConflicted && nextFavIds.has(id))
+        ) {
+          pendingCooldownClears.add(id)
+          if (qualityStateAfter.entries[id]) {
+            qualityStateAfter.entries[id].favorite = true
+            qualityStateAfter.entries[id].displayName = finalLabel
+            qualityStateAfter.entries[id].cooldownUntil = undefined
+          }
+        } else if (autoFavoriteConflicted) {
+          pendingCooldownWrites.push({ id, label: finalLabel })
+          if (qualityStateAfter.entries[id]) {
+            qualityStateAfter.entries[id].favorite = false
+            qualityStateAfter.entries[id].displayName = finalLabel
+          }
+        }
+      } else if (!nextFavIds.has(id)) {
         pendingCooldownWrites.push({ id, label: finalLabel })
         if (qualityStateAfter.entries[id]) {
-          qualityStateAfter.entries[id].favorite = false
           qualityStateAfter.entries[id].displayName = finalLabel
         }
       }
-    } else if (!latestFavIds.has(id)) {
-      pendingCooldownWrites.push({ id, label: finalLabel })
-      if (qualityStateAfter.entries[id]) {
-        qualityStateAfter.entries[id].displayName = finalLabel
-      }
+    }
+
+    const built = buildEnginePublishPlan({
+      latestFavorites: nextFavorites,
+      passedRows: autoEligiblePassedRows,
+      byProfileId: verifiedByProfileId,
+      labels,
+      qualityState: qualityStateAfter,
+      conditions: cond,
+      sourceMeta: activeSourceMeta,
+      enforceSourceGate,
+      sourceCountries,
+      minAdvertisedMbps,
+      maxTotalUsers,
+      sourceMetaMaxAgeMs,
+      now: commitNow,
+      qualityLib,
+    })
+
+    return {
+      labels,
+      qualityStateAfter,
+      pendingFavWrites,
+      pendingCooldownClears,
+      pendingCooldownWrites,
+      autoEligiblePassedRows,
+      sourceBlockedAtCommit,
+      ...built,
     }
   }
+
+  let staged = buildStagedCommitPlan(now)
 
   let localCommitted = false
   let enteredCommit = false
@@ -1845,43 +2058,38 @@ async function settleScreeningRound({
   const commitLocalSideEffects = () => {
     if (localCommitted) return
     if (!enteredCommit) signal?.throwIfAborted?.()
+    // Re-verify inside the serialized publish lock with fresh time, source-meta,
+    // and actual disk files immediately before committing local side effects!
+    const commitNow = typeof nowFn === 'function' ? nowFn() : now
+    staged = buildStagedCommitPlan(commitNow)
     localCommitted = true
-    for (const { favHash, savedNode } of pendingFavWrites) {
+    for (const { favHash, savedNode } of staged.pendingFavWrites) {
       atomicWrite(
         path.join(engineDir, 'favorites', `${favHash}.json`),
         JSON.stringify(savedNode, null, 2),
       )
     }
-    for (const id of pendingCooldownClears) {
+    for (const id of staged.pendingCooldownClears) {
       clearPassCooldown(engineDir, id)
     }
-    for (const { id, label } of pendingCooldownWrites) {
-      rememberPassCooldown(engineDir, id, label, now)
+    for (const { id, label } of staged.pendingCooldownWrites) {
+      rememberPassCooldown(engineDir, id, label, commitNow)
     }
-    atomicWrite(labelsFile, JSON.stringify(labels, null, 2))
-    writeQualityState(engineDir, qualityStateAfter)
+    atomicWrite(labelsFile, JSON.stringify(staged.labels, null, 2))
+    writeQualityState(engineDir, staged.qualityStateAfter)
+    return {
+      refs: staged.publishRefs,
+      exits: staged.publishExits,
+      excludedFavoriteKeys: staged.excludedFavoriteKeys,
+    }
   }
-
-  const { plan, publishExits, publishRefs, excludedFavoriteKeys } =
-    buildEnginePublishPlan({
-      latestFavorites,
-      passedRows: freshPassedRows,
-      byProfileId,
-      labels,
-      qualityState: qualityStateAfter,
-      conditions: cond,
-      sourceMeta,
-      enforceSourceGate,
-      now,
-      qualityLib,
-    })
 
   const passedIds = freshPassedRows.map((row) =>
     String(row.Profile || '').trim().toUpperCase(),
   )
   const passedKeys = freshPassedRows.map((row) => {
     const id = row.Profile.toUpperCase()
-    return sha256(labels[id] || formatDisplayLabel(row))
+    return sha256(staged.labels[id] || formatDisplayLabel(row))
   })
 
   // A3-1 + A3-2: Explicitly distinguish a completed screening round that produced
@@ -1913,10 +2121,10 @@ async function settleScreeningRound({
     }
     const pubOutcome = await onPublishExits({
       baseline: publishBaseline,
-      refs: publishRefs,
-      exits: publishExits,
+      refs: staged.publishRefs,
+      exits: staged.publishExits,
       publishMode: cond.publishMode,
-      excludedFavoriteKeys,
+      excludedFavoriteKeys: staged.excludedFavoriteKeys,
       signal,
       onBeforeCommit: commitLocalSideEffects,
       onEnterCommit: markEnteredCommit,
@@ -1931,7 +2139,7 @@ async function settleScreeningRound({
       published = Number(pubOutcome.published || 0)
       publishSkipped = pubOutcome.skipped || null
     } else {
-      published = publishExits.length
+      published = staged.publishExits.length
       publishSkipped = null
     }
   } else {
@@ -1958,7 +2166,7 @@ async function settleScreeningRound({
     for (const row of rows || []) {
       const id = String(row?.Profile || '').trim().toUpperCase()
       if (!appliedOutcomes.get(id)?.freshPruneEligible) continue
-      if (latestFavIds.has(id)) continue
+      if (preExistingFavIds.has(id)) continue
       const item = byProfileId?.get?.(id)
       if (
         item &&
@@ -1972,16 +2180,18 @@ async function settleScreeningRound({
   }
 
   return {
-    plan,
+    plan: staged.plan,
     roundOutcome,
     freshPassedRows,
+    autoEligiblePassedRows: staged.autoEligiblePassedRows,
+    sourceBlockedAtCommit: staged.sourceBlockedAtCommit,
     passedIds,
     passedKeys,
     published,
     publishSkipped,
     pruned,
-    excludedFavoriteKeys,
-    qualityState: qualityStateAfter,
+    excludedFavoriteKeys: staged.excludedFavoriteKeys,
+    qualityState: staged.qualityStateAfter,
   }
 }
 
@@ -1995,7 +2205,7 @@ function buildEnginePublishPlan({
   byProfileId,
   labels = {},
   qualityState,
-  conditions,
+  conditions: rawConditions,
   sourceMeta = null,
   enforceSourceGate = Boolean(sourceMeta),
   sourceCountries = DEFAULT_SOURCE_COUNTRIES,
@@ -2006,6 +2216,7 @@ function buildEnginePublishPlan({
   now = Date.now(),
   qualityLib,
 }) {
+  const conditions = normalizeEngineConditions(rawConditions)
   const stateEntries = qualityState?.entries || {}
   const metaEntries = sourceMeta?.entries || {}
   const entryById = new Map()
@@ -2112,6 +2323,7 @@ function buildEnginePublishPlan({
           sourceKind: 'candidate',
           refFile: path.basename(item.fullPath),
           identity,
+          ...(item.contentHash ? { expectedContentHash: item.contentHash } : {}),
         },
       })
     }
@@ -2202,6 +2414,7 @@ function selectEngineAutoFailoverCandidates({
 
   const primaryIds = new Set()
   const sourceEligibilityById = new Map()
+  const minQualityMeasuredAtById = new Map()
   const entryById = new Map()
 
   for (const [id, entry] of Object.entries(qState?.entries || {})) {
@@ -2265,6 +2478,9 @@ function selectEngineAutoFailoverCandidates({
       now,
     })
     sourceEligibilityById.set(upperId, qual.status)
+    if (qual.eligible && qual.minQualityMeasuredAt > 0) {
+      minQualityMeasuredAtById.set(upperId, qual.minQualityMeasuredAt)
+    }
   }
 
   for (const id of entryById.keys()) {
@@ -2285,22 +2501,23 @@ function selectEngineAutoFailoverCandidates({
       now,
     })
     sourceEligibilityById.set(id, qual.status)
+    if (qual.eligible && qual.minQualityMeasuredAt > 0) {
+      minQualityMeasuredAtById.set(id, qual.minQualityMeasuredAt)
+    }
   }
 
-  const effectiveCond = {
+  const effectiveCond = normalizeEngineConditions({
     ...conditions,
     targetCountries:
-      Array.isArray(conditions?.targetCountries) &&
-      conditions.targetCountries.length > 0
-        ? conditions.targetCountries
-        : sourceCountries,
-  }
+      normalizeTargetCountries(conditions, sourceCountries),
+  })
 
   return qualityLib.selectAutoFailoverCandidates({
     entries: [...entryById.values()],
     conditions: effectiveCond,
     primaryIds,
     sourceEligibilityById,
+    minQualityMeasuredAtById,
     maxQualityAgeMs,
     now,
   })
@@ -2811,7 +3028,10 @@ function createLineEngine({
   function loadConditions() {
     const defaults = defaultEngineConditions(qualityLib)
     const saved = readJsonSafe(conditionsFile, {})
-    return { ...defaults, ...(saved && typeof saved === 'object' ? saved : {}) }
+    return normalizeEngineConditions({
+      ...defaults,
+      ...(saved && typeof saved === 'object' ? saved : {}),
+    })
   }
 
   let conditions = loadConditions()
@@ -3890,6 +4110,7 @@ function createLineEngine({
             screenState.cancellable = false
           },
           now: nowFn(),
+          nowFn,
           qualityLib,
           composerLib,
         })

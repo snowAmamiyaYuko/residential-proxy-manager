@@ -3,7 +3,10 @@
 const crypto = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
-const { parseOvpnToMihomoNode } = require('./ovpn-feed.cjs')
+const {
+  computeOvpnContentHash,
+  parseOvpnToMihomoNode,
+} = require('./ovpn-feed.cjs')
 
 function sha256Text(text) {
   return crypto
@@ -424,6 +427,12 @@ function resolveSingleExitRefWithMeta(engineDir, ref) {
     }
     try {
       const text = fs.readFileSync(candPath, 'utf8')
+      if (ref.expectedContentHash) {
+        const actualHash = computeOvpnContentHash(text)
+        if (actualHash !== String(ref.expectedContentHash).trim().toUpperCase()) {
+          return { node: null, reason: 'content_hash_mismatch' }
+        }
+      }
       const parsed = parseOvpnToMihomoNode(path.basename(candPath), text)
       if (!parsed) return { node: null, reason: 'missing' }
       if (expectedIdentity) {
@@ -1139,11 +1148,19 @@ function createProfilePublisher({
       if (typeof onEnterCommit === 'function') {
         onEnterCommit()
       }
+      let effectiveRefs = refs
+      let effectiveExcludedFavKeys = excludedFavoriteKeys
       if (typeof onBeforeCommit === 'function') {
-        await onBeforeCommit()
+        const beforeRes = await onBeforeCommit()
+        if (beforeRes && typeof beforeRes === 'object') {
+          if (Array.isArray(beforeRes.refs)) effectiveRefs = beforeRes.refs
+          if (beforeRes.excludedFavoriteKeys) {
+            effectiveExcludedFavKeys = beforeRes.excludedFavoriteKeys
+          }
+        }
       }
       const excludedFavKeySet =
-        await collectExcludedFavoriteKeys(excludedFavoriteKeys)
+        await collectExcludedFavoriteKeys(effectiveExcludedFavKeys)
       const excludedIdSet = await collectExcludedIdentities()
 
       const prevEntry = manifest.byProfile[targetUid]
@@ -1203,7 +1220,7 @@ function createProfilePublisher({
         nextRefs.push(ref)
       }
 
-      for (const ref of refs || []) {
+      for (const ref of effectiveRefs || []) {
         if (isRefRejectedByQuality(ref, excludedFavKeySet, excludedIdSet)) {
           continue
         }

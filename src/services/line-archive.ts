@@ -8,6 +8,8 @@ type ReadArchive = () => Promise<TextFiles>
 export interface QualityEvidence {
   status: string
   ip: string
+  /** Authoritative real exit country code (e.g. `'JP'`); never inferred from display location. */
+  country?: string
   risk: number | null
   residential: boolean | null
   speed: number | null
@@ -67,6 +69,8 @@ export interface LineRecord {
   profileId?: string
   label: string
   location: string
+  /** Authoritative real exit country code (e.g. `'JP'`), distinct from display `location`. */
+  country?: string
   ip: string
   protocol: string
   risk: number | null
@@ -128,6 +132,8 @@ const allowed = new Set([
   'patrol-status.json',
   'patrol-history.json',
   'last-screen.json',
+  'primary-lines.json',
+  'source-meta.json',
   'archive-meta.json',
 ])
 
@@ -220,6 +226,8 @@ export async function patrolStamp(folder: FileSystemDirectoryHandle) {
       'patrol-history.json',
       'stable-labels.json',
       'last-screen.json',
+      'primary-lines.json',
+      'source-meta.json',
     ].map(
       async (name) => {
         try {
@@ -369,9 +377,11 @@ function isNewerReportRow(
 }
 
 function toQualityEvidence(row: Record<string, string>): QualityEvidence {
+  const country = row.Country?.trim().toUpperCase() || ''
   return {
     status: row.Status || '',
     ip: row.ExitIP?.trim() || '',
+    ...(country ? { country } : {}),
     risk: metric(row.FraudScore),
     residential: parseResidentialTriState(row.Residential),
     speed: metric(row.Mbps),
@@ -1114,11 +1124,17 @@ export async function loadArchive(
       const bDec = b.status === 'Passed' || b.status === 'Filtered' ? 1 : 0
       return aDec - bDec
     })
+    const rowCountry =
+      row?.Country?.trim().toUpperCase() ||
+      decisiveRow?.Country?.trim().toUpperCase() ||
+      recentRow?.Country?.trim().toUpperCase() ||
+      ''
     lines.push({
       key,
       profileId: profile,
       label,
       location,
+      ...(rowCountry ? { country: rowCountry } : {}),
       ip: row?.ExitIP?.trim() || '',
       protocol: profile.split(' ')[1] || '',
       risk: metric(row?.FraudScore),
