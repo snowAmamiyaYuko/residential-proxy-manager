@@ -34,6 +34,8 @@ pub struct PrfItem {
     pub selected: Option<Vec<PrfSelected>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub proxy_chains: BTreeMap<String, ProxyChain>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_groups: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra: Option<PrfExtra>,
     pub updated: Option<usize>,

@@ -179,6 +179,30 @@ pub async fn switch_proxy_node(group_name: &str, proxy_name: &str, unfix: bool) 
 
 pub async fn set_proxy_chain(uid: &str, groups: &[String], action: ChainAction) -> Result<Vec<String>> {
     let write = PROFILE_WRITE_LOCK.lock().await;
+    // R27-01d: Any chain mutation on `uid` invalidates prior verified protected authorizations
+    // and cuts live protected connections by ID BEFORE reloading so protected groups stay fail-closed.
+    crate::enhance::proxy_chain::clear_verified_protected_groups(uid);
+    let (protected_groups, protected_chains) = {
+        let profiles = Config::profiles().await.data_arc();
+        if let Ok(item) = profiles.get_item(uid) {
+            let p_groups: Vec<std::string::String> = item
+                .protected_groups
+                .iter()
+                .map(|g| g.as_str().to_owned())
+                .collect();
+            let p_chains: Vec<std::string::String> = item
+                .protected_groups
+                .iter()
+                .filter_map(|g| item.proxy_chains.get(g).map(|c| c.name.as_str().to_owned()))
+                .collect();
+            (p_groups, p_chains)
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    };
+    if !protected_groups.is_empty() {
+        let _closed = close_protected_connections(&protected_groups, &protected_chains).await?;
+    }
     let parent = match (&action, groups) {
         (ChainAction::Connect(_), [group]) => selector_to_follow(group).await,
         _ => None,
@@ -188,6 +212,64 @@ pub async fn set_proxy_chain(uid: &str, groups: &[String], action: ChainAction) 
     let deleted = change.deleted;
     finish_proxy_switch(change.stale_proxies, change.reloaded).await;
     Ok(deleted)
+}
+
+/// R27-01d: Exact chain attribution for scoped protected connection cut in native Rust.
+/// Never matches `DIRECT` or ordinary unrelated groups (even sharing the same bare front name).
+pub(crate) fn connection_in_protected_scope(
+    chains: &[std::string::String],
+    protected_groups: &HashSet<&str>,
+    protected_chains: &HashSet<&str>,
+) -> bool {
+    if chains.is_empty() || chains.iter().any(|hop| hop == "REJECT") {
+        return false;
+    }
+    chains.iter().any(|hop| {
+        protected_groups.contains(hop.as_str())
+            || (hop.starts_with(crate::enhance::proxy_chain::PREFIX) && protected_chains.contains(hop.as_str()))
+    })
+}
+
+/// R27-01d: Flips protected groups to `REJECT` and closes ONLY connections in protected scope
+/// via `DELETE /connections/:id` (NEVER global `close_all_connections`), preserving same-core
+/// `DIRECT` and unrelated proxy group connections.
+pub(crate) async fn close_protected_connections(
+    protected_groups: &[std::string::String],
+    protected_chains: &[std::string::String],
+) -> Result<Vec<std::string::String>> {
+    let mihomo = handle::Handle::mihomo();
+    let group_set: HashSet<&str> = protected_groups.iter().map(std::string::String::as_str).collect();
+    let chain_set: HashSet<&str> = protected_chains.iter().map(std::string::String::as_str).collect();
+
+    for group in &group_set {
+        mihomo.select_node_for_group(group, "REJECT").await?;
+        let live = mihomo.get_proxy_by_name(group).await?;
+        anyhow::ensure!(
+            live.now.as_deref() == Some("REJECT"),
+            "Protected group \"{group}\" did not confirm REJECT (actual={:?})",
+            live.now
+        );
+    }
+
+    let mut closed = Vec::new();
+    for pass in 0..2 {
+        if pass > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        let connections = mihomo.get_connections().await?;
+        let matched: Vec<std::string::String> = connections
+            .connections
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|conn| connection_in_protected_scope(&conn.chains, &group_set, &chain_set))
+            .map(|conn| conn.id)
+            .collect();
+        for id in matched {
+            mihomo.close_connection(&id).await?;
+            closed.push(id);
+        }
+    }
+    Ok(closed)
 }
 
 async fn finish_proxy_switch(stale_proxies: Vec<(std::string::String, std::string::String)>, reloaded: bool) {
@@ -259,6 +341,34 @@ mod tests {
         assert_eq!(parent_selector(&groups, "Auto"), Some("Proxy"));
         assert_eq!(parent_selector(&groups, "Proxy"), None);
         Ok(())
+    }
+
+    #[test]
+    fn scoped_protected_connection_matcher_preserves_direct_and_shared_front_groups() {
+        let chain = format!("{}Front-A → Exit-B 〔ProtectedGroup〕", crate::enhance::proxy_chain::PREFIX);
+        let groups: HashSet<&str> = ["ProtectedGroup"].into_iter().collect();
+        let chains: HashSet<&str> = [chain.as_str()].into_iter().collect();
+
+        assert!(connection_in_protected_scope(
+            &[chain.clone(), "ProtectedGroup".to_owned()],
+            &groups,
+            &chains
+        ));
+        assert!(!connection_in_protected_scope(
+            &["DIRECT".to_owned()],
+            &groups,
+            &chains
+        ));
+        assert!(!connection_in_protected_scope(
+            &["Front-A".to_owned(), "OrdinaryGroup".to_owned()],
+            &groups,
+            &chains
+        ));
+        assert!(!connection_in_protected_scope(
+            &["REJECT".to_owned(), "ProtectedGroup".to_owned()],
+            &groups,
+            &chains
+        ));
     }
 
     #[test]

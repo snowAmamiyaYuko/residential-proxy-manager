@@ -633,6 +633,8 @@ fn route_for_action(action: &str) -> Result<(reqwest::Method, &'static str)> {
         "togglePrimary" => Ok((reqwest::Method::POST, "/api/line-engine/primary")),
         "archiveStamp" => Ok((reqwest::Method::GET, "/api/line-archive/stamp")),
         "archiveBundle" => Ok((reqwest::Method::GET, "/api/line-archive/bundle")),
+        "protectionStatus" => Ok((reqwest::Method::GET, "/api/line-engine/protection/status")),
+        "checkRuntimeConflict" => Ok((reqwest::Method::POST, "/api/line-engine/protection/check-conflict")),
         _ => bail!("Unsupported line engine action: {action}"),
     }
 }

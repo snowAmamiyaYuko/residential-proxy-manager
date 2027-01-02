@@ -12,6 +12,7 @@ pub mod notify;
 pub(crate) mod owner_identity;
 pub mod proxy_control;
 pub mod runstate;
+pub(crate) mod runtime_mutex;
 pub mod service;
 pub mod sysopt;
 pub mod timer;

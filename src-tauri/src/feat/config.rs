@@ -18,6 +18,14 @@ pub async fn patch_clash(patch: &Mapping) -> Result<()> {
 ///
 /// TUN patches do not always produce a Run State transition, so reconciliation is explicit.
 pub async fn patch_verge(patch: &IVerge, not_save_file: bool) -> Result<()> {
+    // R27-01d: Refuse enabling TUN while original Clash Verge is active or inspection fails.
+    if patch.enable_tun_mode == Some(true) {
+        tokio::task::spawn_blocking(|| {
+            crate::core::runtime_mutex::check_before_takeover("enable_tun_mode")
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("runtime mutex check task failed: {err}"))??;
+    }
     apply_verge_patch(patch, not_save_file).await?;
     if patch.enable_tun_mode.is_some() {
         super::reconcile_tun_availability().await;

@@ -778,6 +778,23 @@ impl Sysopt {
             let _drained = Self::drain_guard(&guard).await;
             return true;
         }
+        // R27-01d: Never start/run the periodic proxy guard while original Clash Verge is active.
+        let mutex_blocked = !matches!(
+            tokio::task::spawn_blocking(|| {
+                crate::core::runtime_mutex::check_before_takeover("refresh_proxy_guard")
+            })
+            .await,
+            Ok(Ok(_))
+        );
+        if mutex_blocked {
+            logging!(
+                warn,
+                Type::Core,
+                "Stopping system proxy guard due to original Clash Verge runtime conflict"
+            );
+            let _drained = Self::drain_guard(&guard).await;
+            return false;
+        }
         logging!(
             info,
             Type::Core,
@@ -945,6 +962,16 @@ impl Sysopt {
 
             (sys.clone(), auto.clone(), guard_type)
         };
+
+        // R27-01d: Enforce bidirectional runtime mutual exclusion with original
+        // Clash Verge BEFORE acquiring/writing OS system proxy state!
+        if sys_enable {
+            tokio::task::spawn_blocking(|| {
+                crate::core::runtime_mutex::check_before_takeover("enable_system_proxy")
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("runtime mutex check task failed: {err}"))??;
+        }
 
         let mut guard = self.guard.lock().await;
 

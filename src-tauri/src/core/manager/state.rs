@@ -183,6 +183,10 @@ use {
 };
 
 impl CoreManager {
+    pub(crate) fn sidecar_pid(&self) -> Option<u32> {
+        self.sidecar.lock().process.as_ref().map(|proc| proc.child.pid())
+    }
+
     pub async fn get_clash_logs(&self) -> Result<Vec<String>> {
         match *self.get_running_mode() {
             RunningMode::Service => service::get_clash_logs_by_service().await,
